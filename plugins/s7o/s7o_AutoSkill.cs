@@ -167,6 +167,23 @@ namespace Turbo.Plugins.s7o
         private IBrush _dotShadowBrush;
         private IBrush _dotBorderBrush;
 
+        private static readonly ActionKey[] NativeCastActions =
+        {
+            ActionKey.Skill1, ActionKey.Skill2, ActionKey.Skill3, ActionKey.Skill4, ActionKey.Heal
+        };
+        private static readonly ushort[] DefaultCastKeys = { 0x31, 0x32, 0x33, 0x34, 0x51 };
+        private const int AllNativeCastSlots = (1 << 5) - 1;
+        private const int NativeCastSampleMs = 150, NativeCastRetryMs = 1000;
+        private const int NativeCastOptionsSettleMs = 650, NativeCastOptionsWatchMs = 2500;
+        private readonly IUiElement[] _nativeCastLabels = new IUiElement[NativeCastActions.Length];
+        private readonly ushort[] _nativeCastCandidate = new ushort[NativeCastActions.Length];
+        private readonly ushort[] _nativeCastSample = new ushort[NativeCastActions.Length];
+        private IUiElement _gameBindingOptions;
+        private bool _bindingOptionsWasVisible, _hasSavedCastOverrideMask, _watchNativeCastAfterOptions, _nativeCastSyncStarted;
+        private int _manualCastOverrideMask, _nativeCastPendingMask = AllNativeCastSlots;
+        private int _nativeCastUnavailableMask, _nativeCastCandidateMask;
+        private int _nextNativeCastRead, _nativeCastConfirmAfter, _nativeCastWatchUntil;
+
         private IUiElement _chatEditLine;
         private IUiElement _skillPaneSkillsList;
         private IUiElement _vendorMainPage;
@@ -277,6 +294,8 @@ namespace Turbo.Plugins.s7o
             BuildConditionalCastProfiles();
             BuildImportedPolicies();
             LoadUserSettings();
+            MigrateCastOverrides();
+            ScheduleNativeCastRead(Environment.TickCount);
             BuildChannelingSkillSet();
             RefreshSkillCache(true);
             _currentAreaIsRift = IsRiftArea(Hud.Game != null && Hud.Game.Me != null ? Hud.Game.Me.SnoArea : null);
@@ -304,6 +323,8 @@ namespace Turbo.Plugins.s7o
             _importedLootPauseTick=int.MinValue; // A pickup grace period cannot cross areas or games.
             _importedUrshiQuiet=false;
             S7oHealingMantraPolicy.OnNewArea(newGame);
+            if (newGame)
+                ScheduleNativeCastRead(Environment.TickCount);
 
             _lastGlobalCastTick = 0;
             _lastCastTickByPower.Clear();
@@ -355,6 +376,12 @@ namespace Turbo.Plugins.s7o
             _shopMainPanel = RegisterOrGetUiElement("Root.NormalLayer.shop_dialog_mainPage.panel");
             _conversationDialog = RegisterOrGetUiElement("Root.NormalLayer.conversation_dialog_main");
             _scriptedSequenceDialog = RegisterOrGetUiElement("Root.TopLayer.scripted_sequence");
+
+            const string actionBar = "Root.NormalLayer.game_dialog_backgroundScreenPC.";
+            for (int i = 0; i < _nativeCastLabels.Length - 1; i++)
+                _nativeCastLabels[i] = RegisterOrGetUiElement(actionBar + "game_skill_hotbar_text_" + (i + 1));
+            _nativeCastLabels[_nativeCastLabels.Length - 1] = RegisterOrGetUiElement(actionBar + "game_potion_text");
+            _gameBindingOptions = RegisterOrGetUiElement("Root.NormalLayer.GameOptions_main.LayoutRoot.OverlayContainer");
         }
 
         #endregion
@@ -369,6 +396,7 @@ namespace Turbo.Plugins.s7o
 
             int now = Environment.TickCount;
             ServiceAutoCastPulse(now);
+            UpdateNativeCastKeys(now);
             if (_autoCastPulse.Active)
             {
                 ObserveDiagnosticCastState(now);
@@ -2346,16 +2374,10 @@ namespace Turbo.Plugins.s7o
                     return IsKeyPhysicallyDown(0x02);
 
                 case ActionKey.Skill1:
-                    return IsKeyPhysicallyDown(Skill1VirtualKey);
-
                 case ActionKey.Skill2:
-                    return IsKeyPhysicallyDown(Skill2VirtualKey);
-
                 case ActionKey.Skill3:
-                    return IsKeyPhysicallyDown(Skill3VirtualKey);
-
                 case ActionKey.Skill4:
-                    return IsKeyPhysicallyDown(Skill4VirtualKey);
+                    return IsKeyPhysicallyDown(GetCastVirtualKey(actionKey));
 
                 case ActionKey.LeftSkill:
                     return ForceStandstillVirtualKey != 0
@@ -3205,7 +3227,33 @@ namespace Turbo.Plugins.s7o
             }
         }
 
+        private static int CastBindingBit(ActionKey actionKey)
+        {
+            switch (actionKey)
+            {
+                case ActionKey.Skill1: return 1;
+                case ActionKey.Skill2: return 2;
+                case ActionKey.Skill3: return 4;
+                case ActionKey.Skill4: return 8;
+                case ActionKey.Heal: return 16;
+                default: return 0;
+            }
+        }
+
+        public bool IsCastBindingPending(ActionKey actionKey)
+        {
+            return (Enabled || _nativeCastSyncStarted)
+                && (_nativeCastPendingMask & ~_manualCastOverrideMask & CastBindingBit(actionKey)) != 0;
+        }
+
         public ushort GetCastVirtualKey(ActionKey actionKey)
+        {
+            int blocked = Enabled || _nativeCastSyncStarted
+                ? (_nativeCastPendingMask | _nativeCastUnavailableMask) & ~_manualCastOverrideMask : 0;
+            return (blocked & CastBindingBit(actionKey)) == 0 ? GetConfiguredCastKey(actionKey) : (ushort)0;
+        }
+
+        private ushort GetConfiguredCastKey(ActionKey actionKey)
         {
             switch (actionKey)
             {
@@ -3220,8 +3268,36 @@ namespace Turbo.Plugins.s7o
 
         public bool SetCastVirtualKey(ActionKey actionKey, ushort virtualKey)
         {
-            if (virtualKey == 0)
-                return false;
+            int bit = CastBindingBit(actionKey);
+            if (bit == 0 || virtualKey == 0) return false;
+            bool changed = AssignCastVirtualKey(actionKey, virtualKey);
+            if (!changed && (_manualCastOverrideMask & bit) != 0)
+                return true;
+
+            _manualCastOverrideMask |= bit;
+            _nativeCastPendingMask &= ~bit;
+            _nativeCastUnavailableMask &= ~bit;
+            SaveUserSettings();
+            return true;
+        }
+
+        public bool UseNativeCastVirtualKey(ActionKey actionKey)
+        {
+            int bit = CastBindingBit(actionKey);
+            if (bit == 0) return false;
+
+            bool wasManual = (_manualCastOverrideMask & bit) != 0;
+            _manualCastOverrideMask &= ~bit;
+            InvalidateNativeCastKeys(bit);
+            _nextNativeCastRead = Environment.TickCount;
+            if (wasManual) SaveUserSettings();
+            return true;
+        }
+
+        private bool AssignCastVirtualKey(ActionKey actionKey, ushort virtualKey)
+        {
+            if (GetConfiguredCastKey(actionKey) == virtualKey) return false;
+            if (_importedChannelKey == actionKey) StopImportedChannel();
 
             switch (actionKey)
             {
@@ -3249,8 +3325,170 @@ namespace Turbo.Plugins.s7o
                     return false;
             }
 
-            SaveUserSettings();
             return true;
+        }
+
+        private void ScheduleNativeCastRead(int now)
+        {
+            InvalidateNativeCastKeys(AllNativeCastSlots & ~_manualCastOverrideMask);
+            _nextNativeCastRead = _nativeCastConfirmAfter = now;
+            _watchNativeCastAfterOptions = false;
+            _bindingOptionsWasVisible = false;
+        }
+
+        private void InvalidateNativeCastKeys(int mask)
+        {
+            _nativeCastCandidateMask &= ~mask;
+            _nativeCastPendingMask |= mask;
+            if ((mask & CastBindingBit(_autoCastPulseAction)) != 0) StopAutoCastPulse();
+            if ((mask & CastBindingBit(_importedChannelKey)) != 0) StopImportedChannel();
+        }
+
+        private void UpdateNativeCastKeys(int now)
+        {
+            if (!Enabled || Hud.Game == null || !Hud.Game.IsInGame || Hud.Game.IsLoading
+                || Hud.Game.Me == null || Hud.Window == null || !Hud.Window.IsForeground)
+                return;
+
+            _nativeCastSyncStarted = true;
+            int autoMask = AllNativeCastSlots & ~_manualCastOverrideMask;
+            bool optionsVisible;
+            try { optionsVisible = _gameBindingOptions != null && _gameBindingOptions.Visible; }
+            catch { return; }
+
+            if (optionsVisible)
+            {
+                if (!_bindingOptionsWasVisible)
+                    InvalidateNativeCastKeys(autoMask);
+                _bindingOptionsWasVisible = true;
+                return;
+            }
+            if (_bindingOptionsWasVisible)
+            {
+                _bindingOptionsWasVisible = false;
+                _nativeCastConfirmAfter = unchecked(now + NativeCastOptionsSettleMs);
+                _nativeCastWatchUntil = unchecked(now + NativeCastOptionsWatchMs);
+                _watchNativeCastAfterOptions = true;
+                _nextNativeCastRead = now;
+            }
+
+            if (_watchNativeCastAfterOptions && unchecked(now - _nativeCastWatchUntil) >= 0)
+                _watchNativeCastAfterOptions = false;
+            if (autoMask == 0 || (!_watchNativeCastAfterOptions && (_nativeCastPendingMask & autoMask) == 0)
+                || unchecked(now - _nextNativeCastRead) < 0)
+                return;
+
+            // Sample the whole automatic set together so a transient duplicate cannot send another skill's key.
+            int readable = 0, duplicates = 0;
+            for (int i = 0; i < NativeCastActions.Length; i++)
+            {
+                int bit = 1 << i;
+                if ((autoMask & bit) == 0 || !TryReadNativeCastKey(_nativeCastLabels[i], out _nativeCastSample[i]))
+                    continue;
+                readable |= bit;
+                if (_nativeCastSample[i] == 0) continue;
+                for (int j = 0; j < i; j++)
+                    if ((readable & (1 << j)) != 0 && _nativeCastSample[j] == _nativeCastSample[i])
+                        duplicates |= bit | (1 << j);
+            }
+            if (duplicates != 0) InvalidateNativeCastKeys(duplicates);
+            readable &= ~duplicates;
+            _nativeCastCandidateMask &= readable;
+
+            bool changed = false;
+            bool canConfirm = unchecked(now - _nativeCastConfirmAfter) >= 0;
+            for (int i = 0; i < NativeCastActions.Length; i++)
+            {
+                int bit = 1 << i;
+                if ((readable & bit) == 0) continue;
+                var action = NativeCastActions[i];
+                ushort key = _nativeCastSample[i];
+                if ((_nativeCastPendingMask & bit) == 0 && GetCastVirtualKey(action) != key)
+                    InvalidateNativeCastKeys(bit);
+                bool stable = (_nativeCastCandidateMask & bit) != 0 && _nativeCastCandidate[i] == key;
+                _nativeCastCandidate[i] = key;
+                _nativeCastCandidateMask |= bit;
+
+                if (!canConfirm || !stable || (_nativeCastPendingMask & bit) == 0) continue;
+                if (key == 0)
+                    _nativeCastUnavailableMask |= bit;
+                else
+                {
+                    _nativeCastUnavailableMask &= ~bit;
+                    if (AssignCastVirtualKey(action, key))
+                    {
+                        changed = true;
+                        LogDebug("Native binding " + action + "=" + (Keys)key);
+                    }
+                }
+                _nativeCastPendingMask &= ~bit;
+            }
+
+            int delay = _watchNativeCastAfterOptions || (_nativeCastPendingMask & readable) != 0
+                ? NativeCastSampleMs : NativeCastRetryMs;
+            _nextNativeCastRead = unchecked(now + delay);
+            if (changed) SaveUserSettings();
+        }
+
+        private static bool TryReadNativeCastKey(IUiElement label, out ushort key)
+        {
+            key = 0;
+            if (label == null) return false;
+            try
+            {
+                label.Refresh();
+                if (!label.Visible) return false;
+                string text = label.ReadText(Encoding.UTF8, true);
+                if (string.IsNullOrWhiteSpace(text)) return false;
+                key = ParseNativeCastKey(text);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static ushort ParseNativeCastKey(string label)
+        {
+            if (string.IsNullOrWhiteSpace(label)) return 0;
+            string name = label.Trim().Replace(" ", "").ToUpperInvariant();
+            if (name.Length == 1)
+            {
+                char character = name[0];
+                return (character >= '0' && character <= '9') || (character >= 'A' && character <= 'Z')
+                    ? (ushort)character : (ushort)0;
+            }
+            if (name[0] >= '0' && name[0] <= '9') return 0;
+            if (name.Length == 4 && name.StartsWith("NUM", StringComparison.Ordinal)
+                && name[3] >= '0' && name[3] <= '9')
+                return (ushort)((int)Keys.NumPad0 + name[3] - '0');
+
+            switch (name)
+            {
+                case "SPACEBAR": name = "Space"; break;
+                case "BACKSPACE": name = "Back"; break;
+                case "PGUP": name = "PageUp"; break;
+                case "PGDN": name = "PageDown"; break;
+                case "INS": name = "Insert"; break;
+                case "DEL": name = "Delete"; break;
+                case "NUM+": case "NUMPAD+": name = "Add"; break;
+                case "NUM-": case "NUMPAD-": name = "Subtract"; break;
+                case "NUM*": case "NUMPAD*": name = "Multiply"; break;
+                case "NUM/": case "NUMPAD/": name = "Divide"; break;
+                case "NUM.": case "NUMPAD.": name = "Decimal"; break;
+            }
+
+            if (name.IndexOf(',') >= 0) return 0;
+            Keys key;
+            return Enum.TryParse(name, true, out key) && Enum.IsDefined(typeof(Keys), key)
+                && (int)key >= (int)Keys.Back && (int)key <= 0xFE ? (ushort)key : (ushort)0;
+        }
+
+        private void MigrateCastOverrides()
+        {
+            if (_hasSavedCastOverrideMask) return;
+            // Older settings always saved all five keys. Preserve any non-default choices.
+            for (int i = 0; i < NativeCastActions.Length; i++)
+                if (GetConfiguredCastKey(NativeCastActions[i]) != DefaultCastKeys[i])
+                    _manualCastOverrideMask |= 1 << i;
         }
 
         #endregion
@@ -3341,7 +3579,11 @@ namespace Turbo.Plugins.s7o
             // LightningMOD used DoActionAutoShift() for normal autocasts.  The FreeHUD SendInput
             // replacement must honor that same standstill request for all skill slots, not only LMB,
             // otherwise cursor-targeted keyboard skills can make the character path toward the cursor.
-            bool shouldStandStill = standStill && IsSkillActionKey(actionKey) && ForceStandstillVirtualKey != 0;
+            ushort key = GetCastVirtualKey(actionKey);
+            bool left = actionKey == ActionKey.LeftSkill, right = actionKey == ActionKey.RightSkill;
+            if (!left && !right && key == 0) return false;
+            bool shouldStandStill = standStill && IsSkillActionKey(actionKey)
+                && ForceStandstillVirtualKey != 0 && ForceStandstillVirtualKey != key;
 
             // If the user is already physically holding the standstill key (e.g. Shift), do NOT inject
             // a synthetic key-down/key-up pair around our cast.  Sending a synthetic KeyUp would stomp
@@ -3354,40 +3596,9 @@ namespace Turbo.Plugins.s7o
                 if (shouldStandStill && !userAlreadyHolding
                     && !SendKeyDown(ForceStandstillVirtualKey)) return false;
 
-                bool result = false;
-
-                switch (actionKey)
-                {
-                    case ActionKey.LeftSkill:
-                        result = SendMouse(LeftDown) && SendMouse(LeftUp);
-                        break;
-
-                    case ActionKey.RightSkill:
-                        result = SendMouse(RightDown) && SendMouse(RightUp);
-                        break;
-
-                    case ActionKey.Skill1:
-                        result = PressKey(Skill1VirtualKey);
-                        break;
-
-                    case ActionKey.Skill2:
-                        result = PressKey(Skill2VirtualKey);
-                        break;
-
-                    case ActionKey.Skill3:
-                        result = PressKey(Skill3VirtualKey);
-                        break;
-
-                    case ActionKey.Skill4:
-                        result = PressKey(Skill4VirtualKey);
-                        break;
-
-                    case ActionKey.Heal:
-                        result = PressKey(HealVirtualKey);
-                        break;
-                }
-
-                return result;
+                if (left) return SendMouse(LeftDown) && SendMouse(LeftUp);
+                if (right) return SendMouse(RightDown) && SendMouse(RightUp);
+                return PressKey(key);
             }
             catch (Exception ex)
             {
@@ -3480,7 +3691,7 @@ namespace Turbo.Plugins.s7o
         private readonly S7oTestContext _importedContext = new S7oTestContext();
         private ImportedBinding _importedChannel;
         private ActionKey _importedChannelKey=ActionKey.Unknown;
-        private ushort _importedChannelStandstill;
+        private ushort _importedChannelVirtualKey, _importedChannelStandstill;
         private int _importedLootPauseTick=int.MinValue;
         private bool _importedUrshiQuiet;
         private bool _importedOverrideActive;
@@ -3811,10 +4022,11 @@ namespace Turbo.Plugins.s7o
         private void StopImportedChannel()
         {
             ActionKey key=_importedChannelKey;
-            _importedChannel=null;_importedChannelKey=ActionKey.Unknown;
+            ushort virtualKey=_importedChannelVirtualKey;
+            _importedChannel=null;_importedChannelKey=ActionKey.Unknown;_importedChannelVirtualKey=0;
             if(key==ActionKey.LeftSkill)SendMouse(LeftUp);
             else if(key==ActionKey.RightSkill)SendMouse(RightUp);
-            else if(key!=ActionKey.Unknown)SendKeyUp(GetCastVirtualKey(key));
+            else if(virtualKey!=0)SendKeyUp(virtualKey);
             ushort shift=_importedChannelStandstill;_importedChannelStandstill=0;
             if(shift!=0)SendKeyUp(shift);
         }
@@ -3843,12 +4055,21 @@ namespace Turbo.Plugins.s7o
                 return DoAction(key,standstill);
             if(_importedChannel!=null&&_importedChannelKey==key)return false;
             if(MacroActionHeld(key)||s7o_InputReleaseArbiter.HasOtherOwner("AutoSkill"))return false;
-            bool shift=standstill&&ForceStandstillVirtualKey!=0&&!IsKeyPhysicallyDown(ForceStandstillVirtualKey);
+            ushort virtualKey=GetCastVirtualKey(key);
+            bool left=key==ActionKey.LeftSkill,right=key==ActionKey.RightSkill;
+            if(!left&&!right&&virtualKey==0)return false;
+            bool shift=standstill&&ForceStandstillVirtualKey!=0&&ForceStandstillVirtualKey!=virtualKey
+                &&!IsKeyPhysicallyDown(ForceStandstillVirtualKey);
             try
             {
                 if(shift&&!SendKeyDown(ForceStandstillVirtualKey))return false;
-                bool ok=key==ActionKey.LeftSkill?SendMouse(LeftDown):key==ActionKey.RightSkill?SendMouse(RightDown):SendKeyDown(GetCastVirtualKey(key));
-                if(ok){_importedChannel=_importedEvaluating;_importedChannelKey=key;if(shift)_importedChannelStandstill=ForceStandstillVirtualKey;}return ok;
+                bool ok=left?SendMouse(LeftDown):right?SendMouse(RightDown):SendKeyDown(virtualKey);
+                if(ok)
+                {
+                    _importedChannel=_importedEvaluating;_importedChannelKey=key;_importedChannelVirtualKey=virtualKey;
+                    if(shift)_importedChannelStandstill=ForceStandstillVirtualKey;
+                }
+                return ok;
             }
             finally {if(shift&&_importedChannelStandstill==0)SendKeyUp(ForceStandstillVirtualKey);}
         }
@@ -4116,6 +4337,7 @@ namespace Turbo.Plugins.s7o
                     TryApplySetting(key, value);
                 }
 
+                MigrateCastOverrides();
                 LogDebug("Loaded settings from " + readPath);
 
                 try
@@ -4158,6 +4380,7 @@ namespace Turbo.Plugins.s7o
                 sb.AppendLine("Skill3VirtualKey=" + Skill3VirtualKey.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("Skill4VirtualKey=" + Skill4VirtualKey.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("HealVirtualKey=" + HealVirtualKey.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("ManualCastOverrideMask=" + _manualCastOverrideMask.ToString(CultureInfo.InvariantCulture));
 
                 for (int i = 0; i < _enabledSlots.Length; i++)
                     sb.AppendLine("Slot" + i.ToString(CultureInfo.InvariantCulture) + "=" + _enabledSlots[i].ToString(CultureInfo.InvariantCulture));
@@ -4196,6 +4419,17 @@ namespace Turbo.Plugins.s7o
 
         private void TryApplySetting(string key, string value)
         {
+            if (StringEquals(key, "ManualCastOverrideMask"))
+            {
+                int mask;
+                if (int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out mask)
+                    && mask < (1 << NativeCastActions.Length))
+                {
+                    _manualCastOverrideMask = mask;
+                    _hasSavedCastOverrideMask = true;
+                }
+                return;
+            }
             if (TryApplyVirtualKeySetting(key, value))
                 return;
 
