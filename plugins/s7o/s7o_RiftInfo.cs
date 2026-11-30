@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Globalization;
 using System.Linq;
 using System.Text;
+using System.Windows.Forms;
 using Turbo.Plugins.Default;
 
 namespace Turbo.Plugins.s7o
@@ -17,12 +18,13 @@ namespace Turbo.Plugins.s7o
     // elite purple-orb progression. Stricken is an estimator based on proc edges;
     // it is not a native exact per-monster stack read.
 
-    public class s7o_RiftInfo : BasePlugin, IInGameTopPainter, IInGameWorldPainter, IAfterCollectHandler, INewAreaHandler, ICustomizer
+    public class s7o_RiftInfo : BasePlugin, IInGameTopPainter, IInGameWorldPainter, IAfterCollectHandler, INewAreaHandler, ICustomizer, IMouseClickHandler, IMouseClickBlocker
     {
         // ── Display ──────────────────────────────────────────────────────
         public bool ShowNearbyRP { get; set; } = true;
         public bool ShowBossTimer { get; set; } = true;
         public bool ShowElapsedRiftTimer { get; set; } = true;
+        public bool ShowBuffUptime { get; set; } = true;
 
         // Mirror FreeHUD's lower-right Blood Shard label with a native Greater Rift Keystone count.
         public bool ShowGreaterRiftKeys { get; set; } = true;
@@ -319,6 +321,40 @@ namespace Turbo.Plugins.s7o
         private bool _riftSummaryActive = false;
         private int _riftStartTick = 0;
         private int _riftCompleteTick = 0;
+        private int _riftNativeStartTick, _riftQuestCreated, _previousRiftQuestCreated, _previousRiftNativeStartTick;
+        private bool _riftWaitingForFreshQuest;
+        private double _riftPeakProgress;
+
+        private const int UptimeOculus = 0, UptimeSquirt = 1, UptimeFlyingDragon = 2;
+        private const int UptimeHoverDwellMs = 900;
+        private int _uptimeLastTick = -1, _uptimeLastMask, _uptimeLastSquirt, _uptimeGearTick = -1;
+        private int _uptimeGearMask = 1, _uptimeUserSelection = -1, _uptimeHoverRow = -1, _uptimeHoverAt;
+        private int _uptimeNativeStartTick, _uptimeQuestCreated;
+        private bool _uptimeRunComplete;
+        private long _uptimeEligibleTicks, _uptimeSquirtStackTicks;
+        private readonly long[] _uptimeOnTicks = new long[3];
+        private bool _uptimeExpanded, _uptimePinned;
+        private enum UptimeControl { None, Pin, Reset }
+        private UptimeControl _uptimePressedControl;
+        private volatile UptimeButtons _uptimeButtons;
+        private RectangleF _uptimeLastLabel, _uptimeLastPanel;
+        private IFont _uptimeFont, _uptimeHintFont, _uptimeLabelFont;
+        private IBrush _uptimeBackground, _uptimeHighlight, _uptimeHoverOutline, _uptimeGreen, _uptimeRed;
+        private RectangleF _uptimeBottomHudBounds;
+        private IUiElement _uptimeResourceOrb;
+        private IBrush _uptimePinnedBackground, _uptimePinStroke;
+        private const float UptimeButtonGap = 2f;
+
+        private sealed class UptimeButtons
+        {
+            public readonly RectangleF Pin, Reset;
+
+            public UptimeButtons(RectangleF pin, RectangleF reset)
+            {
+                Pin = pin;
+                Reset = reset;
+            }
+        }
 
         private bool _bossSeenThisRift = false;
         private int _bossEndTick = 0;
@@ -326,8 +362,11 @@ namespace Turbo.Plugins.s7o
         private RectangleF _lastGreaterRiftBarRect = RectangleF.Empty;
         private RectangleF _summaryGreaterRiftBarRect = RectangleF.Empty;
 
-        private bool _summaryUrshiSeenInTown = false;
-        private int _summaryUrshiMissingInTownSinceTick = 0;
+        private const int ConfirmedRiftProgressResetTicks = 24;
+        private int _summaryCloseCandidateTick, _closedRiftTick;
+        private uint _summaryProgressArea;
+        private int _summaryFullProgressSinceTick;
+        private bool _summarySawStableFullProgress, _summarySawRewardStep;
 
         private double _killRate = 0;
         private double _prevPct = 0;
@@ -572,6 +611,18 @@ namespace Turbo.Plugins.s7o
             // Use the same orange theme for both rift timers.
             TimeFont = Hud.Render.CreateFont("tahoma", 7.5f, 255, 255, 160, 60, true, false, 160, 0, 0, 0, true);
             BossFont = Hud.Render.CreateFont("tahoma", 7.5f, 255, 255, 160, 60, true, false, 160, 0, 0, 0, true);
+            _uptimeFont = Hud.Render.CreateFont("tahoma", 8.0f, 255, 238, 242, 238, true, false, 175, 0, 0, 0, true);
+            _uptimeHintFont = Hud.Render.CreateFont("tahoma", 7.0f, 255, 170, 184, 183, false, false, 165, 0, 0, 0, true);
+            _uptimeLabelFont = Hud.Render.CreateFont("tahoma", 7.0f, 255, 238, 242, 238, true, false, 175, 0, 0, 0, true);
+            _uptimeBackground = Hud.Render.CreateBrush(215, 0, 0, 0, 0);
+            _uptimePinnedBackground = Hud.Render.CreateBrush(155, 0, 0, 0, 0);
+            _uptimePinStroke = Hud.Render.CreateBrush(235, 236, 105, 94, 1f);
+            _uptimeResourceOrb = Hud.Render.RegisterUiElement(
+                "Root.NormalLayer.game_dialog_backgroundScreenPC.game_progressBar_manaBall",null,null);
+            _uptimeHighlight = Hud.Render.CreateBrush(110, 48, 75, 66, 0);
+            _uptimeHoverOutline = Hud.Render.CreateBrush(185, 118, 185, 154, 1.0f);
+            _uptimeGreen = Hud.Render.CreateBrush(255, 67, 225, 115, 0);
+            _uptimeRed = Hud.Render.CreateBrush(255, 227, 77, 72, 0);
 
             RpYellowFont = Hud.Render.CreateFont("tahoma", 9.0f, 255, 255, 220, 50, true, false, 170, 0, 0, 0, true);
             RpRedFont = Hud.Render.CreateFont("tahoma", 9.0f, 255, 255, 70, 50, true, false, 170, 0, 0, 0, true);
@@ -667,131 +718,185 @@ namespace Turbo.Plugins.s7o
             // A new game/hero is an authoritative boundary. This prevents an abandoned GR or
             // frozen boss summary from surviving character changes or a leave-game/rejoin cycle.
             ResetVolatileState(true);
+            ResetRiftUptime();
             _lastSeenGameTick = 0;
         }
 
         // ── AfterCollect ─────────────────────────────────────────────────
         public void AfterCollect()
         {
-            // Preserve completed-rift timer state through transient loading/HUD invalid frames.
-            if (Hud.Game == null || !Hud.Game.IsInGame || Hud.Game.Me == null)
+            if (Hud.Game == null || !Hud.Game.IsInGame || Hud.Game.Me == null || Hud.Game.IsLoading)
             {
-                if (_riftSummaryActive || _riftSessionActive)
-                    return;
-
-                ResetVolatileState(false);
+                _summaryCloseCandidateTick = 0;
+                PauseRiftUptime();
+                CloseUptimeHover();
+                _uptimePressedControl = UptimeControl.None;
+                if (!_riftSessionActive && !_riftSummaryActive) ResetVolatileState(false);
                 return;
             }
 
-            uint localHeroId = 0u;
-            try { localHeroId = Hud.Game.Me.HeroId; } catch { }
-
-            if (_lastLocalHeroId != 0u && localHeroId != 0u && localHeroId != _lastLocalHeroId)
+            var me = Hud.Game.Me;
+            uint heroId = me.HeroId;
+            if (_lastLocalHeroId != 0 && heroId != 0 && heroId != _lastLocalHeroId)
                 ResetGameSessionState();
-
-            if (localHeroId != 0u)
-                _lastLocalHeroId = localHeroId;
-
+            if (heroId != 0) _lastLocalHeroId = heroId;
 
             int tick = Hud.Game.CurrentGameTick;
-
-            if (_lastSeenGameTick > 0 && tick < _lastSeenGameTick)
+            double progress = Hud.Game.RiftPercentage;
+            if (double.IsNaN(progress) || double.IsInfinity(progress)) progress = -1;
+            if (tick <= 0)
             {
-                // A leave-game/rejoin can reset the game tick while an abandoned GR session is
-                // still latched. Clear only when the new context is unmistakably a fresh town
-                // session; preserve completed summaries and normal GR/town transition flicker.
-                bool abandonedSession =
-                    _riftSessionActive && !_riftSummaryActive &&
-                    Hud.Game.IsInTown && Hud.Game.RiftPercentage < 1.0d &&
-                    ReadNativeGreaterRiftStartTick() <= 0;
-
-                if (abandonedSession)
-                    ResetGameSessionState();
-                else if (!_riftSessionActive && !_riftSummaryActive)
-                    ResetVolatileState(false);
+                _summaryCloseCandidateTick = 0;
+                PauseRiftUptime();
+                return;
             }
+            if (tick < _lastSeenGameTick)
+            {
+                _summaryCloseCandidateTick = 0;
+                if (_closedRiftTick > 0 || _riftSummaryActive)
+                {
+                    PauseRiftUptime();
+                    return;
+                }
 
+                if (!_riftSessionActive || (Hud.Game.IsInTown && progress >= 0 && progress < 1
+                    && ReadNativeGreaterRiftStartTick() <= 0))
+                    ResetGameSessionState();
+                else
+                {
+                    PauseRiftUptime();
+                    return;
+                }
+            }
             _lastSeenGameTick = tick;
 
-            bool inGR = Hud.Game.Me.InGreaterRift;
-            bool inNR = !inGR && Hud.Game.RiftPercentage > 0 && !Hud.Game.IsInTown;
+            bool inGR = !Hud.Game.IsInTown && (me.InGreaterRift || Hud.Game.SpecialArea == SpecialArea.GreaterRift);
+            bool inNR = !inGR && progress > 0 && !Hud.Game.IsInTown;
+            int native = ReadNativeGreaterRiftStartTick();
+            if (native <= _previousRiftNativeStartTick || native > tick) native = 0;
+            var quests = inGR || _riftSessionActive ? Hud.Game.Quests : null;
+            var quest = FindGreaterRiftQuest(quests);
+            int questCreated = quest != null ? quest.CreatedOn : 0;
+            uint step = quest != null ? quest.QuestStepId : 0;
+            bool reward = IsGreaterRiftRewardStep(step);
+
+            bool enteringAfterClose = inGR && !_riftSessionActive && _closedRiftTick > 0;
+            if (enteringAfterClose)
+            {
+                // Party closure may leave local GR flags high for a few collections.
+                // A new native start or a newer live quest can begin the next run.
+                bool newNative = _uptimeNativeStartTick > 0 ? native > _uptimeNativeStartTick : native >= _closedRiftTick;
+                bool newQuest = quest != null && quest.State != QuestState.completed
+                    && (_uptimeQuestCreated > 0 ? questCreated > _uptimeQuestCreated : questCreated >= _closedRiftTick);
+                if (!newNative && !newQuest) return;
+                if (!newNative) native = 0;
+            }
+
+            if (inGR && (_riftSessionActive
+                ? IsNewGreaterRiftRun(_riftNativeStartTick, native, _riftStartTick, _riftQuestCreated, questCreated,
+                    _riftSummaryActive, _bossStartTick > 0 || _riftPeakProgress > 0, progress, step)
+                : enteringAfterClose || (_uptimeRunComplete && !IsCompletedUptimeRun(native,questCreated))))
+            {
+                int priorQuest = _riftSessionActive ? _riftQuestCreated : _uptimeQuestCreated;
+                int priorNative = _riftSessionActive ? _riftNativeStartTick : _uptimeNativeStartTick;
+                if (priorNative == 0 && enteringAfterClose) priorNative = _closedRiftTick - 1;
+                ResetVolatileState(true);
+                _previousRiftQuestCreated = priorQuest;
+                _previousRiftNativeStartTick = priorNative;
+                _riftWaitingForFreshQuest = !HasFreshRiftPhase(progress,step,questCreated,priorQuest);
+            }
+            else if (_riftSessionActive && HasRiftClosed(tick,quest,quests != null,native,progress,inGR))
+            {
+                CloseTrackedRift(tick);
+                return;
+            }
 
             UpdateNearbyRpSnapshot((inGR || inNR) && ShowNearbyRP);
 
-            // If a stale completed summary survived into the next GR, clear it immediately
-            // so elapsed/boss timers do not block the next run's RP panel.
-            if (HasNewGreaterRiftStartedWhileSummaryActive())
-            {
-                ResetVolatileState(false);
-                inGR = Hud.Game.Me.InGreaterRift;
-                inNR = !inGR && Hud.Game.RiftPercentage > 0 && !Hud.Game.IsInTown;
-            }
-
             if (inGR)
             {
-                EnsureGreaterRiftSession(tick);
-                UpdateKillRate(tick);
-
-                if (!_riftSummaryActive && IsGreaterRiftGuardianPhase())
-                    StartBossTimerIfNeeded(tick, "guardian-phase");
-
-                // Freeze only from native dead/reward signals.
-                // Do not freeze merely because AliveMonsters temporarily lost the boss.
-                if (!_riftSummaryActive && _bossStartTick > 0 && IsGreaterRiftGuardianDead())
+                if (_riftWaitingForFreshQuest && HasFreshRiftPhase(progress,step,questCreated,_previousRiftQuestCreated))
+                    _riftWaitingForFreshQuest = false;
+                bool staleQuest = questCreated > 0 && questCreated <= _previousRiftQuestCreated;
+                bool freshPhase = !_riftWaitingForFreshQuest && !staleQuest;
+                int currentQuest = freshPhase ? questCreated : 0;
+                if (!_riftSessionActive)
                 {
-                    FreezeCompletedRiftTimers(tick, "guardian-dead-native");
+                    if (!enteringAfterClose && (IsCompletedUptimeRun(native,currentQuest)
+                        || (quest != null && quest.State == QuestState.completed && _previousRiftQuestCreated == 0)))
+                        return;
+                    BeginRiftUptime();
                 }
-                else
+                EnsureGreaterRiftSession(tick,native,currentQuest);
+                if (!_uptimeRunComplete)
                 {
+                    if (_uptimeNativeStartTick == 0) _uptimeNativeStartTick = native;
+                    if (_uptimeQuestCreated == 0) _uptimeQuestCreated = currentQuest;
+                }
+                if (freshPhase)
+                {
+                    _riftPeakProgress = Math.Max(_riftPeakProgress,progress);
+                    UpdateKillRate(tick);
+                }
+                if (!_riftSummaryActive)
+                {
+                    bool guardianReached = freshPhase && (_bossStartTick > 0 || _riftPeakProgress >= 99);
+                    // An old reward step can briefly survive into the new run’s initial frames.
+                    if (guardianReached && (reward || IsUrshiVisible()))
+                    {
+                        FreezeCompletedRiftTimers(tick);
+                        return;
+                    }
+
+                    if (freshPhase && IsGreaterRiftGuardianPhase(step,progress))
+                        StartBossTimerIfNeeded(tick, "guardian-phase");
                     UpdateBossState(tick);
+                    if (!_uptimeRunComplete) UpdateRiftUptime(tick,me);
+                    if (ShowStricken && _bossStartTick > 0)
+                        UpdateStrickenEstimator(tick);
                 }
-
-                // Additional completion signal in case the alive->dead transition is missed.
-                if (!_riftSummaryActive && _bossStartTick > 0 && IsUrshiVisible())
-                    FreezeCompletedRiftTimers(tick, "urshi-visible-in-gr");
-
-                // Stricken is useful only for the guardian fight. Keep the estimator and
-                // damage attribution completely dormant during normal rift progression.
-                if (ShowStricken && _bossStartTick > 0 && !_riftSummaryActive)
-                    UpdateStrickenEstimator(tick);
-
                 return;
             }
 
-            // Completion signal outside GR. Do not freeze simply because the player left the GR
-            // after boss phase started; that can happen during town portals. Freeze only when
-            // Urshi/reward state is visible.
-            if (!_riftSummaryActive &&
-                _riftSessionActive &&
-                _bossStartTick > 0 &&
-                (IsUrshiVisible() || IsGreaterRiftGuardianDead()))
+            PauseRiftUptime();
+            if (ShowBuffUptime && _uptimeEligibleTicks == 0 && me.HasValidActor)
+                RefreshUptimeGear(tick,me);
+            if (!_riftSummaryActive && _riftSessionActive
+                && (_bossStartTick > 0 || _riftPeakProgress >= 99)
+                && (reward || IsUrshiVisible()))
             {
-                FreezeCompletedRiftTimers(tick, IsUrshiVisible()
-                    ? "urshi-visible-outside-gr"
-                    : "guardian-dead-outside-gr");
+                FreezeCompletedRiftTimers(tick);
                 return;
             }
 
-            if (_riftSummaryActive)
-            {
-                if (!IsCompletedRiftSummaryStillValid(tick))
-                    ResetVolatileState(false);
+            if (_riftSummaryActive) return;
 
-                return;
-            }
+            if (inNR) UpdateKillRate(tick);
+            // A temporary portal before the Guardian must preserve the same run too.
+            else if (!_riftSessionActive) ResetVolatileState(false);
+        }
 
-            if (inNR)
-            {
-                UpdateKillRate(tick);
-                return;
-            }
+        private static bool IsFreshRiftProgress(double progress,uint step)
+        {
+            return progress >= 0 && progress < 99 && step != 16 && !IsGreaterRiftRewardStep(step);
+        }
 
-            // Do not immediately destroy an active GR session during the short transition after
-            // boss death. If Urshi appears, the block above freezes the timers.
-            if (_riftSessionActive && _bossStartTick > 0)
-                return;
+        private static bool HasFreshRiftPhase(double progress,uint step,int quest,int previousQuest)
+        {
+            // New quest identity alone does not clear an old progress reading of 100%.
+            return IsFreshRiftProgress(progress,step) || (previousQuest > 0 && quest > previousQuest
+                && (step == 16 || IsGreaterRiftRewardStep(step)));
+        }
 
-            ResetVolatileState(false);
+        private static bool IsNewGreaterRiftRun(int previousNative,int native,int observedStart,
+            int previousQuest,int quest,bool completed,bool hasProgress,double progress,uint step)
+        {
+            bool freshProgress = IsFreshRiftProgress(progress,step);
+            if (previousNative > 0 && native > previousNative) return true;
+            if (native > 0 && previousNative == 0 && (completed || hasProgress) && native > observedStart
+                && freshProgress) return true;
+            return freshProgress && (completed || hasProgress) && previousQuest > 0 && quest > previousQuest
+                && (native == 0 || previousNative == 0);
         }
 
         private int ReadNativeGreaterRiftStartTick()
@@ -809,93 +914,26 @@ namespace Turbo.Plugins.s7o
         }
 
 
-        private uint GetGreaterRiftQuestStepId()
+        private static IQuest FindGreaterRiftQuest(IEnumerable<IQuest> quests)
         {
-            try
+            if (quests == null) return null;
+            IQuest current = null;
+            foreach (var quest in quests)
             {
-                if (Hud.Game == null || Hud.Game.Quests == null)
-                    return 0;
-
-                var quest = Hud.Game.Quests.FirstOrDefault(q =>
-                    q != null &&
-                    q.SnoQuest != null &&
-                    q.SnoQuest.Sno == 382695);
-
-                return quest != null ? quest.QuestStepId : 0;
+                if (quest == null || quest.SnoQuest == null || quest.SnoQuest.Sno != 382695u) continue;
+                if (current == null || quest.CreatedOn > current.CreatedOn) current = quest;
             }
-            catch
-            {
-                return 0;
-            }
+            return current;
         }
 
-        private bool IsGreaterRiftGuardianPhase()
+        private static bool IsGreaterRiftGuardianPhase(uint step,double progress)
         {
-            uint step = GetGreaterRiftQuestStepId();
-
-            // LightningMOD-style native signal:
-            // step 16 means the Greater Rift Guardian phase is active.
-            if (step == 16)
-                return true;
-
-            // Fallback for HUD states where RiftPercentage still reports completion directly.
-            try
-            {
-                return Hud.Game != null &&
-                       Hud.Game.Me != null &&
-                       Hud.Game.Me.InGreaterRift &&
-                       Hud.Game.RiftPercentage >= 100.0d;
-            }
-            catch
-            {
-                return false;
-            }
+            return !IsGreaterRiftRewardStep(step) && (progress >= 100 || (step == 16 && progress >= 99));
         }
 
-        private bool IsGreaterRiftGuardianDead()
+        private static bool IsGreaterRiftRewardStep(uint step)
         {
-            try
-            {
-                uint step = GetGreaterRiftQuestStepId();
-
-                // Native Greater Rift guardian-dead / reward steps.
-                // Do not freeze timers from dead boss-like monsters, since stale or spawned
-                // boss-priority actors can remain visible while the actual guardian is alive.
-                return step == 5 || step == 10 || step == 34 || step == 46;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        private bool HasNewGreaterRiftStartedWhileSummaryActive()
-        {
-            if (!_riftSummaryActive)
-                return false;
-
-            try
-            {
-                if (Hud.Game == null || Hud.Game.Me == null)
-                    return false;
-
-                if (!Hud.Game.Me.InGreaterRift)
-                    return false;
-
-                // If we are back in a GR below 100%, this is a new run.
-                if (Hud.Game.RiftPercentage < 100.0d)
-                    return true;
-
-                int nativeStartTick = ReadNativeGreaterRiftStartTick();
-
-                return nativeStartTick > 0 &&
-                       _riftStartTick > 0 &&
-                       nativeStartTick != _riftStartTick;
-            }
-            catch
-            {
-                return false;
-            }
+            return step == 5 || step == 10 || step == 34 || step == 46;
         }
 
         private bool IsGreaterRiftBarVisible()
@@ -911,47 +949,27 @@ namespace Turbo.Plugins.s7o
             }
         }
 
-        private void EnsureGreaterRiftSession(int tick)
+        private void EnsureGreaterRiftSession(int tick,int nativeStart,int questCreated)
         {
-            int nativeStartTick = ReadNativeGreaterRiftStartTick();
-
             if (!_riftSessionActive)
             {
                 _riftSessionActive = true;
-                _riftSummaryActive = false;
-
-                _riftStartTick = nativeStartTick > 0 ? nativeStartTick : tick;
-                _riftCompleteTick = 0;
-
-                _bossSeenThisRift = false;
-                _bossActive = false;
-                _bossStartTick = 0;
-                _bossEndTick = 0;
+                _riftStartTick = nativeStart > 0 ? nativeStart : tick;
             }
-            else
+            if (_riftNativeStartTick == 0 && nativeStart > 0)
             {
-                // Keep the timer aligned with the native GR start tick when available.
-                // This prevents the custom elapsed timer from lagging behind the native timer.
-                if (nativeStartTick > 0)
-                    _riftStartTick = nativeStartTick;
-                else if (_riftStartTick <= 0)
-                    _riftStartTick = tick;
+                _riftNativeStartTick = nativeStart;
+                _riftStartTick = nativeStart;
             }
+            if (_riftQuestCreated == 0 && questCreated > 0)
+                _riftQuestCreated = questCreated;
         }
-        private void FreezeCompletedRiftTimers(int tick, string reason)
+
+        private void FreezeCompletedRiftTimers(int tick)
         {
-            if (!_riftSessionActive)
-                return;
-
-            if (_riftSummaryActive)
-                return;
-
-            int nativeStartTick = ReadNativeGreaterRiftStartTick();
-
-            if (nativeStartTick > 0)
-                _riftStartTick = nativeStartTick;
-            else if (_riftStartTick <= 0)
-                _riftStartTick = tick;
+            if (!_riftSessionActive || _riftSummaryActive) return;
+            _uptimeRunComplete = true;
+            PauseRiftUptime();
 
             _riftCompleteTick = tick;
 
@@ -975,61 +993,81 @@ namespace Turbo.Plugins.s7o
             else if (!_lastGreaterRiftBarRect.IsEmpty)
                 _summaryGreaterRiftBarRect = _lastGreaterRiftBarRect;
 
-            _summaryUrshiSeenInTown = false;
-            _summaryUrshiMissingInTownSinceTick = 0;
+            _summaryCloseCandidateTick = 0;
 
         }
 
-        private bool IsCompletedRiftSummaryStillValid(int tick)
+        private bool HasRiftClosed(int tick,IQuest quest,bool questsReadable,int nativeStart,double progress,bool inGR)
         {
-            if (!_riftSummaryActive)
-                return false;
-
-            try
-            {
-                // Keep through transient invalid/loading frames.
-                if (Hud.Game == null || !Hud.Game.IsInGame || Hud.Game.Me == null)
-                    return true;
-
-                // If a new GR starts, immediately clear stale frozen timers so RP stats
-                // and the normal next-run display can resume.
-                if (HasNewGreaterRiftStartedWhileSummaryActive())
-                    return false;
-
-                // While still inside the completed rift, keep the frozen summary.
-                if (Hud.Game.Me.InGreaterRift)
-                    return Hud.Game.RiftPercentage >= 100.0d;
-
-                // Outside town can include rift-to-town loading/transition.
-                if (!Hud.Game.IsInTown)
-                    return true;
-
-                // In town after the rift is closed, RiftPercentage should reset.
-                // This is the strongest simple clear signal.
-                if (Hud.Game.RiftPercentage < 1.0d)
-                    return false;
-
-                // While the completed GR reward/progress bar is still visible, keep timers.
-                if (IsGreaterRiftBarVisible())
-                {
-                    _summaryUrshiMissingInTownSinceTick = 0;
-                    return true;
-                }
-
-                // If the GR bar disappeared in town, clear after a short grace window.
-                // This avoids clearing on one-frame UI flicker.
-                if (_summaryUrshiMissingInTownSinceTick <= 0)
-                {
-                    _summaryUrshiMissingInTownSinceTick = tick;
-                    return true;
-                }
-
-                return tick - _summaryUrshiMissingInTownSinceTick < CompletedRiftTownClearGraceTicks;
-            }
-            catch
-            {
+            bool matchingQuest = quest != null
+                && (_previousRiftQuestCreated <= 0 || quest.CreatedOn > _previousRiftQuestCreated)
+                && (_riftQuestCreated <= 0 || quest.CreatedOn == _riftQuestCreated);
+            if (matchingQuest && quest.State == QuestState.completed)
                 return true;
+
+            bool confirmedProgressReset = false;
+            if (_riftSummaryActive)
+            {
+                uint area = Hud.Game.Me.SnoArea?.Sno ?? 0u;
+                if (area != _summaryProgressArea)
+                {
+                    _summaryProgressArea = area;
+                    _summaryFullProgressSinceTick = 0;
+                    _summarySawStableFullProgress = false;
+                    _summaryCloseCandidateTick = 0;
+                }
+
+                // A town transition can briefly report zero. Establish a full-progress
+                // baseline in the same area before treating a sustained reset as turn-in.
+                if (area != 0 && progress >= 99)
+                {
+                    if (_summaryFullProgressSinceTick == 0) _summaryFullProgressSinceTick = tick;
+                    if (tick - _summaryFullProgressSinceTick >= 30) _summarySawStableFullProgress = true;
+                }
+                else _summaryFullProgressSinceTick = 0;
+
+                bool rewardStep = matchingQuest && IsGreaterRiftRewardStep(quest.QuestStepId);
+                if (rewardStep) _summarySawRewardStep = true;
+                bool rewardEnded = matchingQuest && _summarySawRewardStep && !rewardStep
+                    && (quest.QuestStepId != 0 || quest.State == QuestState.none || nativeStart == 0);
+                bool progressReset = progress == 0d;
+                // The quest can retain its reward step and the event can retain its start
+                // after turn-in. A same-area progress reset is independent of those fields.
+                confirmedProgressReset = progressReset && (_summarySawStableFullProgress || rewardEnded);
             }
+
+            bool closeCandidate = confirmedProgressReset;
+            bool knownRun = _riftQuestCreated > 0 || _riftNativeStartTick > 0;
+            if (!closeCandidate && questsReadable && quest == null && knownRun)
+            {
+                bool progressCleared = progress >= 0 && progress < 1;
+                // Also clear an abandoned run when its quest, event and progress vanish
+                // outside the rift. Missing collections and ordinary portals are ambiguous.
+                closeCandidate = _riftSummaryActive
+                    ? progressCleared || (nativeStart == 0 && !IsGreaterRiftBarVisible())
+                    : !inGR && nativeStart == 0 && progressCleared;
+            }
+
+            if (!closeCandidate)
+            {
+                _summaryCloseCandidateTick = 0;
+                return false;
+            }
+            if (_summaryCloseCandidateTick == 0) _summaryCloseCandidateTick = tick;
+            int confirmTicks = confirmedProgressReset
+                ? Math.Min(ConfirmedRiftProgressResetTicks,CompletedRiftTownClearGraceTicks)
+                : CompletedRiftTownClearGraceTicks;
+            return tick - _summaryCloseCandidateTick >= confirmTicks;
+        }
+
+        private void CloseTrackedRift(int tick)
+        {
+            _closedRiftTick = tick;
+            _uptimeRunComplete = true;
+            if (_riftNativeStartTick > 0) _uptimeNativeStartTick = _riftNativeStartTick;
+            if (_riftQuestCreated > 0) _uptimeQuestCreated = _riftQuestCreated;
+            ResetVolatileState(true);
+            UpdateNearbyRpSnapshot(false);
         }
 
         private bool IsUrshiVisible()
@@ -1057,14 +1095,20 @@ namespace Turbo.Plugins.s7o
             _riftSummaryActive = false;
             _riftStartTick = 0;
             _riftCompleteTick = 0;
+            _riftNativeStartTick = _riftQuestCreated = _previousRiftQuestCreated = _previousRiftNativeStartTick = 0;
+            _riftWaitingForFreshQuest = false;
+            _riftPeakProgress = 0;
+            PauseRiftUptime();
 
             _bossSeenThisRift = false;
             _bossEndTick = 0;
 
             _lastGreaterRiftBarRect = RectangleF.Empty;
             _summaryGreaterRiftBarRect = RectangleF.Empty;
-            _summaryUrshiSeenInTown = false;
-            _summaryUrshiMissingInTownSinceTick = 0;
+            _summaryCloseCandidateTick = 0;
+            _summaryProgressArea = 0;
+            _summaryFullProgressSinceTick = 0;
+            _summarySawStableFullProgress = _summarySawRewardStep = false;
 
             _bossActive = false;
             _bossStartTick = 0;
@@ -1171,7 +1215,7 @@ namespace Turbo.Plugins.s7o
             // Important:
             // Do not freeze here. The boss can disappear from AliveMonsters when out of range,
             // off-screen, teleporting, phased, or not currently collected by FreeHUD.
-            // Freezing is handled only by IsGreaterRiftGuardianDead().
+            // AfterCollect freezes the timer when the quest or Urshi confirms completion.
         }
 
         // ── PaintWorld: Greater Rift pylon party floor status ─────────────────
@@ -1690,6 +1734,10 @@ namespace Turbo.Plugins.s7o
                 if (PylonPartyStatusDrawOnTopLayer && PylonPartyStatusUseAfterClipTopLayer)
                     PaintPylonPartyFloorStatusLayer();
 
+                // The HUD Menu button is painted in AfterClip at a lower Order.
+                if (Hud.Game != null && Hud.Game.IsInGame && Hud.Game.Me != null)
+                    DrawRiftUptime();
+                else CloseUptimeHover();
                 return;
             }
 
@@ -1699,7 +1747,7 @@ namespace Turbo.Plugins.s7o
             if (ShowGreaterRiftKeys)
                 DrawGreaterRiftKeyLabel();
 
-            bool inGR = Hud.Game.Me.InGreaterRift;
+            bool inGR = !Hud.Game.IsInTown && (Hud.Game.Me.InGreaterRift || Hud.Game.SpecialArea == SpecialArea.GreaterRift);
             bool inNR = !inGR && Hud.Game.RiftPercentage > 0 && !Hud.Game.IsInTown;
             bool showCompletedGrSummary = _riftSummaryActive && _riftStartTick > 0;
 
@@ -1924,6 +1972,412 @@ namespace Turbo.Plugins.s7o
             catch
             {
             }
+        }
+
+        private void PauseRiftUptime()
+        {
+            _uptimeLastTick = -1;
+            _uptimeLastMask = _uptimeLastSquirt = 0;
+        }
+
+        private bool IsCompletedUptimeRun(int nativeStart,int questCreated)
+        {
+            if (!_uptimeRunComplete) return false;
+            if (nativeStart > 0 && _uptimeNativeStartTick > 0)
+                return nativeStart == _uptimeNativeStartTick;
+
+            return questCreated > 0 && questCreated == _uptimeQuestCreated;
+        }
+
+        private void BeginRiftUptime()
+        {
+            PauseRiftUptime();
+            _closedRiftTick = 0;
+            _uptimeNativeStartTick = _uptimeQuestCreated = 0;
+            _uptimeRunComplete = false;
+            _uptimeGearTick = -1;
+        }
+
+        private void ResetRiftUptime()
+        {
+            BeginRiftUptime();
+            ClearUptimeTotals();
+            _uptimeGearMask = 1 << UptimeOculus;
+            CloseUptimeHover();
+        }
+
+        private void ClearUptimeTotals()
+        {
+            PauseRiftUptime();
+            _uptimeEligibleTicks = _uptimeSquirtStackTicks = 0;
+            Array.Clear(_uptimeOnTicks,0,_uptimeOnTicks.Length);
+        }
+
+        private static int ValidUptimeDelta(int lastTick,int tick)
+        {
+            int delta = tick - lastTick;
+            return lastTick >= 0 && delta > 0 && delta <= 60 ? delta : 0;
+        }
+
+        private void SampleRiftUptime(int tick,int activeMask,int squirt)
+        {
+            int delta = ValidUptimeDelta(_uptimeLastTick,tick);
+            if (delta > 0)
+            {
+                _uptimeEligibleTicks += delta;
+                for (int i = 0;i < _uptimeOnTicks.Length;i++)
+                    if ((_uptimeLastMask & (1 << i)) != 0) _uptimeOnTicks[i] += delta;
+                _uptimeSquirtStackTicks += (long)delta * _uptimeLastSquirt;
+            }
+            _uptimeLastTick = tick;
+            _uptimeLastMask = activeMask;
+            _uptimeLastSquirt = squirt;
+        }
+
+        private void UpdateRiftUptime(int tick,IPlayer me)
+        {
+            if (!ShowBuffUptime || Hud.Game.IsPaused || Hud.Game.IsInTown || me.IsDead
+                || me.IsDeadSafeCheck || !me.HasValidActor || me.Powers == null)
+            {
+                PauseRiftUptime();
+                return;
+            }
+            if (me.Powers.BuffIsActive(Hud.Sno.SnoPowers.Generic_ActorGhostedBuff.Sno))
+            {
+                PauseRiftUptime();
+                return;
+            }
+
+            RefreshUptimeGear(tick,me);
+            int active = 0, squirt = 0;
+            var powers = Hud.Sno.SnoPowers;
+            if (me.Powers.BuffIsActive(powers.OculusRing.Sno,2)) active |= 1 << UptimeOculus;
+            if ((_uptimeGearMask & (1 << UptimeFlyingDragon)) != 0)
+            {
+                var buff = me.Powers.GetBuff(powers.FlyingDragon.Sno);
+                if (IsFlyingDragonProcActive(buff?.TimeLeftSeconds)) active |= 1 << UptimeFlyingDragon;
+            }
+            if ((_uptimeGearMask & (1 << UptimeSquirt)) != 0)
+            {
+                var buff = me.Powers.GetBuff(powers.SquirtsNecklace.Sno);
+                if (buff != null && buff.Active) squirt = SquirtUptimeStacks(buff.IconCounts);
+            }
+            SampleRiftUptime(tick,active,squirt);
+        }
+
+        private static bool IsFlyingDragonProcActive(double[] remaining)
+        {
+            // Slot 0 persists while equipped. Slot 1 times the attack-speed proc.
+            return remaining != null && remaining.Length > 1 && remaining[1] > 0
+                && !double.IsInfinity(remaining[1]);
+        }
+
+        private static int SquirtUptimeStacks(int[] counts)
+        {
+            int stacks = 0;
+            if (counts != null)
+                foreach (int count in counts) stacks = Math.Max(stacks,count);
+            return Math.Min(10,stacks);
+        }
+
+        private void RefreshUptimeGear(int tick,IPlayer me)
+        {
+            if (_uptimeGearTick >= 0 && tick - _uptimeGearTick < 60) return;
+            var powers = Hud.Sno.SnoPowers;
+            uint squirt = powers.SquirtsNecklace.Sno, dragon = powers.FlyingDragon.Sno;
+            int mask = (1 << UptimeOculus)
+                | UptimeItemMask(me.CubeSnoItem1,squirt,dragon) | UptimeItemMask(me.CubeSnoItem2,squirt,dragon)
+                | UptimeItemMask(me.CubeSnoItem3,squirt,dragon) | UptimeItemMask(me.CubeSnoItem4,squirt,dragon);
+            var items = Hud.Game.Items;
+            if (items == null) return;
+            foreach (var item in items)
+            {
+                if (item == null || (item.Location != ItemLocation.Neck
+                    && item.Location != ItemLocation.RightHand && item.Location != ItemLocation.LeftHand)) continue;
+                mask |= UptimeItemMask(item.SnoItem,squirt,dragon);
+            }
+            _uptimeGearMask = mask;
+            _uptimeGearTick = tick;
+        }
+
+        private static int UptimeItemMask(ISnoItem item,uint squirt,uint dragon)
+        {
+            var power = item?.LegendaryPower;
+            if (power == null) return 0;
+            if (power.Sno == squirt) return 1 << UptimeSquirt;
+            return power.Sno == dragon ? 1 << UptimeFlyingDragon : 0;
+        }
+
+        private static int SelectUptimeMetric(int selection,int available,bool monk)
+        {
+            if (selection >= 0 && selection <= UptimeFlyingDragon && (available & (1 << selection)) != 0)
+                return selection;
+            return monk && (available & (1 << UptimeFlyingDragon)) != 0 ? UptimeFlyingDragon : UptimeOculus;
+        }
+
+        private static double RatioForUptime(int row,long ticks,long onTicks,long stackTicks)
+        {
+            if (ticks <= 0) return double.NaN;
+            return row == UptimeSquirt ? stackTicks / (10.0 * ticks) : onTicks / (double)ticks;
+        }
+
+        private string UptimeValue(int row,CultureInfo culture)
+        {
+            double value = RatioForUptime(row,_uptimeEligibleTicks,_uptimeOnTicks[row],_uptimeSquirtStackTicks);
+            return (double.IsNaN(value) ? 0d : value * 100).ToString("0.0",culture) + "%";
+        }
+
+        private string UptimeName(int row)
+        {
+            var powers = Hud.Sno.SnoPowers;
+            if (row == UptimeOculus) return powers.OculusRing.NameLocalized ?? "Oculus";
+            if (row == UptimeFlyingDragon) return powers.FlyingDragon.NameLocalized ?? "Flying Dragon";
+            return s7o_Localization.Format("overlay.rift_info.uptime.weighted", "{0} (weighted)",
+                powers.SquirtsNecklace.NameLocalized ?? "Squirt's Necklace");
+        }
+
+        private void CloseUptimeHover()
+        {
+            CollapseUptimePanel();
+            _uptimeButtons = null;
+        }
+
+        private void CollapseUptimePanel()
+        {
+            _uptimeExpanded = false;
+            _uptimeHoverRow = -1;
+        }
+
+        private UptimeControl UptimeControlAt(int x,int y)
+        {
+            var buttons = _uptimeButtons;
+            if (buttons == null || !Enabled || !ShowBuffUptime) return UptimeControl.None;
+            if (buttons.Pin.Contains(x,y)) return UptimeControl.Pin;
+            return buttons.Reset.Contains(x,y) ? UptimeControl.Reset : UptimeControl.None;
+        }
+
+        public bool MouseClickShouldBeBlocked(MouseButtons button,int x,int y)
+        {
+            return button == MouseButtons.Left && UptimeControlAt(x,y) != UptimeControl.None;
+        }
+
+        public bool MouseDown(MouseButtons button)
+        {
+            if (button != MouseButtons.Left) return false;
+            _uptimePressedControl = UptimeControlAt(Hud.Window.CursorX,Hud.Window.CursorY);
+            return _uptimePressedControl != UptimeControl.None;
+        }
+
+        public bool MouseUp(MouseButtons button)
+        {
+            if (button != MouseButtons.Left) return false;
+            var pressed = _uptimePressedControl;
+            _uptimePressedControl = UptimeControl.None;
+            if (pressed == UptimeControl.None) return false;
+            if (pressed == UptimeControlAt(Hud.Window.CursorX,Hud.Window.CursorY))
+            {
+                if (pressed == UptimeControl.Pin)
+                {
+                    _uptimePinned = !_uptimePinned;
+                    CollapseUptimePanel();
+                }
+                else ClearUptimeTotals();
+            }
+            return true;
+        }
+
+        private static bool TryLayoutPinnedUptime(float width,float height,float panelWidth,
+            float panelHeight,RectangleF orb,out RectangleF panel)
+        {
+            panel = RectangleF.Empty;
+            float gap = Math.Max(5,height * .006f);
+            float left = width - gap - panelWidth;
+            if (left < gap || panelHeight <= 0) return false;
+            // Leave room for the bottom-right social buttons and their badges.
+            float bottom = height * .90f - gap;
+            float orbRight = Math.Max(orb.Right,width * .5f + height * .54f);
+            if (left < orbRight + gap)
+            {
+                float orbTop = orb.Height > 0 ? orb.Top : height * .83f;
+                bottom = Math.Min(bottom,orbTop - gap);
+            }
+            if (bottom - panelHeight < gap) return false;
+            panel = new RectangleF(left,bottom - panelHeight,panelWidth,panelHeight);
+            return true;
+        }
+
+        private void DrawUptimeButtons(RectangleF label,int x,int y)
+        {
+            float size = label.Height;
+            var reset = new RectangleF(label.Right - size,label.Top,size,size);
+            var pin = new RectangleF(reset.Left - size - UptimeButtonGap,label.Top,size,size);
+            var buttons = _uptimeButtons;
+            if (buttons == null || !buttons.Reset.Equals(reset) || !buttons.Pin.Equals(pin))
+                _uptimeButtons = new UptimeButtons(pin,reset);
+
+            if (reset.Contains(x,y))
+            {
+                _uptimeHighlight.DrawRectangle(reset);
+                _uptimeHoverOutline.DrawRectangle(reset);
+            }
+            if (_uptimePinned || pin.Contains(x,y)) _uptimeHighlight.DrawRectangle(pin);
+
+            float r = size * .5f, rx = reset.Left + r, px = pin.Left + r, cy = label.Top + r;
+            _uptimeHoverOutline.DrawLine(rx - 3,cy - 3,rx + 3,cy + 3);
+            _uptimeHoverOutline.DrawLine(rx + 3,cy - 3,rx - 3,cy + 3);
+
+            // Angled pushpin outline with a diagonal needle.
+            _uptimePinStroke.DrawLine(px,cy - 5,px + 5,cy);
+            _uptimePinStroke.DrawLine(px + 5,cy,px + 4,cy + 1);
+            _uptimePinStroke.DrawLine(px + 4,cy + 1,px + 3,cy);
+            _uptimePinStroke.DrawLine(px + 3,cy,px + 1,cy + 2);
+            _uptimePinStroke.DrawLine(px + 1,cy + 2,px - 2,cy - 1);
+            _uptimePinStroke.DrawLine(px - 2,cy - 1,px + 1,cy - 4);
+            _uptimePinStroke.DrawLine(px - .5f,cy + .5f,px - 4,cy + 4);
+        }
+
+        private static bool TryLayoutUptime(RectangleF bottom,float viewportWidth,float viewportHeight,
+            float labelWidth,float labelHeight,float panelWidth,float panelHeight,out RectangleF label,out RectangleF panel)
+        {
+            label = panel = RectangleF.Empty;
+            if (bottom.Width <= 0 || bottom.Height <= 0 || viewportWidth <= 0 || viewportHeight <= 0) return false;
+            float gap = Math.Max(4,bottom.Height * .04f), right = viewportWidth - gap;
+            if (panelWidth > right - gap || labelWidth > right - gap) return false;
+            // The default Blood Shard decorator uses x=.664, width=.038, y=.88.
+            float x = Math.Max(gap,bottom.Left + bottom.Width * .702f + gap);
+            float y = Math.Min(viewportHeight - 1,bottom.Bottom) - labelHeight;
+            if (x + labelWidth > right)
+            {
+                x = right - labelWidth;
+                y = Math.Min(y,bottom.Top + bottom.Height * .88f - labelHeight - gap);
+            }
+            float panelX = Math.Max(gap,Math.Min(x,right - panelWidth));
+            if (panelX < bottom.Left + bottom.Width * .702f)
+                y = Math.Min(y,bottom.Top + bottom.Height * .88f);
+            if (y < panelHeight + gap) return false;
+            label = new RectangleF(x,y,labelWidth,labelHeight);
+            panel = new RectangleF(panelX,y - panelHeight,panelWidth,panelHeight);
+            return true;
+        }
+
+        private int TrackUptimeHover(int row,int now)
+        {
+            if (row != _uptimeHoverRow)
+            {
+                _uptimeHoverRow = row;
+                _uptimeHoverAt = now;
+            }
+            return row >= 0 && unchecked(now - _uptimeHoverAt) >= UptimeHoverDwellMs ? row : -1;
+        }
+
+        private void DrawRiftUptime()
+        {
+            if (!ShowBuffUptime || Hud.Render.UiHidden || !Hud.Window.IsForeground || Hud.Game.IsLoading)
+            {
+                CloseUptimeHover();
+                return;
+            }
+
+            // A popup can hide the action bar or temporarily clear its bounds.
+            var bottom = Hud.Render.InGameBottomHudUiElement?.Rectangle ?? RectangleF.Empty;
+            if (bottom.Width > 0 && bottom.Height > 0) _uptimeBottomHudBounds = bottom;
+            else bottom = _uptimeBottomHudBounds;
+            var culture = RiftNumberCulture();
+            var me = Hud.Game.Me;
+            bool monk = me.HeroClassDefinition != null && me.HeroClassDefinition.HeroClass == HeroClass.Monk;
+            int selected = SelectUptimeMetric(_uptimeUserSelection,_uptimeGearMask,monk);
+            const string formatKey = "overlay.rift_info.uptime.label";
+            const string format = "{0} Uptime";
+            float pad = Math.Max(4,bottom.Height * .045f);
+            var exemplar = _uptimeLabelFont.GetTextLayout(s7o_Localization.Format(formatKey,format,"100.0%"));
+            float textWidth = exemplar.Metrics.Width + 2 * Math.Max(3,bottom.Height * .022f);
+            float labelHeight = Math.Max(14,(float)Math.Ceiling(exemplar.Metrics.Height) + 2);
+            float labelWidth = textWidth + 2 * (labelHeight + UptimeButtonGap);
+            var valueMetrics = _uptimeFont.GetTextLayout("100.0%").Metrics;
+            float rowHeight = Math.Max(17,valueMetrics.Height + 6);
+            var mouseX = Hud.Window.CursorX;
+            var mouseY = Hud.Window.CursorY;
+
+            var hint = _uptimeHintFont.GetTextLayout(s7o_Localization.Get("overlay.rift_info.uptime.hover","Hover to select"));
+            var names = new SharpDX.DirectWrite.TextLayout[3];
+            int rows = 0;
+            float panelWidth = Math.Max(textWidth,hint.Metrics.Width + pad * 2);
+            for (int i = 0;i < names.Length;i++)
+            {
+                if ((_uptimeGearMask & (1 << i)) == 0) continue;
+                names[i] = _uptimeFont.GetTextLayout(UptimeName(i));
+                panelWidth = Math.Max(panelWidth,names[i].Metrics.Width + valueMetrics.Width + pad * 5);
+                rows++;
+            }
+
+            float headerHeight = Math.Max(19,hint.Metrics.Height + pad);
+            float panelHeight = headerHeight + rowHeight * rows + pad;
+            RectangleF label,panel;
+            var viewport = Hud.Window.Size;
+            bool hoverLayout = TryLayoutUptime(bottom,viewport.Width,viewport.Height,
+                labelWidth,labelHeight,panelWidth,panelHeight,out label,out panel);
+            if (!hoverLayout && !TryLayoutUptime(bottom,viewport.Width,viewport.Height,
+                    labelWidth,labelHeight,labelWidth,0,out label,out panel))
+            {
+                CloseUptimeHover();
+                return;
+            }
+
+            bool showPanel;
+            if (_uptimePinned)
+            {
+                var orb = _uptimeResourceOrb?.Rectangle ?? RectangleF.Empty;
+                showPanel = TryLayoutPinnedUptime(viewport.Width,viewport.Height,panelWidth,panelHeight,orb,out panel);
+            }
+            else
+                showPanel = hoverLayout && (label.Contains(mouseX,mouseY)
+                    || (_uptimeExpanded && panel.Contains(mouseX,mouseY)));
+
+            if (showPanel)
+            {
+                if (!_uptimeLastLabel.Equals(label) || !_uptimeLastPanel.Equals(panel)) _uptimeHoverRow = -1;
+                _uptimeLastLabel = label;
+                _uptimeLastPanel = panel;
+                _uptimeExpanded = true;
+                (_uptimePinned ? _uptimePinnedBackground : _uptimeBackground)
+                    .DrawRectangle(panel.Left,panel.Top,panel.Width,panel.Height);
+                _uptimeHintFont.DrawText(hint,panel.Left + pad,panel.Top + pad * .5f);
+                float y = panel.Top + headerHeight;
+                int hoverRow = -1;
+                for (int i = 0;i < names.Length;i++)
+                {
+                    if (names[i] == null) continue;
+                    if (new RectangleF(panel.Left,y,panel.Width,rowHeight).Contains(mouseX,mouseY))
+                        hoverRow = i;
+                    y += rowHeight;
+                }
+
+                int choice = TrackUptimeHover(hoverRow,Environment.TickCount);
+                if (choice >= 0) _uptimeUserSelection = selected = choice;
+                y = panel.Top + headerHeight;
+                for (int i = 0;i < names.Length;i++)
+                {
+                    if (names[i] == null) continue;
+                    if (i == selected)
+                        _uptimeHighlight.DrawRectangle(panel.Left + 1,y,panel.Width - 2,rowHeight);
+                    else if (i == hoverRow)
+                        _uptimeHoverOutline.DrawRectangle(panel.Left + 1,y + 1,panel.Width - 2,rowHeight - 2);
+                    (i == selected ? _uptimeGreen : _uptimeRed).DrawEllipse(
+                        panel.Left + pad * 1.25f,y + rowHeight * .5f,2.5f,2.5f);
+                    var name = names[i];
+                    _uptimeFont.DrawText(name,panel.Left + pad * 2.4f,y + (rowHeight - name.Metrics.Height) * .5f);
+                    var value = _uptimeFont.GetTextLayout(UptimeValue(i,culture));
+                    _uptimeFont.DrawText(value,panel.Right - pad - value.Metrics.Width,y + (rowHeight - value.Metrics.Height) * .5f);
+                    y += rowHeight;
+                }
+            }
+            else CollapseUptimePanel();
+
+            var text = _uptimeLabelFont.GetTextLayout(s7o_Localization.Format(formatKey,format,UptimeValue(selected,culture)));
+            _uptimeBackground.DrawRectangle(label.Left,label.Top,label.Width,label.Height);
+            _uptimeLabelFont.DrawText(text,label.Left + (textWidth - text.Metrics.Width) * .5f,
+                label.Top + (label.Height - text.Metrics.Height) * .5f);
+            DrawUptimeButtons(label,mouseX,mouseY);
         }
 
         // ── Nearby RP panel ──────────────────────────────────────────────
@@ -2328,29 +2782,21 @@ namespace Turbo.Plugins.s7o
                 return true;
             }
 
-            return false;
+            // On a fast kill or a town transition the native bar can be unavailable.
+            // Use the normal right-side timer area until genuine bounds are observed.
+            var window = Hud.Window;
+            if (!_riftSessionActive || window == null) return false;
+            var size = window.Size;
+            if (size.Width <= 0 || size.Height <= 0) return false;
+            float barWidth = Math.Min(size.Width * .32f,size.Height * .30f);
+            rect = new RectangleF(size.Width - barWidth - size.Height * .015f,
+                size.Height * .54f,barWidth,size.Height * .035f);
+            return true;
         }
 
         private int GetRiftElapsedTicks()
         {
             int startTick = _riftStartTick;
-
-            // While the rift is still active, prefer the native GR start tick.
-            // Once frozen, keep using the stored _riftStartTick.
-            if (!_riftSummaryActive)
-            {
-                int nativeStartTick = ReadNativeGreaterRiftStartTick();
-                if (nativeStartTick > 0)
-                    startTick = nativeStartTick;
-            }
-
-            if (startTick <= 0)
-            {
-                int nativeStartTick = ReadNativeGreaterRiftStartTick();
-                if (nativeStartTick > 0)
-                    startTick = nativeStartTick;
-            }
-
             if (startTick <= 0)
                 return -1;
 
@@ -2382,6 +2828,23 @@ namespace Turbo.Plugins.s7o
             return elapsed < 0 ? 0 : elapsed;
         }
 
+        private static string FormatBossDuration(int ticks)
+        {
+            long tenths = (Math.Max(0,ticks) + 3L) / 6;
+            string label = s7o_Localization.Format("overlay.rift_info.boss", "Boss: {0}:{1:D2}",
+                tenths / 600, tenths / 10 % 60);
+            var culture = RiftNumberCulture();
+            return label + culture.NumberFormat.NumberDecimalSeparator + (tenths % 10).ToString(culture);
+        }
+
+        private static CultureInfo RiftNumberCulture()
+        {
+            string code = s7o_Localization.LanguageCode;
+            if (string.IsNullOrEmpty(code) || code.Length != 4) return CultureInfo.CurrentCulture;
+            try { return CultureInfo.GetCultureInfo(code.Insert(2,"-")); }
+            catch (CultureNotFoundException) { return CultureInfo.CurrentCulture; }
+        }
+
         private void DrawRiftTimerStack(RectangleF barRect)
         {
             bool drawBoss = ShowBossTimer &&
@@ -2403,9 +2866,7 @@ namespace Turbo.Plugins.s7o
 
             if (drawBoss)
             {
-                var ts = TimeSpan.FromSeconds(bossTicks / 60.0);
-                var bossText = s7o_Localization.Format("overlay.rift_info.boss", "Boss: {0}:{1:D2}", (int)ts.TotalMinutes, ts.Seconds);
-                bossLayout = BossFont.GetTextLayout(bossText);
+                bossLayout = BossFont.GetTextLayout(FormatBossDuration(bossTicks));
             }
 
             if (drawElapsed)
@@ -2426,22 +2887,10 @@ namespace Turbo.Plugins.s7o
                 float elapsedX = barRect.Left + RiftTimerHorizontalPadding;
                 float bossX = barRect.Right - bossLayout.Metrics.Width - RiftTimerHorizontalPadding;
 
-                // Fallback for narrow bars or unexpectedly long text:
-                // center both labels as a pair while preserving a gap.
-                if (elapsedX + elapsedLayout.Metrics.Width + RiftTimerMinGap > bossX)
-                {
-                    float totalWidth = elapsedLayout.Metrics.Width + RiftTimerMinGap + bossLayout.Metrics.Width;
-                    float startX = barRect.Left + (barRect.Width - totalWidth) * 0.5f;
-
-                    if (startX < barRect.Left + RiftTimerHorizontalPadding)
-                        startX = barRect.Left + RiftTimerHorizontalPadding;
-
-                    elapsedX = startX;
-                    bossX = elapsedX + elapsedLayout.Metrics.Width + RiftTimerMinGap;
-                }
-
                 TimeFont.DrawText(elapsedLayout, elapsedX, y);
-                BossFont.DrawText(bossLayout, bossX, y);
+                if (elapsedX + elapsedLayout.Metrics.Width + RiftTimerMinGap > bossX)
+                    y += elapsedLayout.Metrics.Height + 1;
+                BossFont.DrawText(bossLayout, Math.Max(barRect.Left,bossX), y);
                 return;
             }
 
