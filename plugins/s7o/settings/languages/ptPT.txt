@@ -4967,3 +4967,17 @@ sanctified.monk.target_control_key.description=Alterna os alvos de elite em grup
 sanctified.monk.target_control_key.invalid=Escolhe uma tecla compatível diferente do outro atalho do GenMonk.
 help.macro.sanctified_monk_target_control_key.title=Atalho de controlo de alvos
 help.macro.sanctified_monk_target_control_key.description=Prime enquanto a assistência de alvos em combate corpo a corpo estiver ativa. Em grupo, ativa ou desativa o foco no Juggernaut ou alterna entre elites próximos, dando prioridade ao alvo do outro monge quando disponível. A solo, ativa ou desativa a limpeza de inimigos à distância. Clica no botão e prime uma tecla livre para alterar o atalho. A predefinição é Ctrl. Esc cancela a atribuição.
+overlay.rift_info.uptime.label={0} de atividade
+overlay.rift_info.uptime.hover=Passe o cursor para selecionar
+overlay.rift_info.uptime.weighted={0} (ponderado)
+
+wol.assist.title=Assistência de Onda de Luz
+wol.assist.description=Mantém premida a tecla atribuída para ativar a assistência.
+wol.assist.key_prompt=Prime uma tecla para a assistência de Onda de Luz. Esc cancela.
+wol.assist.key_cancelled=Atribuição da tecla de Onda de Luz cancelada.
+wol.assist.key_unavailable=Escolhe uma tecla livre sem modificadores.
+wol.assist.key_set=Tecla de assistência de Onda de Luz definida como {0}.
+help.macro.wave_of_light_assist.title=Assistência de Onda de Luz
+help.macro.wave_of_light_assist.description=Liga ou desliga a assistência ao manter a tecla premida. Podes continuar a usar Onda de Luz manualmente.
+help.macro.wave_of_light_assist_hotkey.title=Tecla de assistência de Onda de Luz
+help.macro.wave_of_light_assist_hotkey.description=Clica e prime uma tecla livre. Mantém-na premida em combate para ativar a assistência. Esc cancela a atribuição.

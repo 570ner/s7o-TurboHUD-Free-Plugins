@@ -4967,3 +4967,17 @@ sanctified.monk.target_control_key.description=组队时切换精英目标，单
 sanctified.monk.target_control_key.invalid=请选择受支持且与另一个 GenMonk 热键不同的按键。
 help.macro.sanctified_monk_target_control_key.title=目标控制热键
 help.macro.sanctified_monk_target_control_key.description=近战目标辅助开启时按下。组队时切换对无畏精英的锁定，或在附近的精英之间切换，优先选择另一位武僧正在攻击的目标。单人时切换远程敌人清理。点击按键按钮并按下未绑定的键即可更改。默认为 Ctrl，按 Esc 取消设置。
+overlay.rift_info.uptime.label=覆盖率 {0}
+overlay.rift_info.uptime.hover=悬停选择
+overlay.rift_info.uptime.weighted={0}（层数加权）
+
+wol.assist.title=金钟破辅助
+wol.assist.description=按住已分配的按键以启用辅助。
+wol.assist.key_prompt=请按下金钟破辅助的快捷键。按 Esc 取消。
+wol.assist.key_cancelled=已取消设置金钟破辅助快捷键。
+wol.assist.key_unavailable=请选择一个未占用且无需修饰键的按键。
+wol.assist.key_set=金钟破辅助快捷键已设为 {0}。
+help.macro.wave_of_light_assist.title=金钟破辅助
+help.macro.wave_of_light_assist.description=切换按住按键时启用的辅助功能。关闭辅助后仍可手动施放金钟破。
+help.macro.wave_of_light_assist_hotkey.title=金钟破辅助快捷键
+help.macro.wave_of_light_assist_hotkey.description=点击后按下一个未占用的按键。战斗中按住该键即可启用辅助。按 Esc 取消设置。

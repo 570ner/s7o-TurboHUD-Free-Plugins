@@ -4969,3 +4969,17 @@ sanctified.monk.target_control_key.description=Cycle elite targets in groups or 
 sanctified.monk.target_control_key.invalid=Choose a supported key different from the other GenMonk hotkey.
 help.macro.sanctified_monk_target_control_key.title=Target Control Hotkey
 help.macro.sanctified_monk_target_control_key.description=Press while Melee Target Assist is active. In groups, toggle Juggernaut focus or cycle through nearby elites, favoring the other Monk’s target when available. In solo play, toggle cleanup of ranged enemies. Click the key button and press an unbound key to change it. Ctrl is the default. Escape cancels assignment.
+overlay.rift_info.uptime.label={0} Uptime
+overlay.rift_info.uptime.hover=Hover to select
+overlay.rift_info.uptime.weighted={0} (weighted)
+
+wol.assist.title=Wave of Light Assist
+wol.assist.description=Hold the assigned key to activate assist.
+wol.assist.key_prompt=Press a Wave of Light assist key. Escape cancels.
+wol.assist.key_cancelled=Wave of Light hotkey assignment cancelled.
+wol.assist.key_unavailable=Choose an unassigned key without modifiers.
+wol.assist.key_set=Wave of Light assist hotkey set to {0}.
+help.macro.wave_of_light_assist.title=Wave of Light Assist
+help.macro.wave_of_light_assist.description=Toggle hold-to-assist. Manual Wave of Light play remains available when assist is off.
+help.macro.wave_of_light_assist_hotkey.title=Wave of Light Assist Hotkey
+help.macro.wave_of_light_assist_hotkey.description=Click and press an unused key. Hold that key in combat to activate assist. Escape cancels assignment.

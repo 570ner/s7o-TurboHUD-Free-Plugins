@@ -4969,3 +4969,17 @@ sanctified.monk.target_control_key.description=Wechselt in Gruppen das Eliteziel
 sanctified.monk.target_control_key.invalid=Wähle eine unterstützte Taste, die sich von der anderen GenMonk-Taste unterscheidet.
 help.macro.sanctified_monk_target_control_key.title=Taste zur Zielsteuerung
 help.macro.sanctified_monk_target_control_key.description=Bei aktiver Nahkampf-Zielhilfe drücken. In Gruppen den Juggernaut-Fokus umschalten oder zwischen nahen Elitezielen wechseln. Das Ziel des anderen Mönchs hat dabei Vorrang, wenn es verfügbar ist. Solo die Jagd auf Fernkämpfer ein- oder ausschalten. Zum Ändern auf die Taste klicken und eine unbelegte Taste drücken. Standard ist Strg. Esc bricht die Zuweisung ab.
+overlay.rift_info.uptime.label={0} Aktivzeit
+overlay.rift_info.uptime.hover=Zum Auswählen darüberfahren
+overlay.rift_info.uptime.weighted={0} (gewichtet)
+
+wol.assist.title=Woge des Lichts – Assistenz
+wol.assist.description=Haltet die zugewiesene Taste gedrückt, um die Assistenz zu aktivieren.
+wol.assist.key_prompt=Drückt eine Taste für die Assistenz. Escape bricht ab.
+wol.assist.key_cancelled=Tastenzuweisung für Woge des Lichts abgebrochen.
+wol.assist.key_unavailable=Wählt eine freie Taste ohne Modifikator.
+wol.assist.key_set=Assistenztaste für Woge des Lichts auf {0} gesetzt.
+help.macro.wave_of_light_assist.title=Woge des Lichts – Assistenz
+help.macro.wave_of_light_assist.description=Schaltet die Assistenz beim Gedrückthalten ein oder aus. Woge des Lichts kann weiterhin manuell gespielt werden.
+help.macro.wave_of_light_assist_hotkey.title=Assistenztaste für Woge des Lichts
+help.macro.wave_of_light_assist_hotkey.description=Klickt hier und drückt eine freie Taste. Haltet sie im Kampf gedrückt, um die Assistenz zu aktivieren. Escape bricht die Zuweisung ab.

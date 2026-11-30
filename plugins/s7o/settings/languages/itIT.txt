@@ -4969,3 +4969,17 @@ sanctified.monk.target_control_key.description=Cambia élite in gruppo o attiva 
 sanctified.monk.target_control_key.invalid=Scegli un tasto supportato diverso dall’altro tasto di GenMonk.
 help.macro.sanctified_monk_target_control_key.title=Tasto controllo bersagli
 help.macro.sanctified_monk_target_control_key.description=Premilo mentre è attiva l’assistenza ai bersagli in mischia. In gruppo, attiva o disattiva il bersaglio Juggernaut oppure passa tra gli élite vicini, dando precedenza al bersaglio dell’altro monaco quando disponibile. In solitaria, attiva o disattiva la ricerca dei nemici a distanza. Per cambiarlo, fai clic sul pulsante e premi un tasto libero. Il predefinito è Ctrl. Esc annulla l’assegnazione.
+overlay.rift_info.uptime.label={0} di attività
+overlay.rift_info.uptime.hover=Passa il cursore per selezionare
+overlay.rift_info.uptime.weighted={0} (ponderato)
+
+wol.assist.title=Assistente Onda di Luce
+wol.assist.description=Tieni premuto il tasto assegnato per attivare l’assistenza.
+wol.assist.key_prompt=Premi un tasto per l’assistenza di Onda di Luce. Esc annulla.
+wol.assist.key_cancelled=Assegnazione del tasto di Onda di Luce annullata.
+wol.assist.key_unavailable=Scegli un tasto libero senza modificatori.
+wol.assist.key_set=Tasto dell’assistente Onda di Luce impostato su {0}.
+help.macro.wave_of_light_assist.title=Assistente Onda di Luce
+help.macro.wave_of_light_assist.description=Attiva o disattiva l’assistenza mentre tieni premuto il tasto. Puoi continuare a usare Onda di Luce manualmente.
+help.macro.wave_of_light_assist_hotkey.title=Tasto dell’assistente Onda di Luce
+help.macro.wave_of_light_assist_hotkey.description=Fai clic e premi un tasto libero. Tienilo premuto in combattimento per attivare l’assistenza. Esc annulla l’assegnazione.

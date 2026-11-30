@@ -4969,3 +4969,17 @@ sanctified.monk.target_control_key.description=Alterna entre élites en grupo o 
 sanctified.monk.target_control_key.invalid=Elige una tecla compatible distinta del otro atajo de GenMonk.
 help.macro.sanctified_monk_target_control_key.title=Atajo de control de objetivos
 help.macro.sanctified_monk_target_control_key.description=Presiónalo mientras la asistencia cuerpo a cuerpo esté activa. En grupo, activa o desactiva el enfoque en el Coloso, o alterna entre élites cercanas dando prioridad al objetivo del otro monje cuando esté disponible. En solitario, activa o desactiva la limpieza de enemigos a distancia. Haz clic en el botón y presiona una tecla libre para cambiarla. Ctrl es la predeterminada. Esc cancela la asignación.
+overlay.rift_info.uptime.label={0} de actividad
+overlay.rift_info.uptime.hover=Pasa el cursor para elegir
+overlay.rift_info.uptime.weighted={0} (ponderado)
+
+wol.assist.title=Asistencia de Ola de luz
+wol.assist.description=Mantén presionada la tecla asignada para activar la asistencia.
+wol.assist.key_prompt=Presiona una tecla para la asistencia de Ola de luz. Escape cancela.
+wol.assist.key_cancelled=Asignación de tecla de Ola de luz cancelada.
+wol.assist.key_unavailable=Elige una tecla libre sin modificadores.
+wol.assist.key_set=Tecla de asistencia de Ola de luz configurada en {0}.
+help.macro.wave_of_light_assist.title=Asistencia de Ola de luz
+help.macro.wave_of_light_assist.description=Activa o desactiva la asistencia al mantener presionada la tecla. Puedes seguir jugando con Ola de luz de forma manual.
+help.macro.wave_of_light_assist_hotkey.title=Tecla de asistencia de Ola de luz
+help.macro.wave_of_light_assist_hotkey.description=Haz clic y presiona una tecla libre. Mantenla presionada durante el combate para activar la asistencia. Escape cancela la asignación.

@@ -4967,3 +4967,17 @@ sanctified.monk.target_control_key.description=Переключает элитн
 sanctified.monk.target_control_key.invalid=Выберите поддерживаемую клавишу, отличную от другой клавиши GenMonk.
 help.macro.sanctified_monk_target_control_key.title=Клавиша управления целью
 help.macro.sanctified_monk_target_control_key.description=Нажмите при активной помощи в ближнем бою. В группе включайте или выключайте фокус на Джаггернауте либо переключайтесь между ближайшими элитными врагами с приоритетом цели другого монаха, если она доступна. В одиночной игре клавиша включает и выключает зачистку дальнобойных врагов. Для смены нажмите кнопку и свободную клавишу. По умолчанию Ctrl. Esc отменяет назначение.
+overlay.rift_info.uptime.label={0} времени действия
+overlay.rift_info.uptime.hover=Наведите курсор для выбора
+overlay.rift_info.uptime.weighted={0} (с учётом зарядов)
+
+wol.assist.title=Помощник «Волны Света»
+wol.assist.description=Удерживайте назначенную клавишу для включения помощника.
+wol.assist.key_prompt=Нажмите клавишу для помощника «Волны Света». Esc — отмена.
+wol.assist.key_cancelled=Назначение клавиши «Волны Света» отменено.
+wol.assist.key_unavailable=Выберите свободную клавишу без модификаторов.
+wol.assist.key_set=Помощнику «Волны Света» назначена клавиша {0}.
+help.macro.wave_of_light_assist.title=Помощник «Волны Света»
+help.macro.wave_of_light_assist.description=Включает или выключает помощник, работающий при удержании клавиши. «Волну Света» по-прежнему можно применять вручную.
+help.macro.wave_of_light_assist_hotkey.title=Клавиша помощника «Волны Света»
+help.macro.wave_of_light_assist_hotkey.description=Щёлкните и нажмите свободную клавишу. Удерживайте её в бою для включения помощника. Esc отменяет назначение.
