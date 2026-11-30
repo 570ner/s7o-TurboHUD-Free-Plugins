@@ -44,6 +44,8 @@ Use the HUD Menu to toggle plugins, change visual options, manage TTS alerts, se
 | **s7o_DoorsMinimap**           | Door indicators on the minimap.                                                                                                                                         |
 | **s7o_EliteHealthBars**        | Elite/Champion health bars and offscreen elite indicators.                                                                                                              |
 | **s7o_ExitArchon**             | Wizard Archon cancel helper. Default hotkey: **Space**.                                                                                                                 |
+| **s7o_GenMonk** | Raiment Generator Monk assist with Dash and generator buff upkeep, elite and trash targeting, and party positioning. Hold **Space** for melee assist by default. Rebind it and the **Ctrl** Target Control key under **F8 > Toggles > Macros > Monk > Sanctified Raiment Monk**. |
+| **s7o_Impale** | Sanctified Strafe assist for Impale and Multishot, including UE Multishot. Press **F3** to start or stop and **F2** to switch Combat/Speed modes. Enable it under **F8 > Toggles > Macros > Demon Hunter > Sanctified Impale / Multishot**. |
 | **s7o_Inarius_RGK**            | Close-range Inarius RGK targeting and Siphon Blood stack assistant with range, target-cycle and visual controls.                                                        |
 | **s7o_InventoryMOD**           | Extra inventory/material display, auto storage for stackables/primals/ancients, and merchant/shop helper for selling Gifts/Screams/gems.                                |
 | **s7o_ItemSalvage**            | Salvage helper with item protections, repair/fallback handling, and fast adaptive processing.                                                                                     |
@@ -67,6 +69,7 @@ Use the HUD Menu to toggle plugins, change visual options, manage TTS alerts, se
 | **s7o_TipsHelper**             | Visual helper for ancient/primal drops, inventory-full alerts, Trash HP Bars, health globes, progress orbs, player markers, and Blood is Power progress.                |
 | **s7o_TTS_Broadcast**          | Type `.tts your message here` to speak a custom TTS message.                                                                                                            |
 | **s7o_TTS_EnablePlugin**       | Small TTS helper/cleanup plugin. Leave it installed if using TTS alerts.                                                                                                |
+| **s7o_WaveOfLight** | Monk bell and Cyclone Strike assist. Hold **Space** by default. Rebind or toggle hold-to-assist under **F8 > Toggles > Macros > Monk > Wave of Light Assist**. Manual Wave of Light play remains available with assist off. |
 | **s7o_ZB_AutoSnap**            | AutoSnap helper mainly for support/zBarb-style gameplay.                                                                                                                |
 | **s7o_ZDH_Helper**             | zDH helper for Iceblink, Odyssey and Marked for Death uptime, with optional support-skill automation.                                                                  |
 
@@ -80,4 +83,5 @@ Use the HUD Menu to toggle plugins, change visual options, manage TTS alerts, se
 * This plugin pack is built for **TurboHUD Free**.
 * Most options can be toggled or adjusted from the **F8 HUD Menu**.
 * Some plugins were created, borrowed, ported, or modified to work together with the HUD Menu.
+* Thanks to [@kr33n](https://github.com/kr33n) for contributing the Wave of Light Assist hotkey and HUD Menu integration in [PR #3](https://github.com/570ner/s7o-TurboHUD-Free-Plugins/pull/3).
 * If you find any bugs, please report them.
