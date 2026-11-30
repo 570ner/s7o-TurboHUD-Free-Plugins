@@ -118,6 +118,9 @@ namespace Turbo.Plugins.s7o
         private const double AssistRaimentRenewalLead = 0.6, AssistBossRaimentRenewalLead = 1.5;
         private const double AssistStagedRaimentRenewalLead = 1.2;
         private const int AssistBossRaimentRetryMs = 120, AssistBossRaimentObserveMs = 200;
+        private const int AssistBossRaimentObserveMaxMs = 350;
+        private enum AssistBossUpkeepPurpose { None, Raiment, Rune }
+        private AssistBossUpkeepPurpose _assistBossUpkeepPurpose;
         private bool _bossRaimentPending, _bossRaimentRequired;
         private int _bossRaimentPressSerial = int.MinValue, _bossRaimentConfirmedSerial = int.MinValue;
         private int _bossRaimentPressAt, _bossRaimentPressGameTick;
@@ -133,6 +136,8 @@ namespace Turbo.Plugins.s7o
         private bool _dashAwaiting;
         private bool _restoreCursor;
         private bool _selfDashEarlyPrimary;
+        private uint _selfDashEarlyFallbackAcd, _selfDashEarlyFallbackAnn;
+        private int _selfDashFallbackProbeTick;
         private ActionKey _selfDashKey = ActionKey.Unknown;
         private int _selfDashAimTick, _selfDashGameTick;
         private int _selfDashCastTick = int.MinValue;
@@ -262,6 +267,7 @@ namespace Turbo.Plugins.s7o
         private IMonster _juggerFocusMonster;
         private bool _juggerCtrlWasDown, _juggerFocusPaintAllowed;
         private IBrush _juggerFocusOutlineBrush, _juggerFocusBrush;
+        private IBrush _ctrlFocusOutlineBrush, _ctrlFocusBrush;
         private uint _assistLastTrashAttackAcd;
         private double _assistTrashAnchorX, _assistTrashAnchorY;
         private double _assistTrashBearingX, _assistTrashBearingY;
@@ -771,6 +777,8 @@ namespace Turbo.Plugins.s7o
                 false, false, 255, 0, 0, 0, true);
             _juggerFocusOutlineBrush = Hud.Render.CreateBrush(235, 0, 0, 0, 6.0f);
             _juggerFocusBrush = Hud.Render.CreateBrush(245, 255, 132, 0, 3.2f);
+            _ctrlFocusOutlineBrush = Hud.Render.CreateBrush(235,0,0,0,7.0f);
+            _ctrlFocusBrush = Hud.Render.CreateBrush(245,255,132,0,4.2f);
             _monkTargetRingOutline=Hud.Render.CreateBrush(245,0,0,0,4.8f);
             _monkTargetRingBrush=Hud.Render.CreateBrush(250,255,35,35,3.5f);
             _dashOutlineBrush = Hud.Render.CreateBrush(175, 0, 0, 0, 3.8f);
@@ -2932,11 +2940,28 @@ namespace Turbo.Plugins.s7o
             }
             return best;
         }
+        private int AssistManualClusterSize(IMonster target)
+        {
+            int count=0;
+            foreach (var elite in _assistCandidates)
+                if (IsAssistPositionElite(elite) && elite.Rarity!=ActorRarity.Boss
+                    && !IsAssistJuggerPackMember(elite) && IsAssistEligible(elite)
+                    && !IsAssistTargetTemporarilyBlocked(elite) && !IsAssistRouteSuppressed(elite)
+                    && AssistSameHeight(target.FloorCoordinate,elite.FloorCoordinate)
+                    && target.FloorCoordinate.XYDistanceTo(elite.FloorCoordinate)<=12) count++;
+            return count;
+        }
+
         private IMonster PickAssistManualElite(int now)
         {
             var ranked=_assistCandidates.Where(m=>IsAssistPositionElite(m) && m.Rarity!=ActorRarity.Boss
                 && !IsAssistJuggerPackMember(m) && IsAssistEligible(m) && !IsAssistTargetTemporarilyBlocked(m)
-                && !IsAssistRouteSuppressed(m)).OrderByDescending(m=>AssistFinishingRift() && AssistObjectiveFor(m).OrbFinish)
+                && !IsAssistRouteSuppressed(m))
+                .OrderByDescending(m=>HasClearAssistAttackFrom(Hud.Game.Me.FloorCoordinate,m)
+                    || (m.NormalizedXyDistanceToMe<=24 && IsAssistVisiblePoint(m.FloorCoordinate)))
+                .ThenByDescending(AssistManualClusterSize)
+                .ThenByDescending(m=>AssistFinishingRift() && AssistObjectiveFor(m).OrbFinish)
+                .ThenBy(m=>m.MaxHealth>0?m.CurHealth/m.MaxHealth:1)
                 .ThenByDescending(m=>AssistLeaderObjectiveValue(m)).ThenBy(m=>m.AcdId).Take(32).ToList();
             var teammate=PickAssistSharedFocus();
             uint current = _assistSharedFocusAcd != 0u && _assistSharedFocusWorld == Hud.Game.Me.WorldId
@@ -3412,6 +3437,130 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
                 AssistObjectivePrefers(proposed,current,landing,me),before,after,
                 AssistCoverageValue(me,current),AssistCoverageValue(landing,proposed));
         }
+        private void TraceAssistEliteLaneDecision(IMonster current,IMonster next,int before,int after,
+            int beforeParty,int afterParty,bool leaving,bool anchor,int decision) { }
+
+        private IMonster _assistSwitchLaneOwner;
+        private int _assistSwitchLaneTick;
+
+        private IMonster AssistLiveEliteLane(IMonster proposed,int now)
+        {
+            if (!_assistActive || _rangedCleanup || _rangedReturnPending || _juggerFocusAcd!=0u
+                || _assistSafetyCombatOnly || _assistSafetyCombatPending || _assistSafetyApproachAcd!=0u
+                || _assistRecoveryCombatOnly || _assistHazardReturnSelecting || _assistDamageEscapePending
+                || _assistDoorTarget!=null || _assistDoorReturnPending || IsAssistHealingRecovery()
+                || AssistUrgentEscapeDue() || _cycloneSetup.Kind!=CycloneSetupKind.None
+                || _oculusCarry.Phase!=OculusCarryPhase.None || (proposed!=null && proposed.Rarity==ActorRarity.Boss)
+                || (_assistSharedFocusAcd!=0u && (_assistSharedFocusPending || !Due(now,_assistSharedFocusUntil))))
+                return null;
+            if (Hud.Game.Me.AnimationState!=AcdAnimationState.Attacking) return null;
+            var me=Hud.Game.Me.FloorCoordinate;
+            IMonster current=null;
+            if (_assistAttackKey==_assistMainKey && _assistAttackKey!=ActionKey.Unknown)
+            {
+                current=FindAssistCandidate(_assistTargetAcd);
+                if (current==null || !AttackedIdentityMatches(current.AcdId,current.AnnId))
+                    current=FindAssistOwnAttackBody();
+            }
+            // Target preparation releases the key before movement admission in this update.
+            // Retain only the current native frame and recheck the actual attacked actor below.
+            if (current==null && _assistSwitchLaneTick==Hud.Game.CurrentGameTick)
+                current=_assistSwitchLaneOwner;
+            return current!=null && current.WorldId==Hud.Game.Me.WorldId
+                && current.Rarity!=ActorRarity.Boss && IsAssistEligible(current)
+                && !IsAssistTargetTemporarilyBlocked(current) && !IsAssistRouteSuppressed(current)
+                && HasAssistAttackContact(current) && IsAssistPositionHazardFree(me)
+                && IsAssistMalletPointFree(me) && IsAssistElectrifiedPointFree(me,current) ? current : null;
+        }
+
+        private int AssistLanePartyFocus(IMonster target,IWorldCoordinate point)
+        {
+            if (!AssistSupportScoringActive || target==null) return 0;
+            var goal=target.FloorCoordinate;
+            int nearby=0;
+            bool nearbyDemonHunter=false;
+            foreach (var player in Hud.Game.Players)
+            {
+                if (player==null || player.IsMe || player.IsDead || !player.IsInGame || !player.HasValidActor
+                    || !player.CoordinateKnown || player.WorldId!=target.WorldId
+                    || !AssistSameHeight(goal,player.FloorCoordinate) || goal.XYDistanceTo(player.FloorCoordinate)>24) continue;
+                nearby++;
+                nearbyDemonHunter |= player.HeroClassDefinition!=null
+                    && player.HeroClassDefinition.HeroClass==HeroClass.DemonHunter;
+            }
+            int flags=ReadAssistSupportBody(target).Flags;
+            bool focused=IsFreshOtherMonkFocusTarget(target);
+            // Count a confirmed monk attacking any elite in this lane, even if its aim differs from ours.
+            if (!focused && nearby>0)
+                foreach (var elite in _assistSupportElites)
+                    if (elite.AcdId!=target.AcdId && IsFreshOtherMonkFocusTarget(elite)
+                        && AssistAttackLaneContains(point,target,elite)) { focused=true;break; }
+            bool supported=(flags&7)!=0; // Entangling Shot, Odyssey, or Marked for Death.
+            bool verifiedGroup=nearby>=2 && (focused || nearbyDemonHunter || supported);
+            bool verifiedPartner=nearby>0 && (focused || (nearbyDemonHunter && supported));
+            return verifiedGroup || verifiedPartner
+                ? 2+(nearby>=2?1:0)+(focused?1:0)+(supported?1:0) : 0;
+        }
+
+        private static int AssistCompareEliteLanes(int current,int next,bool leavingOculus,
+            int currentParty,int nextParty,bool currentAnchor)
+        {
+            if (current<2) return 0;
+            if (next>=current+(currentAnchor?2:1) && nextParty>=2
+                && nextParty>=currentParty+(currentAnchor?2:1)) return 1;
+            if (next<=1 || (leavingOculus && next<=current)) return -1;
+            return 0;
+        }
+
+        private int AssistEliteLaneDecision(IMonster proposed,IWorldCoordinate landing,int now,
+            out IMonster current,bool trace=false)
+        {
+            current=AssistLiveEliteLane(proposed,now);
+            if (current==null || proposed==null || landing==null) return 0;
+            var me=Hud.Game.Me.FloorCoordinate;
+            int before,after=0,trash;
+            AssistAttackCoverage(me,current,out before,out trash);
+            if (before<2) return 0;
+            bool usable=IsAssistEligible(proposed) && CanAttackAssistFrom(landing,proposed)
+                && !MapAssistAttackBlocked(landing,proposed);
+            if (usable) AssistAttackCoverage(landing,proposed,out after,out trash);
+            uint oculus=AssistOculusAt(me);
+            bool leaving=oculus!=0 && AssistOculusAt(landing)==0
+                && Hud.Game.Me.Powers.BuffIsActive(Hud.Sno.SnoPowers.OculusRing.Sno,2);
+            // A late orb finisher in this pack can change aim while keeping our position.
+            if (usable && me.XYDistanceTo(landing)<=0.25 && AssistSameHeight(me,landing)
+                && current.FloorCoordinate.XYDistanceTo(proposed.FloorCoordinate)<=12
+                && AssistFinishingRift() && AssistObjectiveFor(proposed).OrbFinish
+                && AssistFinisherPreference(proposed,current,me,me)>0) return 0;
+            int beforeParty=0,afterParty=0;
+            bool anchor=false;
+            double spiritMax=Hud.Game.Me.Stats.ResourceMaxPri;
+            if (after>before && AssistSupportScoringActive
+                && (spiritMax<=0 || Hud.Game.Me.Stats.ResourceCurPri>=spiritMax*0.35))
+            {
+                beforeParty=AssistLanePartyFocus(current,me);
+                afterParty=AssistLanePartyFocus(proposed,landing);
+                foreach (var elite in _assistSupportElites)
+                    if (AssistObjectiveFor(elite).KnownImmovable && AssistAttackLaneContains(me,current,elite))
+                    { anchor=true;break; }
+            }
+            int decision=AssistCompareEliteLanes(before,after,leaving,beforeParty,afterParty,anchor);
+            if (trace && decision!=0)
+                TraceAssistEliteLaneDecision(current,proposed,before,after,beforeParty,afterParty,leaving,anchor,decision);
+            return decision;
+        }
+
+        private IMonster KeepAssistLiveEliteLane(IMonster proposed,int now)
+        {
+            if (proposed==null || (proposed.AcdId==_assistTargetAcd && !HasAssistSelectedPosition(proposed))) return proposed;
+            IMonster current;
+            var point=HasAssistSelectedPosition(proposed)?_assistSelectedPositionPoint:Hud.Game.Me.FloorCoordinate;
+            if (AssistEliteLaneDecision(proposed,point,now,out current,true)>=0) return proposed;
+            if (HasAssistSelectedPosition(proposed))
+            { _assistSelectedPositionTarget=null;_assistSelectedPositionPoint=null;_assistSelectedPositionCircleAcd=0u;_assistSelectedPositionReason=null; }
+            return current;
+        }
+
         private bool AllowAssistMovement(IMonster target, IWorldCoordinate landing, int now, bool escape, bool upkeep, bool circleUpgrade = false, bool cyclonePull = false, bool frozenPulseContact = false,
             bool requiredRenewal = false)
         {
@@ -3461,6 +3610,11 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
                 _assistMovementDecision = landingInReach ? "required-dash-buff-travel" : "dash-buff-travel-no-contact";
                 return landingInReach;
             }
+            IMonster laneTarget;
+            int laneDecision=!escape && !cyclonePull
+                ? AssistEliteLaneDecision(target,landing,now,out laneTarget,true) : 0;
+            if (laneDecision<0)
+            { _assistMovementDecision="productive-elite-lane";return false; }
             if(!escape && IsAssistContactProbeLanding(target,landing,now))
             { _assistMovementDecision="uncertain-contact-probe";return true; }
             // Give this one admitted probe its existing primary-contact window before
@@ -3478,7 +3632,7 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
             { _assistMovementDecision="contact-probe-await-primary";return false; }
             // Safety/recovery and required upkeep retain their earlier ownership.
             // A fresh circle ID cannot bypass productive current-engagement commitment.
-            if(!escape && HoldAssistCircleCommitment(target,landing))
+            if(!escape && laneDecision==0 && HoldAssistCircleCommitment(target,landing))
             { _assistMovementDecision="productive-circle-commitment";return false; }
             while (_assistMovementCasts.Count > 0 && unchecked(now - _assistMovementCasts.Peek()) >= 2000)
                 _assistMovementCasts.Dequeue();
@@ -3501,7 +3655,7 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
                 || (_assistRunningSinceTick!=int.MinValue && ElapsedMs(now,_assistRunningSinceTick)>=150);
             // Productive native Oculus contact wins over fresh IDs and modest trash-score gains.
             // Required upkeep, explicit escapes, doors and admitted uncertainty probes precede this guard.
-            if(!escape && HoldAssistProductiveOculus(target,landing,now,correctingContact))
+            if(!escape && laneDecision==0 && HoldAssistProductiveOculus(target,landing,now,correctingContact))
             { _assistMovementDecision="productive-oculus-contact";return false; }
             if(!escape && contact && landingContact && _assistMovementLastTick!=int.MinValue
                 && _assistWotHfLastGameTick<=_assistMovementGameTick && !correctingContact
@@ -3949,26 +4103,14 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
         {
             int tick=Hud.Game.CurrentGameTick;uint world=Hud.Game.Me.WorldId;
             if(!_groupCtrlMode) {
-                _assistGroupPackTarget=null;_assistGroupPackCenter=null;_assistShieldedPackMinions.Clear();
+                _assistGroupPackTarget=null;_assistGroupPackCenter=null;
                 _assistGroupMoving=false;_assistGroupTick=int.MinValue;return;
             }
             if(_assistGroupWorld==world && _assistGroupTick!=int.MinValue && tick>=_assistGroupTick && tick-_assistGroupTick<6)return;
             if(_assistGroupWorld!=world)_assistGroupCoverageTick=int.MinValue;
             _assistGroupWorld=world;_assistGroupTick=tick;
             _assistGroupPackTarget=null;_assistGroupPackCenter=null;_assistGroupMoving=false;
-            _assistGroupCount=_assistGroupElites=0;_assistGroupBarb=0;_assistShieldedPackMinions.Clear();
-            int checkedLeaders=0;
-            foreach(var leader in Hud.Game.AliveMonsters) {
-                if(++checkedLeaders>256)break;
-                if(leader==null || !leader.IsAlive || leader.WorldId!=world || leader.Rarity!=ActorRarity.Rare
-                    || !leader.Invulnerable || leader.Pack==null || leader.AffixSnoList==null
-                    || !leader.AffixSnoList.Any(a=>a.Affix==MonsterAffix.Shielding))continue;
-                int members=0;foreach(var member in leader.Pack.MonstersAlive) {
-                    if(++members>64)break;
-                    if(member!=null && member.IsAlive && member.Rarity==ActorRarity.RareMinion)
-                        _assistShieldedPackMinions.Add(member.AcdId);
-                }
-            }
+            _assistGroupCount=_assistGroupElites=0;_assistGroupBarb=0;
             int players=0;
             foreach(var player in Hud.Game.Players) {
                 if(++players>4)break;
@@ -4003,7 +4145,8 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
             int bestTier=-1,scannedTargets=0;double bestScore=double.MinValue;
             foreach(var body in Hud.Game.AliveMonsters) {
                 if(++scannedTargets>256)break;
-                if(!IsAssistObservedPullBody(body) || IsAssistJuggerPackMember(body) || body.Rarity==ActorRarity.Boss
+                if(!IsAssistObservedPullBody(body) || !IsAssistEligible(body)
+                    || IsAssistJuggerPackMember(body) || body.Rarity==ActorRarity.Boss
                     || !AssistSameHeight(body.FloorCoordinate,_assistGroupPackCenter)
                     || body.FloorCoordinate.XYDistanceTo(_assistGroupPackCenter)>12)continue;
                 int tier=IsAssistPositionElite(body)?2:_assistShieldedPackMinions.Contains(body.AcdId)?1:0;
@@ -4035,9 +4178,11 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
                 && _assistGroupCoverageFrom==selected.AcdId && _assistGroupCoverageTo==candidate.AcdId)return _assistGroupCoverageGain;
             _assistGroupCoverageTick=planned?int.MinValue:tick;_assistGroupCoverageFrom=selected.AcdId;_assistGroupCoverageTo=candidate.AcdId;
             var me=Hud.Game.Me.FloorCoordinate;var baseline=planned?_assistSelectedPositionPoint:me;IWorldCoordinate point=null;string reason="none";
+            IMonster laneTarget;
             _assistGroupCoverageGain=canDash && TryPickAssistDashPoint(candidate,false,out point,out reason,true)
                 && IsAssistDashWithinReach(point) && CanAttackAssistFrom(point,candidate) && !MapAssistAttackBlocked(point,candidate)
-                && AssistCoverageOutweighs(point,candidate,baseline,selected)
+                && (AssistEliteLaneDecision(candidate,point,Environment.TickCount,out laneTarget)>0
+                    || AssistCoverageOutweighs(point,candidate,baseline,selected))
                 && !HoldAssistCircleCommitment(candidate,point);
             if(_assistGroupCoverageGain)
             {
@@ -4059,6 +4204,203 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
             return elites>0;
         }
 
+        private enum AssistPullAction { Normal, LocalElite, LocalTrashBurn, Follow }
+
+        private struct AssistPullPartyMotion
+        {
+            internal uint Acd;
+            internal IWorldCoordinate Point;
+            internal bool Advancing;
+        }
+
+        private readonly AssistPullPartyMotion[] _assistPullParty=new AssistPullPartyMotion[4];
+        private int _assistPullPartyTick=int.MinValue;
+        private uint _assistPullPartyWorld;
+        private AssistPullAction _assistLastPullAction;
+        private uint _assistLastPullBarb;
+
+        private static AssistPullAction DecideAssistPullAction(bool localElite,bool validPull,
+            bool localBurn,bool partyHere,bool advancing,bool productive,bool alreadyFollowing)
+        {
+            if (localElite) return AssistPullAction.LocalElite;
+            if (localBurn && partyHere) return AssistPullAction.LocalTrashBurn;
+            if (!validPull) return AssistPullAction.Normal;
+            if (advancing) return AssistPullAction.Follow;
+            if (productive) return AssistPullAction.Normal;
+            return alreadyFollowing?AssistPullAction.Follow:AssistPullAction.Normal;
+        }
+
+        private bool IsAssistPullMember(IMonster target,double radius=12)
+        {
+            return target!=null && _assistGroupPackCenter!=null && target.WorldId==_assistGroupWorld
+                && target.WorldId==Hud.Game.Me.WorldId && AssistSameHeight(target.FloorCoordinate,_assistGroupPackCenter)
+                && target.FloorCoordinate.XYDistanceTo(_assistGroupPackCenter)<=radius;
+        }
+
+        private bool IsAssistLocalGroupElite(IMonster target)
+        {
+            return target!=null && (IsAssistPositionElite(target) || IsAssistShieldedMinion(target))
+                && IsAssistEligible(target) && AssistTargetTier(target)>=0
+                && !IsAssistTargetTemporarilyBlocked(target) && !IsAssistRouteSuppressed(target)
+                && (HasAssistSelectedPosition(target) || IsAssistStationaryCombat(target));
+        }
+
+        private void ReadAssistPullPartyMotion(uint world,int tick)
+        {
+            if (_assistPullPartyWorld!=world || tick<_assistPullPartyTick)
+            { Array.Clear(_assistPullParty,0,_assistPullParty.Length);_assistPullPartyTick=int.MinValue;_assistPullPartyWorld=world; }
+            if (tick==_assistPullPartyTick) return;
+            bool fresh=_assistPullPartyTick!=int.MinValue && tick-_assistPullPartyTick<=18;
+            int seen=0;
+            for (int i=0;i<_assistPullParty.Length;i++) _assistPullParty[i].Advancing=false;
+            foreach (var player in Hud.Game.Players)
+            {
+                if (!IsAssistPullTeammate(player,world)) continue;
+                int slot=Array.FindIndex(_assistPullParty,entry=>entry.Acd==player.AcdId);
+                if (slot<0) slot=Array.FindIndex(_assistPullParty,entry=>entry.Acd==0u);
+                if (slot<0) continue;
+                seen|=1<<slot;
+                var previous=_assistPullParty[slot].Point;
+                var current=player.FloorCoordinate;
+                bool advancing=false;
+                if (fresh && previous!=null && AssistSameHeight(previous,current))
+                {
+                    double gap=previous.XYDistanceTo(current);
+                    double speed=Math.Sqrt(_assistGroupVx*_assistGroupVx+_assistGroupVy*_assistGroupVy);
+                    double lead=(current.X-previous.X)*_assistGroupVx+(current.Y-previous.Y)*_assistGroupVy;
+                    double currentDistance=current.XYDistanceTo(_assistGroupPackCenter);
+                    double previousDistance=previous.XYDistanceTo(_assistGroupPackCenter);
+                    bool onPullCourse=lead>=gap*speed*0.5 && currentDistance<=previousDistance+2;
+                    bool catchingPull=currentDistance+1.0<=previousDistance;
+                    advancing=gap>=0.75 && speed>0 && currentDistance<=45 && (onPullCourse || catchingPull);
+                }
+                _assistPullParty[slot]=new AssistPullPartyMotion { Acd=player.AcdId,Point=current.Offset(0,0,0),Advancing=advancing };
+            }
+            for (int i=0;i<_assistPullParty.Length;i++)
+                if ((seen&(1<<i))==0) _assistPullParty[i]=default(AssistPullPartyMotion);
+            _assistPullPartyTick=tick;
+        }
+
+        private bool IsAssistPullTeammate(IPlayer player,uint world)
+        {
+            return player!=null && !player.IsMe && player.AcdId!=_assistGroupBarb && player.IsInGame
+                && !player.IsDead && player.HasValidActor && player.CoordinateKnown && player.WorldId==world
+                && IsAssistPositionWorldPoint(player.FloorCoordinate)
+                && AssistSameHeight(player.FloorCoordinate,Hud.Game.Me.FloorCoordinate);
+        }
+
+        private IMonster FindAssistPartyTrashBurn(bool canDash,int now)
+        {
+            int tick=Hud.Game.CurrentGameTick;
+            if (_monkTargetRingWorld!=Hud.Game.Me.WorldId || _monkTargetRingTick==int.MinValue
+                || tick<_monkTargetRingTick || tick-_monkTargetRingTick>2) return null;
+            foreach (var state in _monkTargetRings)
+            {
+                if (state==null || state.Samples<2 || state.CandidateAcd!=state.TargetAcd
+                    || state.LastSampleTick!=_monkTargetRingTick || state.Target==null || state.Player==null
+                    || !IsAssistPullTeammate(state.Player,Hud.Game.Me.WorldId)
+                    || !MonkRingEligibleTarget(state.Player,state.Target,Hud.Game.Me.WorldId)
+                    || IsAssistPullMember(state.Target,18) || AssistTargetTier(state.Target)!=(int)AssistPriority.Trash
+                    || state.Target.NormalizedXyDistanceToMe>24 || AssistTrashProfileFor(state.Target).Count<6
+                    || (!IsAssistStationaryCombat(state.Target)
+                        && (!IsAssistVisiblePoint(state.Target.FloorCoordinate)
+                            || !CanEngageAssistPosition(state.Target,canDash,now)))) continue;
+                return state.Target;
+            }
+            return null;
+        }
+
+        private IMonster PickAssistReachablePullBody(IMonster preferred)
+        {
+            if (IsAssistPullMember(preferred) && IsAssistStationaryCombat(preferred)) return preferred;
+            IMonster best=null;
+            int tier=-1;
+            foreach (var body in _assistCandidates)
+            {
+                if (!IsAssistPullMember(body) || body.NormalizedXyDistanceToMe>16) continue;
+                int rank=AssistTargetTier(body);
+                if (rank<tier || rank<0 || (rank==tier && best!=null
+                    && body.NormalizedXyDistanceToMe>=best.NormalizedXyDistanceToMe)
+                    || !IsAssistStationaryCombat(body)) continue;
+                best=body;tier=rank;
+            }
+            return best;
+        }
+
+        private AssistPullAction PickAssistPartyObjective(IMonster selected,bool canDash,int now,out IMonster target)
+        {
+            target=selected;
+            var pull=_assistGroupPackTarget;
+            uint world=Hud.Game.Me.WorldId;
+            if (!_groupCtrlMode || pull==null || _assistGroupPackCenter==null
+                || _assistGroupWorld!=world || Hud.Game.CurrentGameTick<_assistGroupTick
+                || Hud.Game.CurrentGameTick-_assistGroupTick>12 || !IsAssistEligible(pull)
+                || IsAssistTargetTemporarilyBlocked(pull) || IsAssistRouteSuppressed(pull)
+                || _rangedCleanup || _rangedReturnPending || _juggerFocusAcd!=0u
+                || (_assistSharedFocusAcd!=0u && (_assistSharedFocusPending || !Due(now,_assistSharedFocusUntil)))
+                || _assistSafetyCombatOnly || _assistSafetyCombatPending || _assistSafetyApproachAcd!=0u
+                || _assistHazardReturnSelecting || _assistDamageEscapePending || _assistDoorTarget!=null
+                || _assistDoorReturnPending || _guardianStageAcd!=0u || IsAssistHealingRecovery()
+                || AssistUrgentEscapeDue() || _cycloneSetup.Kind!=CycloneSetupKind.None
+                || _oculusCarry.Phase!=OculusCarryPhase.None)
+            { TraceAssistPullChoice(AssistPullAction.Normal,selected,false,false); return AssistPullAction.Normal; }
+
+            var current=FindAssistCandidate(_assistTargetAcd);
+            var lane=AssistLiveEliteLane(selected,now);
+            bool elite=IsAssistLocalGroupElite(selected) || IsAssistLocalGroupElite(current)
+                || HasAssistGroupEliteContact(Hud.Game.Me.FloorCoordinate,lane);
+            if (elite)
+            {
+                if (!IsAssistLocalGroupElite(selected))
+                    target=IsAssistLocalGroupElite(current)?current:lane;
+                TraceAssistPullChoice(AssistPullAction.LocalElite,target,false,false);
+                return AssistPullAction.LocalElite;
+            }
+
+            ReadAssistPullPartyMotion(world,_assistGroupTick);
+            bool advancing=false, supportHere=false;
+            var local=selected ?? current;
+            foreach (var player in Hud.Game.Players)
+            {
+                if (!IsAssistPullTeammate(player,world)) continue;
+                int slot=Array.FindIndex(_assistPullParty,sample=>sample.Acd==player.AcdId);
+                bool movingWithPull=_assistGroupMoving && slot>=0 && _assistPullParty[slot].Advancing;
+                advancing |= movingWithPull;
+                supportHere |= !movingWithPull && local!=null && player.HeroClassDefinition!=null
+                    && player.HeroClassDefinition.HeroClass==HeroClass.DemonHunter
+                    && player.FloorCoordinate.XYDistanceTo(local.FloorCoordinate)<=18;
+            }
+            var burn=FindAssistPartyTrashBurn(canDash,now);
+            bool productive=current!=null && HasAssistPackContact(current);
+            bool localSupportBurn=!advancing && supportHere && productive && local!=null
+                && AssistTargetTier(local)==(int)AssistPriority.Trash && !IsAssistPullMember(local,18)
+                && IsAssistStationaryCombat(local) && AssistTrashProfileFor(local).Count>=8
+                && (ReadAssistSupportBody(local).Flags&7)!=0;
+            if (burn==null && localSupportBurn) burn=local;
+            bool alreadyFollowing=_assistLastPullAction==AssistPullAction.Follow
+                && _assistLastPullBarb==_assistGroupBarb
+                && (IsAssistPullMember(current,18)
+                    || IsAssistPullMember(FindAssistCandidate(_assistNavigationTargetAcd),18));
+            var action=DecideAssistPullAction(false,_assistGroupMoving,burn!=null,burn!=null,advancing,
+                productive && !IsAssistPullMember(current),alreadyFollowing);
+            if (action==AssistPullAction.LocalTrashBurn) target=burn;
+            else if (action==AssistPullAction.Follow)
+                target=PickAssistReachablePullBody(current) ?? pull;
+            TraceAssistPullChoice(action,target,advancing,burn!=null);
+            return action;
+        }
+
+        private void TraceAssistPullChoice(AssistPullAction action,IMonster target,bool advancing,bool burning)
+        {
+            if (action==_assistLastPullAction && (action==AssistPullAction.Normal || _assistLastPullBarb==_assistGroupBarb))
+                return;
+            _assistLastPullAction=action;
+            _assistLastPullBarb=_assistGroupBarb;
+            TraceAssistTrial("PARTY_PULL_DECISION","action="+action+" target="+(target==null?0u:target.AcdId)
+                +" pull="+(_assistGroupPackTarget==null?0u:_assistGroupPackTarget.AcdId)
+                +" count="+_assistGroupCount+" elites="+_assistGroupElites+" advancing="+advancing+" localBurn="+burning);
+        }
+
         private IMonster PreferAssistGroupPack(IMonster selected,bool canDash,int now,bool allowRemote=false)
         {
             if(!_groupCtrlMode || _juggerFocusAcd!=0 || _rangedCleanup || _assistSafetyCombatOnly
@@ -4075,12 +4417,23 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
                 && s7o_GenMonkInput.IsDown(_assistMainKey))
             {
                 var me=Hud.Game.Me.FloorCoordinate;
-                if(HasAssistGroupEliteContact(me,selected))return selected;
                 // The selected objective can differ from the body actually being hit.
-                var own=FindAssistOwnAttackBody();
-                if(own!=null && (selected==null || own.AcdId!=selected.AcdId)
-                    && HasAssistGroupEliteContact(me,own))return selected;
+                var current=HasAssistGroupEliteContact(me,selected)?selected:FindAssistOwnAttackBody();
+                if (current!=null && HasAssistGroupEliteContact(me,current))
+                {
+                    if (!canDash || !IsAssistPositionElite(candidate) || _assistGroupElites<3
+                        || NeedsAssistGroundPursuit(candidate) || HasAssistSelectedPosition(selected)
+                        || AssistLanePartyFocus(candidate,me)<=AssistLanePartyFocus(current,me)
+                        || !AssistGroupCoverageWorthwhile(current,candidate,canDash)) return selected;
+                    IMonster laneTarget;
+                    if (AssistEliteLaneDecision(candidate,_assistSelectedPositionPoint,now,out laneTarget,true)>0)
+                        return RecordAssistSelection(candidate,AssistTargetTier(candidate),"join-verified-party");
+                    _assistSelectedPositionTarget=null;_assistSelectedPositionPoint=null;
+                    _assistSelectedPositionCircleAcd=0u;_assistSelectedPositionReason=null;
+                    return selected;
+                }
             }
+            if (_assistGroupMoving) return selected; // Moving pulls are decided once from teammate evidence.
             if(HasAssistSelectedPosition(selected))
             {
                 if(!AssistGroupCoverageWorthwhile(selected,candidate,canDash))return selected;
@@ -4233,16 +4586,46 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
             return CanAttackAssistFrom(point,target)?point:null;
         }
 
-        private bool TryAssistPackIntercept(IMonster target, IPlayerSkill dash, int now, bool canDash)
+        private IWorldCoordinate AssistForwardPackLead(IMonster target)
         {
-            if (!canDash || target == null || target.AcdId != _assistTargetAcd
+            double vx,vy;
+            if (!AssistGroupPullVelocity(target,out vx,out vy)) return null;
+            var point=AssistPackLeadPoint(target);
+            if (point==null) return null;
+            double forward=(point.X-_assistGroupPackCenter.X)*vx+(point.Y-_assistGroupPackCenter.Y)*vy;
+            // The ordinary lead helper can fall back to an individual body behind the cluster.
+            return forward>0?point:null;
+        }
+
+        private IWorldCoordinate PickSafeAssistPullLead(IMonster target)
+        {
+            var point=AssistForwardPackLead(target);
+            if (point==null || !IsAssistDashWithinReach(point)) return null;
+            int x,y;
+            if (HasClearAssistAttackFrom(point,target) && IsAssistDashPointSafe(point,target,out x,out y)) return point;
+            double vx,vy;
+            if (!AssistGroupPullVelocity(target,out vx,out vy)) return null;
+            double speed=Math.Sqrt(vx*vx+vy*vy);
+            if (speed<=0) return null;
+            for (int side=-1;side<=1;side+=2)
+            {
+                var flank=point.Offset((float)(-vy/speed*2*side),(float)(vx/speed*2*side),0);
+                if (IsAssistDashWithinReach(flank) && HasClearAssistAttackFrom(flank,target)
+                    && IsAssistDashPointSafe(flank,target,out x,out y)) return flank;
+            }
+            return null;
+        }
+
+        private bool TryAssistPackIntercept(IMonster target,IPlayerSkill dash,int now,bool canDash,bool followingPull)
+        {
+            if (!canDash || target==null || (!followingPull && target.AcdId!=_assistTargetAcd)
                 || _rangedCleanup || (_groupCtrlMode && _juggerFocusAcd != 0u) || _assistSafetyCombatOnly || _assistSafetyApproachAcd != 0u
                 || _assistHazardReturnSelecting || IsAssistHealingRecovery()
                 || _assistNavigationPending || _assistNavigationTravelBlocked
                 || _pulse != ActionKey.Unknown || _selfDashKey != ActionKey.Unknown
                 || _assistWotHfResumePending || _assistSafetyCombatPending || _assistDashRetryNeedsAttack
-                || _assistWotHfLastGameTick <= _assistMovementGameTick
-                || !Due(now, _nextDashAimTick) || (!HasAssistPackContact(target)
+                || ((!followingPull || _assistMovementGameTick!=int.MinValue) && _assistWotHfLastGameTick<=_assistMovementGameTick)
+                || !Due(now, _nextDashAimTick) || (!followingPull && !HasAssistPackContact(target)
                     && !(_groupCtrlMode && _assistGroupMoving && _assistGroupPackCenter!=null
                         && target.FloorCoordinate.XYDistanceTo(_assistGroupPackCenter)<=12
                         && _assistWotHfLastGameTick!=int.MinValue
@@ -4253,13 +4636,16 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
             if (!TryAssistPackVelocity(target, out vx, out vy)) return false;
             var me = Hud.Game.Me.FloorCoordinate;
             // Attack the passing pull until contact is actually lost, rather than chasing its forecast.
-            if(_groupCtrlMode && _assistGroupMoving
-                && CanAttackAssistFrom(me,target) && !MapAssistAttackBlocked(me,target))return false;
+            if (_groupCtrlMode && _assistGroupMoving
+                && (HasClearAssistAttackFrom(me,target)
+                    || (followingPull && PickAssistReachablePullBody(target)!=null))) return false;
+            double spiritMax=Hud.Game.Me.Stats.ResourceMaxPri;
+            if (followingPull && spiritMax>0 && Hud.Game.Me.Stats.ResourceCurPri<spiritMax*0.35) return false;
             // Keep a useful circle when the moving target will remain in reach shortly.
             // Translating the player backwards gives the same relative future separation.
             if (CanAttackFromCurrentDamageCircle(target)
                 && CanAttackAssistFrom(me.Offset((float)(-vx * 0.5), (float)(-vy * 0.5), 0), target)) return false;
-            var landing = AssistPackLeadPoint(target);
+            var landing = followingPull?PickSafeAssistPullLead(target):AssistPackLeadPoint(target);
             int x, y;
             if (landing == null || landing.XYDistanceTo(me) <= 3
                 || !IsAssistDashPointSafe(landing, target, out x, out y)
@@ -4270,7 +4656,8 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
             _assistPositionWorldX = landing.X; _assistPositionWorldY = landing.Y;
             MaintainDash(dash, now, target, landing);
             if (_selfDashKey == ActionKey.Unknown) return false;
-
+            if (followingPull)
+                TraceAssistTrial("PARTY_PULL_INTERCEPT","target="+target.AcdId+" point="+landing+" velocity="+vx+","+vy);
             _assistStatus = "pack-intercept-dash";
 
             return true;
@@ -4413,13 +4800,14 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
             finally { EndAssistOptionalPoint();EndAssistOptionalSearch(optional); }
         }
 
-        private bool TryAssistDistantPursuit(IPlayerSkill dash,int now,bool canDash,ref IMonster selected)
+        private bool TryAssistDistantPursuit(IPlayerSkill dash,int now,bool canDash,ref IMonster selected,bool followingPull)
         {
             if(AssistSoftRecoveryActive || !canDash || _assistSafetyCombatOnly || _assistSafetyApproachAcd!=0u
                 || _pulse!=ActionKey.Unknown || _selfDashKey!=ActionKey.Unknown
                 || _assistNavigationPending || _assistNavigationTravelBlocked || !Due(now,_nextDashAimTick)
                 || AssistReactiveEscapeDue() || AssistMoltenEscapeDue())return false;
-            if(HoldAssistVisibleTrashPack(selected))return false;
+            if(followingPull && IsAssistStationaryCombat(selected))return false;
+            if(!followingPull && HoldAssistVisibleTrashPack(selected))return false;
             // Real healing can use local contact; routine primary resumption
             // keeps the selected objective and does not hide loaded distant elites.
             bool healing = IsAssistHealingRecovery();
@@ -4440,9 +4828,9 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
                 }
             }
             IMonster goal=selected;
-            if(!healing && _assistGroupPackTarget!=null && NeedsAssistGroundPursuit(_assistGroupPackTarget))
+            if (!followingPull && !healing && _assistGroupPackTarget!=null && NeedsAssistGroundPursuit(_assistGroupPackTarget))
                 goal=PreferAssistGroupPack(selected,canDash,now,true);
-            bool trackedGroup=goal!=null && goal==_assistGroupPackTarget && NeedsAssistGroundPursuit(goal);
+            bool trackedGroup=followingPull || (goal!=null && goal==_assistGroupPackTarget && NeedsAssistGroundPursuit(goal));
             if(!trackedGroup && HoldAssistVisibleTrashPack(selected))return false;
             // Recovery selection already chose contact, a safe approach, or its remembered goal.
             // Do not replace that goal with an unrelated remote pack between attack updates.
@@ -4467,9 +4855,10 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
                 }
             if(!NeedsAssistGroundPursuit(goal) || IsAssistTargetTemporarilyBlocked(goal)
                 || IsAssistRouteSuppressed(goal) || AssistObstacleRecoveryRequired(goal))return false;
-            var landing=AssistTargetGround(goal).Offset(0,0,0);bool transit;int x,y;
-            if(!TryMapAssistApproach(goal,ref landing,out transit)
-                || !AssistUsefulApproachHop(landing,goal)
+            var landing=(followingPull?AssistForwardPackLead(goal):null) ?? AssistTargetGround(goal).Offset(0,0,0);
+            bool transit;int x,y;
+            if(!TryMapAssistApproach(goal,ref landing,out transit,preferLiveGoal:followingPull)
+                || IsRepeatedAssistApproach(goal,landing) || !AssistUsefulApproachHop(landing,goal)
                 || landing.XYDistanceTo(goal.FloorCoordinate)+2.0
                     >= Hud.Game.Me.FloorCoordinate.XYDistanceTo(goal.FloorCoordinate)
                 || !IsAssistDashPointSafe(landing,goal,out x,out y,mapTransit:true)
@@ -4883,6 +5272,8 @@ private uint AssistLandingDamageCircle(IWorldCoordinate point)
         {
             var current=_assistCircleCommitTarget;var point=_assistCircleCommitPoint;
             if(current==null || point==null || AssistCircleCommitmentBypassed())return false;
+            IMonster laneTarget;
+            if (AssistEliteLaneDecision(proposed,landing,Environment.TickCount,out laneTarget)>0) return false;
             var me=Hud.Game.Me.FloorCoordinate;var circle=_assistCircleCommitCircle;
             if(!IsAssistEligible(current) || current.WorldId!=Hud.Game.Me.WorldId || me.XYDistanceTo(point)>1
                 || circle.Actor==null || circle.Actor.IsDisabled || !AssistCircleNativeBonus(circle)
@@ -6441,7 +6832,7 @@ private bool HasDamageCircleBuff()
         // Movement does not require a distant monster hover. Prefer a validated Dash;
         // otherwise hold safe ground on the connected walk route until main-attack reach.
         // Closed-door footprints stay hard blockers; the door controller owns interaction.
-        private bool TryAssistRecoveryRouteMovement(IMonster target, int now, bool walkOnly = false)
+        private bool TryAssistRecoveryRouteMovement(IMonster target,int now,bool walkOnly=false,bool staging=false)
         {
             if(walkOnly)_assistRouteWalkReason="not-started";
             if (_selfDashKey != ActionKey.Unknown || _pulse != ActionKey.Unknown
@@ -6494,7 +6885,7 @@ private bool HasDamageCircleBuff()
                     point.X,point.Y,point.Z,0.6f}) as Dictionary<string,object>;
                 if(corridor==null || !corridor.ContainsKey("state")
                     || (corridor["state"] as string)!="ClearCandidate") {
-                    if(state=="NoRoute" && me.XYDistanceTo(target.FloorCoordinate)>AssistDashTravelLimit)
+                    if(!staging && state=="NoRoute" && me.XYDistanceTo(target.FloorCoordinate)>AssistDashTravelLimit)
                         BlockAssistNavigationTarget(target,true);
                     return false;
                 }
@@ -6526,7 +6917,7 @@ private bool HasDamageCircleBuff()
                 // it for ground aiming. A missing hover instead uses the map directly.
                 if(!walkOnly && _assistAttackKey!=ActionKey.Unknown && _assistRouteWalkStage==0)return false;
                 if(_assistRouteWalkStage!=0 && AssistRouteWalkAttemptExpired(Hud.Game.CurrentGameTick,
-                    _assistRouteWalkAimTick,ElapsedMs(now,_assistNavigationSinceTick))) {
+                    _assistRouteWalkAimTick,ElapsedMs(now,staging?_guardianWalkProgressAt:_assistNavigationSinceTick))) {
                     _assistRouteWalkFailedPoint=point.Offset(0f,0f,0f);
                     _assistRouteWalkFailedOrigin=me.Offset(0f,0f,0f);_assistRouteWalkFailedWorld=Hud.Game.Me.WorldId;
                     ReleaseAssistAttack();_assistNavigationReacquired=true;
@@ -6619,14 +7010,14 @@ private bool HasDamageCircleBuff()
             return true; // Next collect selects another target; no retry sleep.
         }
 
-        private bool HandleAssistNativeNavigation(IMonster target, int now)
+        private bool HandleAssistNativeNavigation(IMonster target,int now,bool walkOnly=false)
         {
             if (!_assistNavigationPending || _assistNavigationTargetAcd != target.AcdId) return false;
             IWorldCoordinate boundaryGoal;
             if(!CanAttackAssistFrom(Hud.Game.Me.FloorCoordinate,target)
                 && _assistBoundaryGoals.TryGetValue(target.AcdId,out boundaryGoal) && boundaryGoal!=null) {
                 if(_assistScopedStandstill!=0)ReleaseAssistScopedStandstill();
-                if(TryAssistRecoveryRouteMovement(target,now))return true;
+                if(TryAssistRecoveryRouteMovement(target,now,walkOnly))return true;
                 if(ElapsedMs(now,_assistNavigationSinceTick)>=800)return YieldAssistStalledGoal(target);
                 _assistStatus="boundary-route-pending";return true;
             }
@@ -6641,7 +7032,7 @@ private bool HasDamageCircleBuff()
                 return YieldAssistStalledGoal(target);
             if (Hud.Game.Me.FloorCoordinate.XYDistanceTo(target.FloorCoordinate)>AssistDashTravelLimit
                 && MapAssistStatus()!=null) {
-                if (TryAssistRecoveryRouteMovement(target,now)) return true;
+                if (TryAssistRecoveryRouteMovement(target,now,walkOnly)) return true;
                 ReleaseAssistAttack();
                 if (IsAssistRouteSuppressed(target)) {
                     _assistNavigationPending=false;_assistNavigationReacquired=true;
@@ -6707,7 +7098,7 @@ private bool HasDamageCircleBuff()
                 navigation = AssistNavigationGenerator(0);
             }
             if (navigation == null) {
-                if (TryAssistRecoveryRouteMovement(target, now)) return true;
+                if (TryAssistRecoveryRouteMovement(target,now,walkOnly)) return true;
                 _assistStatus = "navigate-no-keyboard-generator"; return true;
             }
             IMonster probe = _assistNavigationProbeAcd != 0u ? FindAssistCandidate(_assistNavigationProbeAcd) : target;
@@ -6724,7 +7115,7 @@ private bool HasDamageCircleBuff()
                 && hovered.IsSelected && hovered.AcdId == probe.AcdId;
             // Consume confirmed hover immediately. Ground routing is
             // a fallback for missing hover, never an owner that can hide a usable lock.
-            if (!exactHover && TryAssistRecoveryRouteMovement(target, now)) return true;
+            if (!exactHover && TryAssistRecoveryRouteMovement(target,now,walkOnly)) return true;
             if (_assistRouteWalkStage!=0) ReleaseAssistAttack();
             if (!exactHover && freshAim && _assistProbeExhausted)
             {
@@ -6978,6 +7369,26 @@ private bool HasDamageCircleBuff()
             _juggerFocusPaintAllowed = false;
         }
 
+        private void CollectAssistShieldedMinions(IMonster leader,uint world)
+        {
+            if (leader==null || !leader.IsAlive || leader.WorldId!=world || leader.Rarity!=ActorRarity.Rare
+                || !leader.Invulnerable || leader.Pack==null || leader.AffixSnoList==null
+                || !leader.AffixSnoList.Any(a=>a.Affix==MonsterAffix.Shielding)) return;
+            int members=0;
+            foreach (var member in leader.Pack.MonstersAlive)
+            {
+                if (++members>64) break;
+                if (member!=null && member.IsAlive && member.WorldId==world && member.Rarity==ActorRarity.RareMinion)
+                    _assistShieldedPackMinions.Add(member.AcdId);
+            }
+        }
+
+        private bool IsAssistShieldedMinion(IMonster target)
+        {
+            return target!=null && target.Rarity==ActorRarity.RareMinion
+                && _assistShieldedPackMinions.Contains(target.AcdId);
+        }
+
         private void RefreshAssistCandidates()
         {
             ClearAssistPlanningMemo();
@@ -6988,7 +7399,11 @@ private bool HasDamageCircleBuff()
             _assistOtherEliteLeaderPresent = false;
             _assistNearbyDenseTrash = false;
             int nearbyTrashCount = 0;
+            uint world=Hud.Game.Me.WorldId;
+            _assistShieldedPackMinions.Clear();
             foreach (var monster in Hud.Game.AliveMonsters)
+            {
+                CollectAssistShieldedMinions(monster,world);
                 if (IsAssistBaseEligible(monster))
                 {
                     _assistCandidates.Add(monster);
@@ -7001,6 +7416,7 @@ private bool HasDamageCircleBuff()
                         _assistOtherEliteLeaderPresent = true;
                     if (!monster.IsOnScreen) _assistProjectedBeyondNativeCount++;
                 }
+            }
             ObserveAssistPackMotion();
             RefreshAssistGroupPull();
             foreach (var monster in _assistCandidates)
@@ -7112,14 +7528,14 @@ private bool HasDamageCircleBuff()
                     return (int)(_assistOtherEliteLeaderPresent ? AssistPriority.JuggerLeader : AssistPriority.Leader);
                 return (int)AssistPriority.JuggerMinion;
             }
-            if(_groupCtrlMode && monster.Rarity==ActorRarity.RareMinion)
-                return (int)(_assistShieldedPackMinions.Contains(monster.AcdId)?AssistPriority.Minion:AssistPriority.Trash);
+            if (monster.Rarity==ActorRarity.RareMinion)
+                return (int)(IsAssistShieldedMinion(monster)?AssistPriority.Minion:AssistPriority.Trash);
             int finisher=AssistLocalFinisherTier(monster);
             if(finisher>=0)return finisher;
             if (IsAssistLeader(monster)) return (int)AssistPriority.Leader;
             if (IsAssistShockTower(monster) && monster.NormalizedXyDistanceToMe <= AssistShockTowerPriorityRange)
                 return (int)AssistPriority.ShockTower;
-            if (monster.Rarity == ActorRarity.RareMinion || monster.IsElite) return (int)AssistPriority.Minion;
+            if (monster.IsElite) return (int)AssistPriority.Minion;
             // Ranged cleanup is owned by the panic-dodge event or manual CTRL.
             return (int)AssistPriority.Trash;
         }
@@ -7330,34 +7746,33 @@ private bool HasDamageCircleBuff()
                 || _juggerFocusBrush == null || _juggerFocusOutlineBrush == null
                 || (!_rangedCleanup && (!_groupCtrlMode || _juggerFocusMonster==null)) || Hud.Game.Me.IsDead) return;
             var center = _groupCtrlMode ? _juggerFocusMonster.FloorCoordinate : Hud.Game.Me.FloorCoordinate;
-            DrawOrangeFocusRing(center);
+            DrawOrangeFocusRing(center,10f,_juggerFocusOutlineBrush,_juggerFocusBrush);
         }
 
         private static bool AssistCtrlFocusPulse(int elapsed)
         {
-            return elapsed >= 0 && elapsed < 600 && elapsed % 200 < 120;
+            return elapsed>=0 && elapsed<1200 && elapsed%240<150;
         }
 
         private void PaintCtrlEliteFocus()
         {
+            var target=_assistSharedFocusMarker;
             if (!Enabled || !_assistActive || !_groupCtrlMode || _juggerFocusAcd!=0u
-                || _assistSharedFocusPending || _assistSharedFocusAcd==0u || _assistTargetAcd!=_assistSharedFocusAcd
-                || _juggerFocusBrush==null || _juggerFocusOutlineBrush==null) return;
-            int elapsed=unchecked(Environment.TickCount-(_assistSharedFocusUntil-AssistCtrlFocusMs));
+                || target==null || _assistTargetAcd!=target.AcdId
+                || _ctrlFocusBrush==null || _ctrlFocusOutlineBrush==null) return;
+            int elapsed=unchecked(Environment.TickCount-_assistSharedFocusMarkerAt);
             if (!AssistCtrlFocusPulse(elapsed) || Hud.Render.UiHidden || !Hud.Window.IsForeground
                 || !Hud.Game.IsInGame || Hud.Game.IsLoading || DashIndicatorUiBlocked()) return;
-            var me=Hud.Game.Me; var target=_assistSharedFocusMarker;
-            if (me==null || me.IsDead || target==null || !target.IsAlive
-                || target.AcdId!=_assistSharedFocusAcd || target.AnnId!=_assistSharedFocusAnn
-                || target.WorldId!=me.WorldId || !IsAssistVisiblePoint(target.FloorCoordinate)) return;
-            DrawOrangeFocusRing(target.FloorCoordinate);
+            var me=Hud.Game.Me;
+            if (me==null || me.IsDead || !target.IsAlive || target.WorldId!=me.WorldId
+                || !IsAssistVisiblePoint(target.FloorCoordinate)) return;
+            DrawOrangeFocusRing(target.FloorCoordinate,8f,_ctrlFocusOutlineBrush,_ctrlFocusBrush);
         }
 
-        private void DrawOrangeFocusRing(IWorldCoordinate center)
+        private void DrawOrangeFocusRing(IWorldCoordinate center,float radius,IBrush outline,IBrush brush)
         {
             if (center==null) return;
             const int segments = 28;
-            const float radius = 10f;
             double step = Math.PI * 2.0 / segments;
             double phase = Hud.Game.CurrentGameTick / (6.5 * 60.0) * Math.PI * 2.0;
             for (int i = 0; i < segments; i++)
@@ -7366,8 +7781,8 @@ private bool HasDamageCircleBuff()
                 double end = start + step * 0.46;
                 var first = center.Offset(radius * (float)Math.Cos(start), radius * (float)Math.Sin(start), 0);
                 var last = center.Offset(radius * (float)Math.Cos(end), radius * (float)Math.Sin(end), 0);
-                _juggerFocusOutlineBrush.DrawLineWorld(first, last);
-                _juggerFocusBrush.DrawLineWorld(first, last);
+                outline.DrawLineWorld(first,last);
+                brush.DrawLineWorld(first,last);
             }
         }
 
@@ -7488,12 +7903,9 @@ private bool HasDamageCircleBuff()
                     || AssistTargetTier(other) != (int)AssistPriority.Trash
                     || monster.FloorCoordinate.XYDistanceTo(other.FloorCoordinate) > AssistTrashPackRadius) continue;
                 profile.Progression += AssistTrashProgression(other);
-                if (other.Rarity == ActorRarity.Normal)
-                {
-                    profile.CenterXSum += other.FloorCoordinate.X;
-                    profile.CenterYSum += other.FloorCoordinate.Y;
-                    profile.CenterCount++;
-                }
+                profile.CenterXSum += other.FloorCoordinate.X;
+                profile.CenterYSum += other.FloorCoordinate.Y;
+                profile.CenterCount++;
                 if (++profile.Count >= 64) break;
             }
             _assistTrashProfiles[monster.AcdId] = profile;
@@ -7731,7 +8143,9 @@ private bool HasDamageCircleBuff()
                 if (!laneGain && !packGain) {  continue; }
                 double coverage = AssistCoverageValue(landing,candidate);
                 if (!trash && (coverage<bestCoverage || (coverage==bestCoverage
-                    && AssistGroupingAnchorKind(candidate)<=AssistGroupingAnchorKind(best)))
+                    && (AssistObjectiveFor(candidate).SupportBarbarian
+                        ? !AssistObjectiveFor(candidate).KnownImmovable || AssistObjectiveFor(best).KnownImmovable
+                        : AssistGroupingAnchorKind(candidate)<=AssistGroupingAnchorKind(best))))
                     && !(shared!=null && (sharedContact || canDash)
                         && AssistPartyMonkLanePriority(landing,candidate,shared)>0
                         && AssistCoverageOutweighs(landing,candidate,bestLanding??baseline,best))) continue;
@@ -7947,7 +8361,7 @@ private bool HasDamageCircleBuff()
                 var profile=AssistTrashProfileFor(monster);
                 int candidateClass = _assistTravelHeadingKnown && IsAssistSparseTrash(profile) ? 0 : AssistTrashClass(profile);
                 if (best == null || candidateClass > bestClass || (candidateClass == bestClass
-                    && (score > bestScore || (score == bestScore && monster.AcdId < best.AcdId))))
+                    && (score > bestScore || (score == bestScore && AssistPreferTrashTie(monster,best)))))
                 { best = monster; bestClass = candidateClass; bestScore = score; bestValue = value; }
             }
             double chosenPackProgress = best != null ? AssistTrashProfileFor(best).Progression : 0.0;
@@ -7961,7 +8375,9 @@ private bool HasDamageCircleBuff()
                         || member.FloorCoordinate.XYDistanceTo(packCenter) > AssistTrashPackRadius) continue;
                     double value = AssistTrashProgression(member);
                     if (value > bestValue || (value == bestValue
-                        && member.NormalizedXyDistanceToMe < best.NormalizedXyDistanceToMe))
+                        && (member.NormalizedXyDistanceToMe < best.NormalizedXyDistanceToMe
+                            || (member.NormalizedXyDistanceToMe==best.NormalizedXyDistanceToMe
+                                && AssistPreferTrashTie(member,best)))))
                     { best = member; bestValue = value; }
                 }
             }
@@ -8147,16 +8563,16 @@ private bool HasDamageCircleBuff()
             string reason;
             return AssistHitboxEdgeGap(point,target)<=6.0 || AssistPositionCirclePriority(point,target,out reason)>0;
         }
-        private IMonster PreferDenseTrashToIsolatedMinion(IMonster minion, bool canDash, int now)
+        private IMonster PreferDenseAssistTrash(IMonster seed,bool canDash,int now)
         {
-            if (minion == null || minion.Rarity != ActorRarity.RareMinion || _rangedCleanup
+            if (seed==null || AssistTargetTier(seed)!=(int)AssistPriority.Trash || _rangedCleanup
                 || _assistSafetyCombatOnly || _assistSafetyCombatPending || _assistSafetyApproachAcd != 0
                 || IsAssistHealingRecovery() || AssistUrgentEscapeDue()) return null;
             var me = Hud.Game.Me.FloorCoordinate;
-            if (AssistTrashProfileFor(minion).CenterCount >= 6) return null;
-            var retained = FindAssistCandidate(_assistTargetAcd);
-            if (IsNearbyAssistDenseTrashCandidate(retained, me) && AssistTrashProfileFor(retained).CenterCount >= 8
-                && IsAssistStationaryCombat(retained)) return retained;
+            int seedCount=AssistTrashProfileFor(seed).CenterCount;
+            var retained=FindAssistCandidate(_assistTargetAcd);
+            if (IsNearbyAssistDenseTrashCandidate(retained,me) && IsAssistStationaryCombat(retained))
+                seedCount=Math.Max(seedCount,AssistTrashProfileFor(retained).CenterCount);
 
             _assistTrashCells.Clear();
             _assistTrashDenseCells.Clear();
@@ -8170,7 +8586,7 @@ private bool HasDamageCircleBuff()
             }
 
             IMonster best = null;
-            int bestCount = 7;
+            int bestCount=AssistDenseTrashMinimum(seedCount);
             double bestDistance = double.MaxValue;
             for (int i=0; i<Math.Min(4,_assistTrashDenseCells.Count); i++)
             {
@@ -8179,15 +8595,29 @@ private bool HasDamageCircleBuff()
                 double distance = body.NormalizedXyDistanceToMe;
                 if (count < bestCount || (count == bestCount && (best == null || distance >= bestDistance))) continue;
                 int x, y;
-                if (!TryGetAssistAim(body, out x, out y) || !CanEngageAssistPosition(body, canDash, now)) continue;
+                if (!TryGetAssistAim(body,out x,out y) || IsAssistTargetTemporarilyBlocked(body)
+                    || IsAssistRouteSuppressed(body)
+                    || !(canDash?CanEngageAssistPosition(body,true,now):IsAssistStationaryCombat(body))) continue;
                 best = body; bestCount = count; bestDistance = distance;
             }
             return best;
         }
 
+        private static int AssistDenseTrashMinimum(int current)
+        {
+            return current<6 ? Math.Max(7,current+3) : Math.Max(current+4,(int)Math.Ceiling(current*1.35));
+        }
+
+        private static bool AssistPreferTrashTie(IMonster next,IMonster current)
+        {
+            bool nextMinion=next.Rarity==ActorRarity.RareMinion;
+            bool currentMinion=current.Rarity==ActorRarity.RareMinion;
+            return nextMinion!=currentMinion ? nextMinion : next.AcdId<current.AcdId;
+        }
+
         private bool IsNearbyAssistDenseTrashCandidate(IMonster body, IWorldCoordinate from)
         {
-            return body != null && body.Rarity == ActorRarity.Normal && body.NormalizedXyDistanceToMe <= 24
+            return body != null && body.NormalizedXyDistanceToMe <= 24
                 && AssistSameHeight(from, body.FloorCoordinate) && AssistTargetTier(body) == (int)AssistPriority.Trash;
         }
 
@@ -8672,10 +9102,11 @@ private IMonster PickAssistAcquisitionContact(bool canDash, int now)
                 && _assistLastTrashAttackAcd == _assistTargetAcd;
             if (bestTier == (int)AssistPriority.Trash && retained == null && best != null)
                 best = PickAssistTrashTarget(allowFan); // Pack choice precedes circle retargeting.
-            if (bestTier == (int)AssistPriority.Minion)
+            if (bestTier==(int)AssistPriority.Trash)
             {
-                var denseTrash = PreferDenseTrashToIsolatedMinion(best, canDash, now);
-                if (denseTrash != null) return RecordAssistSelection(denseTrash, (int)AssistPriority.Trash, "dense-trash-over-minion");
+                var dense=PreferDenseAssistTrash(retained ?? best,canDash,now);
+                if (dense!=null)
+                    return RecordAssistSelection(dense,(int)AssistPriority.Trash,"dense-trash-interior");
             }
             // Compare the pack before optional circle retargeting can return early.
             // The global tier scan above still owns elite/boss/manual-focus priority.
@@ -9319,12 +9750,15 @@ private IMonster PickAssistAcquisitionContact(bool canDash, int now)
         private uint _assistTransitPrimaryAcd, _assistTransitPrimaryAnn, _assistTransitPrimaryWorld;
         private int _assistTransitRetryAt = int.MinValue;
 
-        private void RememberAssistTransitPrimary(IMonster objective, IMonster local)
+        private bool _assistTransitPartyPull;
+
+        private void RememberAssistTransitPrimary(IMonster objective,IMonster local,bool partyPull=false)
         {
             if (objective == null || local == null || objective.AcdId == local.AcdId
                 || _assistTransitPrimaryAcd != 0u || !IsAssistEligible(objective)) return;
-            if (!IsAssistPositionElite(objective)
-                && (objective.Rarity != ActorRarity.Normal || AssistTrashProfileFor(objective).CenterCount < 8)) return;
+            if (!partyPull && !IsAssistPositionElite(objective)
+                && (AssistTargetTier(objective)!=(int)AssistPriority.Trash || AssistTrashProfileFor(objective).CenterCount<8)) return;
+            _assistTransitPartyPull=partyPull;
             _assistTransitPrimaryAcd = objective.AcdId;
             _assistTransitPrimaryAnn = objective.AnnId;
             _assistTransitPrimaryWorld = objective.WorldId;
@@ -9333,6 +9767,7 @@ private IMonster PickAssistAcquisitionContact(bool canDash, int now)
         private void ClearAssistTransitPrimary()
         {
             _assistTransitPrimaryAcd = _assistTransitPrimaryAnn = _assistTransitPrimaryWorld = 0u;
+            _assistTransitPartyPull=false;
             _assistTransitRetryAt = int.MinValue;
         }
 
@@ -9364,6 +9799,7 @@ private IMonster PickAssistAcquisitionContact(bool canDash, int now)
             var ground = AssistTargetGround(objective);
             if ((!CanAttackAssistFrom(landing, objective) || MapAssistAttackBlocked(landing, objective))
                 && me.XYDistanceTo(ground) - landing.XYDistanceTo(ground) < 0.5 && !_assistMapRouteReady) return false;
+            if (IsRepeatedAssistApproach(objective,landing)) return false;
             _assistPositionReason = "resume-approach:" + reason;
             MaintainDash(dash, now, objective, landing, mapTransit: transit);
             if (_selfDashKey == ActionKey.Unknown) return false;
@@ -9406,19 +9842,24 @@ private IMonster PickAssistAcquisitionContact(bool canDash, int now)
         private IMonster PickAssistLocalPrimary(IMonster preferred)
         { return PickAssistLocalPrimaryByTier(preferred, false); }
 
-        private IMonster PickAssistLocalPrimaryByTier(IMonster preferred, bool preferHigherTier)
+        private IMonster PickAssistLocalPrimaryByTier(IMonster preferred, bool preferHigherTier, bool dashFallback = false)
         {
             IMonster best = IsAssistLocalPrimaryTarget(preferred) ? preferred : null;
             if (best != null && !preferHigherTier) return best;
             int preferredTier = best == null ? -1 : AssistTargetTier(best);
             int bestTier = preferredTier;
             double bestDistance = double.MaxValue;
-            foreach (var candidate in _assistCandidates)
+            var candidates = dashFallback ? Hud.Game.AliveMonsters : _assistCandidates;
+            if (candidates == null) return best;
+            foreach (var candidate in candidates)
             {
+                if (dashFallback && (candidate == null || candidate.AcdId == _selfDashTargetAcd
+                    || candidate.Rarity == ActorRarity.Boss)) continue;
                 int tier = AssistTargetTier(candidate);
                 if (tier < bestTier || tier <= preferredTier) continue;
                 double distance = candidate.NormalizedXyDistanceToMe;
-                if ((tier == bestTier && distance >= bestDistance) || !IsAssistLocalPrimaryTarget(candidate)) continue;
+                if ((tier == bestTier && distance >= bestDistance) || !IsAssistLocalPrimaryTarget(candidate)
+                    || (dashFallback && !IsAssistElectrifiedPointFree(_assistDashLanding, candidate))) continue;
                 best = candidate;
                 bestTier = tier;
                 bestDistance = distance;
@@ -9504,10 +9945,11 @@ private IMonster PickAssistAcquisitionContact(bool canDash, int now)
         private int _assistSharedFocusUntil;
         private bool _assistSharedFocusPending;
         private IMonster _assistSharedFocusMarker;
+        private int _assistSharedFocusMarkerAt;
 
         private void ClearAssistSharedFocus()
         {
-            _assistSharedFocusAcd=0u; _assistSharedFocusPending=false; _assistSharedFocusMarker=null;
+            _assistSharedFocusAcd=0u; _assistSharedFocusPending=false;
         }
 
         private static bool AssistCtrlFocusKeepsTarget(double focusedScore,double challengerScore)
@@ -9579,6 +10021,7 @@ private IMonster PickAssistAcquisitionContact(bool canDash, int now)
                 _assistSharedFocusPending=false;
                 ClearAssistTransitPrimary();
                 _assistSharedFocusUntil=unchecked(now+AssistCtrlFocusMs);
+                _assistSharedFocusMarkerAt=now;
                 _assistCircleReturnElite=_assistCircleReturnCircle=0u;
                 _assistRetargetAcd=_assistRetargetAnn=0u;
                 TraceAssistHandoff("CTRL_TEAMMATE_TARGET",target,"focus-accepted");
@@ -9592,6 +10035,27 @@ private IMonster PickAssistAcquisitionContact(bool canDash, int now)
 
         private void TraceAssistHandoff(string kind,IMonster target,string reason) { }
 
+        private IWorldCoordinate _assistCancelledApproachPoint,_assistCancelledApproachOrigin,_assistCancelledApproachTargetPoint;
+
+        [System.Diagnostics.Conditional("S7O_GENMONK_DIAGNOSTICS")]
+        private void TraceAssistApproachFallback(uint target,string reason,IWorldCoordinate point)
+        {
+            TraceAssistTrial("APPROACH_FALLBACK","target="+target+" reason="+reason
+                +" origin="+Hud.Game.Me.FloorCoordinate+" point="+point);
+        }
+        private uint _assistCancelledApproachTarget,_assistCancelledApproachWorld;
+
+        private bool IsRepeatedAssistApproach(IMonster target,IWorldCoordinate point)
+        {
+            if (target==null || point==null || _assistCancelledApproachPoint==null
+                || target.AcdId!=_assistCancelledApproachTarget || target.WorldId!=_assistCancelledApproachWorld
+                || (_assistCancelledApproachTargetPoint!=null
+                    && target.FloorCoordinate.XYDistanceTo(_assistCancelledApproachTargetPoint)>3)) return false;
+            var me=Hud.Game.Me.FloorCoordinate;
+            return AssistSameHeight(me,_assistCancelledApproachOrigin) && me.XYDistanceTo(_assistCancelledApproachOrigin)<2.5
+                && AssistSameHeight(point,_assistCancelledApproachPoint) && point.XYDistanceTo(_assistCancelledApproachPoint)<2.5;
+        }
+
         private void CancelAssistDashAim(string reason, int now, bool replan = false)
         {
 
@@ -9602,6 +10066,19 @@ private IMonster PickAssistAcquisitionContact(bool canDash, int now)
             uint resumeTarget=_selfDashApproach && !_selfDashUpkeep && !_assistDashForHazard
                 && !_assistDashEscapeOnly && _assistDoorTarget==null && !_assistDoorReturnPending
                 ? _selfDashTargetAcd:0u;
+            if (resumeTarget!=0u && _assistDashLanding!=null && _selfDashCastTick==int.MinValue
+                && (reason=="cancelled-landing" || reason=="cancelled-position-benefit")
+                && !_selfDashCircleUpgrade && !_selfDashOptionalReposition && !_selfDashGuardChargeRetry
+                && _selfDashMallet==null && _cycloneSetup.Kind==CycloneSetupKind.None
+                && _oculusCarry.Phase==OculusCarryPhase.None)
+            {
+                _assistCancelledApproachTarget=resumeTarget; _assistCancelledApproachWorld=Hud.Game.Me.WorldId;
+                _assistCancelledApproachOrigin=Hud.Game.Me.FloorCoordinate.Offset(0,0,0);
+                _assistCancelledApproachPoint=_assistDashLanding.Offset(0,0,0);
+                var live=FindAssistCandidate(resumeTarget);
+                _assistCancelledApproachTargetPoint=live?.FloorCoordinate?.Offset(0,0,0);
+                TraceAssistApproachFallback(resumeTarget,reason,_assistCancelledApproachPoint);
+            }
             CancelTarget();
             _selfDashResult = reason;
             if (replan) { _nextDashAimTick=now; _assistPositionReplanPending=true; }
@@ -10212,7 +10689,10 @@ private IMonster PickAssistAcquisitionContact(bool canDash, int now)
             return true;
         }
 
+        private const string AssistOrlashContactReason = "orlash-rapid-loss:boss-contact";
         private IMonster _assistOrlashBoss;
+        private IWorldCoordinate _assistOrlashPreviousSide;
+        private int _assistOrlashPreviousSideTick;
         private uint _assistOrlashWorld, _assistOrlashAcd;
         private bool _assistOrlashBreathing, _assistOrlashCoreAttempted;
         private static bool IsAssistMainOrlash(IMonster monster)
@@ -10221,6 +10701,7 @@ private IMonster PickAssistAcquisitionContact(bool canDash, int now)
         {
             uint acd=_assistOrlashBoss==null?0u:_assistOrlashBoss.AcdId;
             bool breathing=_assistOrlashBoss!=null && _assistOrlashBoss.Animation==AnimSnoEnum._terrordemon_attack_firebreath;
+            if (world != _assistOrlashWorld || acd != _assistOrlashAcd) _assistOrlashPreviousSide = null;
             if(world!=_assistOrlashWorld || acd!=_assistOrlashAcd || !breathing)_assistOrlashCoreAttempted=false;
             _assistOrlashWorld=world;_assistOrlashAcd=acd;_assistOrlashBreathing=breathing;
             if(breathing && Hud.Game.Me.FloorCoordinate.XYDistanceTo(_assistOrlashBoss.FloorCoordinate)<=1)
@@ -10262,8 +10743,65 @@ private IMonster PickAssistAcquisitionContact(bool canDash, int now)
             _assistStatus="orlash-core-dash";
             return true;
         }
+        private bool IsAssistOrlashContactEscape()
+        {
+            return _assistDamageEscapePending && _assistDamageEscapeTrigger == "orlash-rapid-loss"
+                && !_assistArcaneCoreUnsafe && !_assistOrbiterCoreUnsafe && !LowHealthFieldEscapeDue()
+                && !AssistMoltenEscapeDue() && !AssistMalletEscapeDue();
+        }
+
+        private float AssistDamageEscapeTravel()
+        {
+            return _assistDamageEscapeTrigger == "orlash-rapid-loss" ? 4f : AssistDamageEscapeHopYards;
+        }
+
+        private bool IsAssistHazardAttackContact(IWorldCoordinate point,IMonster target)
+        {
+            return point != null && IsAssistEligible(target) && AssistSameHeight(point,target.FloorCoordinate)
+                && AssistHitboxEdgeGap(point,target) <= AssistConfiguredStrikeReach()
+                && HasClearAssistAttackFrom(point,target);
+        }
+
+        private bool TryPickAssistOrlashSide(IMonster target,bool walkingExit,out IWorldCoordinate point)
+        {
+            point = null;
+            if (!IsAssistMainOrlash(target) || !IsAssistEligible(target)) return false;
+            var me = Hud.Game.Me.FloorCoordinate;
+            var center = target.FloorCoordinate;
+            double distance = me.XYDistanceTo(center);
+            double dx = distance > 0.5 ? (center.X-me.X)/distance : 1;
+            double dy = distance > 0.5 ? (center.Y-me.Y)/distance : 0;
+            bool recentSide = _assistOrlashPreviousSide != null
+                && unchecked((uint)(Hud.Game.CurrentGameTick - _assistOrlashPreviousSideTick)) <= 120u;
+            // Try across the boss, then either flank. The relative position gives
+            // candidate points, not an assumption about the beam's direction.
+            for (int side = 0; side < 3; side++)
+            {
+                double x = side == 0 ? dx : side == 1 ? -dy : dy;
+                double y = side == 0 ? dy : side == 1 ? dx : -dx;
+                for (int ring = 0; ring < 2; ring++)
+                {
+                    float radius = ring == 0 ? 5f : 8f;
+                    var candidate = center.Offset((float)(x*radius),(float)(y*radius),0);
+                    if (recentSide && candidate.XYDistanceTo(_assistOrlashPreviousSide) < 5f) continue;
+                    if (!IsAssistHazardAttackContact(candidate,target)
+                        || (walkingExit && !IsAssistEscapeWalkPointAllowed(candidate))
+                        || !IsAssistDashPointSafe(candidate,target,out _,out _,escapeOnly:true)) continue;
+                    point = candidate;
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private void CommitAssistOrlashCoreDash()
         {
+            if (_assistPositionReason == AssistOrlashContactReason)
+            {
+                _assistOrlashPreviousSide = Hud.Game.Me.FloorCoordinate.Offset(0,0,0);
+                _assistOrlashPreviousSideTick = Hud.Game.CurrentGameTick;
+                if (_assistOrlashBreathing) _assistOrlashCoreAttempted = true;
+            }
             // A prepared/canceled aim does not consume this breath's submitted attempt.
             if(_selfDashCastTick!=int.MinValue && _selfDashApproach && !_selfDashUpkeep
                 && _assistOrlashBreathing && _assistPositionReason=="orlash-core-contact"
@@ -10415,6 +10953,11 @@ private IMonster PickAssistAcquisitionContact(bool canDash, int now)
         {
             point = null; reason = "none"; escapeOnly = false;
             if (!RefreshAssistPositionActors()) return false;
+            if (IsAssistOrlashContactEscape())
+            {
+                reason = AssistOrlashContactReason;
+                return TryPickAssistOrlashSide(target,walkingExit,out point);
+            }
             if(!AssistFrozenEscapeDue() && !_assistArcaneCoreUnsafe && !_assistOrbiterCoreUnsafe && !_assistDamageEscapePending
                 && TryPickAssistSkeletonFireExit(target,walkingExit,out point))
             {reason="skeleton-mage-fire:short-exit";escapeOnly=true;return true;}
@@ -10587,7 +11130,7 @@ private IMonster PickAssistAcquisitionContact(bool canDash, int now)
                 {
                     double hopX = point.X - _assistDamageEscapeOriginX, hopY = point.Y - _assistDamageEscapeOriginY;
                     // Plan one yard beyond the required actual hop, allowing landing tolerance.
-                    float plannedHop = AssistDamageEscapeHopYards + 1.0f;
+                    float plannedHop = AssistDamageEscapeTravel() + 1.0f;
                     if ((hopX * hopX + hopY * hopY < plannedHop * plannedHop)) return false;
                 }
                 // A captured pure escape has no attack endpoint. Ordinary/contact Dash keeps
@@ -11162,7 +11705,7 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                     }
             }
             var groupedCenter=!hazardEscape?AssistGroupedTrashCenter(target):null;
-            if(groupedCenter!=null)ConsiderAssistDashPoint(groupedCenter,target,0,0.5,"group-trash-center",
+            if(groupedCenter!=null)ConsiderAssistDashPoint(groupedCenter,target,0,3.0,"group-trash-center",
                 ref best,ref bestPriority,ref bestScore,ref reason,planOnly);
             if (!hazardEscape) ConsiderAssistEliteLanes(target,ref best,ref bestPriority,ref bestScore,ref reason,planOnly);
             // Keep fixed samples for ordinary approach and escape geometry.
@@ -14400,7 +14943,8 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             else if (_assistDamageEscapePending)
             {
                 double dx = position.X - _assistDamageEscapeOriginX, dy = position.Y - _assistDamageEscapeOriginY;
-                if (dx * dx + dy * dy >= AssistDamageEscapeHopYards * AssistDamageEscapeHopYards)
+                float clearHop = AssistDamageEscapeTravel();
+                if (dx * dx + dy * dy >= clearHop * clearHop)
                 {
                     _assistDamageEscapePending = false; _assistDamageEscapeTrigger = "none";
                     _assistDamageWindowTick = tick; _assistDamageWindowHealth = health;
@@ -14426,8 +14970,10 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             {
                 _assistDamageEscapePending = true;
                 _assistDamageEscapeOriginX = position.X; _assistDamageEscapeOriginY = position.Y;
-                _assistDamageEscapeTrigger = lowHealthLoss ? "low-health-rapid-loss"
-                    : electricalLoss ? "electrified-rapid-loss" : orlashLoss ? "orlash-rapid-loss" : healthLoss ? "health-loss-near-core" : "shield-loss-near-core";
+                _assistDamageEscapeTrigger = orlashLoss && !_assistArcaneCoreUnsafe && !_assistOrbiterCoreUnsafe && !electricalLoss
+                    ? "orlash-rapid-loss"
+                    : lowHealthLoss ? "low-health-rapid-loss" : electricalLoss ? "electrified-rapid-loss"
+                    : healthLoss ? "health-loss-near-core" : "shield-loss-near-core";
                 _panicMustAttack = true; _panicAttackAfterGameTick = tick;
                 // All damage-triggered exits require a fresh WotHF attack before
                 // another. Explicit core/explosion deadlines remain independent.
@@ -14727,6 +15273,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                 if (_assistExplosionRunStage != 0) ReleaseAssistAttack();
             }
             if (!arcane && !molten) return mallet && TryStartAssistMalletCoreDash(dash,now);
+            bool orlashContact = arcane && IsAssistOrlashContactEscape();
             if (!AutoDash || !CanApproachDash(dash) || s7o_GenMonkInput.IsDown(dash.Key)
                 || s7o_InputReleaseArbiter.HasPendingRelease)
             {
@@ -14734,7 +15281,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                 // A missing Dash charge must not suppress a known core escape.
                 if (walkingHazard && TryRunAssistExplosionExit(now)) return true;
                 if (_assistExplosionRunStage != 0) ReleaseAssistAttack();
-                if (_assistDamageEscapeTrigger == "low-health-rapid-loss")
+                if (orlashContact || _assistDamageEscapeTrigger == "low-health-rapid-loss")
                 { _assistDamageEscapePending = false; _assistDamageEscapeTrigger = "none"; }
                 _assistPositionReason = "escape-unavailable";
                 MapAssistFeedback("escape-unavailable",_assistTargetAcd,Hud.Game.Me.FloorCoordinate);
@@ -14749,7 +15296,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                 : TryPickAssistMoltenEscapePoint(target, out landing, out reason, out escapeOnly);
             uint cycloneElite=0u,cycloneAnchor=0u,cycloneCircle=0u;
             bool cycloneExit=false;
-            if(arcane && !molten && _assistCycloneSkill!=null)
+            if(arcane && !molten && !orlashContact && _assistCycloneSkill!=null)
             {
                 try
                 {
@@ -14770,7 +15317,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             if (!found)
             {
                 if (walkingHazard && TryRunAssistExplosionExit(now)) return true;
-                if (_assistDamageEscapeTrigger == "low-health-rapid-loss")
+                if (orlashContact || _assistDamageEscapeTrigger == "low-health-rapid-loss")
                 { _assistDamageEscapePending = false; _assistDamageEscapeTrigger = "none"; }
                 _assistPositionReason = "escape-no-safe-landing";
                 MapAssistFeedback("escape-no-safe-landing",_assistTargetAcd,Hud.Game.Me.FloorCoordinate);
@@ -14801,7 +15348,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                     { _lastPanicContactTick=now; _lastPanicContactTarget=target.AcdId; }
             _assistStatus = _selfDashKey != ActionKey.Unknown ? (arcane ? "reactive-dash" : "molten-dash")
                 : "escape-input-busy";
-            if (_selfDashKey == ActionKey.Unknown && _assistDamageEscapeTrigger == "low-health-rapid-loss")
+            if (_selfDashKey == ActionKey.Unknown && (orlashContact || _assistDamageEscapeTrigger == "low-health-rapid-loss"))
             { _assistDamageEscapePending = false; _assistDamageEscapeTrigger = "none"; }
             return _selfDashKey != ActionKey.Unknown;
         }
@@ -15080,7 +15627,8 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             if(!AssistFirstPrimaryPending())CaptureAssistCircleCommitment();
             var transitPrimary = _assistTransitPrimaryAcd != 0u && !AssistSoftRecoveryActive && CanUseAssistLocalPrimary()
                 ? ResolveAssistTransitPrimary() : null;
-            if (transitPrimary != null)
+            bool partyTransit=transitPrimary!=null && _assistTransitPartyPull;
+            if (transitPrimary != null && !partyTransit)
             {
                 if (IsAssistLocalPrimaryTarget(transitPrimary))
                 {
@@ -15102,13 +15650,50 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                 }
             }
             var initial=transitPrimary==null && AssistFirstPrimaryPending() && !AssistRealLocalRecovery()?PickAssistInitialPrimary():null;
+            if (initial!=null && AssistTargetTier(initial)==(int)AssistPriority.Trash)
+                initial=PreferDenseAssistTrash(initial,false,now) ?? initial;
             var target = transitPrimary ?? initial ?? AssistTarget(canDashNow, now);
+            var partyAction=AssistPullAction.Normal;
+            if (transitPrimary==null || partyTransit || IsAssistPullMember(transitPrimary,18))
+            {
+                // A live approach choice may be better than the quick local first hit.
+                if (initial!=null && _assistGroupMoving && AssistTargetTier(initial)==(int)AssistPriority.Trash)
+                {
+                    var candidate=AssistTarget(canDashNow,now);
+                    if (IsAssistLocalGroupElite(candidate)) target=candidate;
+                }
+                IMonster partyTarget;
+                partyAction=PickAssistPartyObjective(target,canDashNow,now,out partyTarget);
+                if (partyTransit)
+                {
+                    // Re-evaluate party intent before the normal transit owner can re-Dash.
+                    if (partyAction!=AssistPullAction.Follow || partyTarget==null
+                        || partyTarget.AcdId!=transitPrimary.AcdId) ClearAssistTransitPrimary();
+                    transitPrimary=null;
+                    if (partyAction==AssistPullAction.Normal) target=AssistTarget(canDashNow,now);
+                }
+                if (partyAction!=AssistPullAction.Normal && partyTarget!=null)
+                {
+                    if (transitPrimary!=null && partyTarget.AcdId!=transitPrimary.AcdId)
+                    { ClearAssistTransitPrimary();transitPrimary=null; }
+                    target=partyTarget;
+                    initial=initial!=null && IsAssistStationaryCombat(target)?target:null;
+                }
+            }
+            bool followingPull=partyAction==AssistPullAction.Follow;
+            bool localTrashBurn=partyAction==AssistPullAction.LocalTrashBurn;
+            double pullSpiritMax=followingPull?Hud.Game.Me.Stats.ResourceMaxPri:0;
+            bool reservePullSpirit=followingPull && pullSpiritMax>0
+                && Hud.Game.Me.Stats.ResourceCurPri<pullSpiritMax*0.35;
             if (transitPrimary==null)
             {
-                if (!_assistSafetyCombatOnly && _assistSafetyApproachAcd == 0u && !_assistHazardReturnSelecting)
-                    target = PreferAssistEncounterReturn(target, now);
-                target = PreferAssistInitialContact(target,canDashNow,now);
-                target = PreferAssistCircleCommitment(target,canDashNow);
+                if (!followingPull && !localTrashBurn)
+                {
+                    if (!_assistSafetyCombatOnly && _assistSafetyApproachAcd == 0u && !_assistHazardReturnSelecting)
+                        target = PreferAssistEncounterReturn(target, now);
+                    target = PreferAssistInitialContact(target,canDashNow,now);
+                    target = PreferAssistCircleCommitment(target,canDashNow);
+                }
             }
             // Door housekeeping owns one bounded trip before optional pursuit/circle
             // movement. Mandatory avoidance/upkeep have already been serviced.
@@ -15147,17 +15732,21 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                 bool circleBeforePursuit=_groupCtrlMode && _assistHealthFraction>0.40;
                 // Recovery owns selection until contact resumes; a circle optimizer must
                 // not replace its reachable elite or local healing target.
-                if (circleBeforePursuit && !_rangedCleanup && !_assistSafetyCombatOnly && _assistSafetyApproachAcd == 0u && !_assistHazardReturnSelecting)
+                if (!followingPull && !localTrashBurn && circleBeforePursuit && !_rangedCleanup && !_assistSafetyCombatOnly && _assistSafetyApproachAcd == 0u && !_assistHazardReturnSelecting)
                     target = PreferCurrentDamageCircleContact(target, canDashNow, now);
-                if (!HasAssistSelectedPosition(target) && TryAssistDistantPursuit(dash,now,canDashNow,ref target)) return true;
-                if (!HasAssistSelectedPosition(target) && TryAssistRememberedElitePursuit(dash,now,canDashNow,target)) return true;
-                if (!circleBeforePursuit && !_rangedCleanup && !_assistSafetyCombatOnly && _assistSafetyApproachAcd == 0u && !_assistHazardReturnSelecting)
+                target=KeepAssistLiveEliteLane(target,now);
+                if (!localTrashBurn && !HasAssistSelectedPosition(target)
+                    && TryAssistDistantPursuit(dash,now,canDashNow && !reservePullSpirit,ref target,followingPull)) return true;
+                if (!followingPull && !localTrashBurn && !_assistGroupMoving && !HasAssistSelectedPosition(target)
+                    && TryAssistRememberedElitePursuit(dash,now,canDashNow,target)) return true;
+                if (!followingPull && !localTrashBurn && !circleBeforePursuit && !_rangedCleanup && !_assistSafetyCombatOnly && _assistSafetyApproachAcd == 0u && !_assistHazardReturnSelecting)
                     target = PreferCurrentDamageCircleContact(target, canDashNow, now);
                 var retarget = FindAssistCandidate(_assistRetargetAcd);
                 if (!_pulseIsRetarget && !_assistWotHfResumePending && HasAssistAttackContact(retarget))
                     _assistRetargetAcd = _assistRetargetAnn = 0u;
                 retargetActive = _pulseIsRetarget || (_assistRetargetAcd != 0u && !Due(now,_assistRetargetResumeUntil));
-                if (retargetActive && IsAssistEligible(retarget) && !_assistSafetyCombatOnly && !_assistHazardReturnSelecting
+                if ((!followingPull || IsAssistPullMember(retarget)) && !localTrashBurn
+                    && retargetActive && IsAssistEligible(retarget) && !_assistSafetyCombatOnly && !_assistHazardReturnSelecting
                     && !AssistUrgentEscapeDue()
                     && (target == null || AssistTargetTier(retarget) >= AssistTargetTier(target))
                     && CanAttackAssistFrom(Hud.Game.Me.FloorCoordinate,retarget)
@@ -15165,17 +15754,21 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                     && IsAssistPositionHazardFree(Hud.Game.Me.FloorCoordinate))
                     target = retarget;
                 else if (!_pulseIsRetarget) _assistRetargetAcd = _assistRetargetAnn = 0u;
-                target=PreferAssistGroupPack(target,canDashNow,now);
+                if (!followingPull && !localTrashBurn) target=PreferAssistGroupPack(target,canDashNow,now);
                 TraceAssistActivation("target-selected",target);
-                if (!HasAssistSelectedPosition(target) && !retargetActive && !_rangedCleanup && !_assistSafetyCombatOnly && _assistSafetyApproachAcd == 0u && !_assistHazardReturnSelecting)
+                if (!followingPull && !localTrashBurn && !HasAssistSelectedPosition(target) && !retargetActive && !_rangedCleanup && !_assistSafetyCombatOnly && _assistSafetyApproachAcd == 0u && !_assistHazardReturnSelecting)
                 {
                     target = PreferAssistProductiveContact(target,now);
                     target = PreferAssistAttackLane(target,now);
                 }
-                target=PreferAssistCircleCommitment(target,canDashNow);
-                target=PreferAssistInitialContact(target,canDashNow,now);
+                if (!followingPull && !localTrashBurn)
+                {
+                    target=PreferAssistCircleCommitment(target,canDashNow);
+                    target=PreferAssistInitialContact(target,canDashNow,now);
+                }
             }
-            target=transitPrimary ?? ReconcileAssistEliteGoal(target,canDashNow,now);
+            target=transitPrimary ?? (followingPull || localTrashBurn?target:ReconcileAssistEliteGoal(target,canDashNow,now));
+            if (transitPrimary==null) target=KeepAssistLiveEliteLane(target,now);
             target=ConsumeAssistSharedFocus(target,canDashNow,now);
             RememberAssistEliteGoal(target);
             ObserveAssistBoundaryContact(target,now);
@@ -15203,7 +15796,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             _assistCircleCue = "none"; _assistCircleOpportunityAcd = 0u;
             // A newly usable circle has its own validated landing/failed-circle guard.
             // Travel retry timers must not hide this independent damage opportunity.
-            bool circleDash = cycloneContact==null && !retargetActive && !hazardUrgent && canDashNow
+            bool circleDash = cycloneContact==null && !retargetActive && !hazardUrgent && canDashNow && !reservePullSpirit
                 && !_assistSafetyCombatOnly && _assistSafetyApproachAcd == 0u
                 && TryPickAssistCircleUpgrade(target, out circleLanding, out circleReason);
             bool oculusRetryDeferred = circleDash && circleReason == "oculus" && DashChargeRetryPending(dash, now);
@@ -15215,7 +15808,9 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
 
             // A validated circle entry wins over forecasting a moving pull.
             // Intercept otherwise uses the existing movement and safety owners.
-            if (cycloneContact==null && !retargetActive && !hazardUrgent && !circleDash && !HasAssistSelectedPosition(target) && TryAssistPackIntercept(target, dash, now, canDashNow)) return true;
+            if (cycloneContact==null && !localTrashBurn && !retargetActive && !hazardUrgent
+                && !circleDash && !HasAssistSelectedPosition(target)
+                && TryAssistPackIntercept(target,dash,now,canDashNow,followingPull)) return true;
             if (circleDash) { _assistCircleCue = circleReason; CancelAssistDoor(); }
             if (!hazardUrgent && !circleDash && (target==null || target.AcdId!=_assistMapGoalAcd))
                 _assistMapDoorAcd=0;
@@ -15266,13 +15861,13 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             }
             // When movement is unavailable, safe local contact can fund the next Dash.
             // The distant objective is retained by the caller's normal elite selection.
-            if (!canDashNow && !hazardUrgent && !moltenEscape && !_rangedCleanup
+            if ((followingPull?reservePullSpirit:!canDashNow) && !hazardUrgent && !moltenEscape && !_rangedCleanup
                 && (target == null || !IsAssistStationaryCombat(target)) && CanUseAssistLocalPrimary())
             {
                 var local = PickAssistLocalPrimaryByTier(FindAssistCandidate(_assistTargetAcd), preferHigherTier: true);
                 if (local != null)
                 {
-                    RememberAssistTransitPrimary(target ?? FindAssistCandidate(_assistNavigationTargetAcd), local);
+                    RememberAssistTransitPrimary(target ?? FindAssistCandidate(_assistNavigationTargetAcd),local,followingPull);
                     SetAssistLocalPrimary(local, now, false);
                     return HoldAssistAttack(local, now, AssistAttackReachYards, true, false);
                 }
@@ -15302,6 +15897,9 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                     : _assistHazardBlockedTargets ? "hazard-follow-blocked" : "no-target";
                 return true;
             }
+            _assistSwitchLaneOwner=null;
+            _assistSwitchLaneOwner=AssistLiveEliteLane(target,now);
+            _assistSwitchLaneTick=Hud.Game.CurrentGameTick;
             SetAssistAttackTarget(target,now);
             double meleeRange = AssistAttackReachYards;
             bool approaching = !CanAttackAssistFrom(Hud.Game.Me.FloorCoordinate, target)
@@ -15382,12 +15980,13 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                 && !IsAssistTargetTemporarilyBlocked(target) && !_assistCorrectiveDashSpent;
             bool hazardApproach = canDashNow && !_assistNavigationPending
                 && !IsAssistTargetTemporarilyBlocked(target) && !IsAssistNativeFollowHazardFree(target);
-            bool refreshDash = dash != null && DashDue(dash, now) && _dashDeadlineReason!="boss-raiment-deadline"
+            bool refreshDash = dash != null && DashDue(dash, now) && !IsAssistBossUpkeepDeadline()
                 && (!oculusRetryDeferred || _dashDeadlineReason == "raiment-deadline")
                 && !_dashUpkeepNeedsTravel && !_assistNavigationPending;
             IWorldCoordinate densityLanding = null;
             bool selectedDensity=HasAssistSelectedPosition(target) && AssistLandingDamageCircle(_assistSelectedPositionPoint)==0u;
-            bool densityDash = cycloneContact==null && !retargetActive && !hazardUrgent && !circleDash && !spacingDash && (selectedDensity || !approaching)
+            bool densityDash = cycloneContact==null && !followingPull && !retargetActive && !hazardUrgent
+                && !circleDash && !spacingDash && (selectedDensity || !approaching)
                 && !_assistNavigationPending && !_assistSafetyCombatOnly && canDashNow
                 && !IsAssistFailedPositionContact(target,now)
                 && (selectedDensity ? (densityLanding=_assistSelectedPositionPoint)!=null
@@ -15427,6 +16026,8 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                     && !circleDash && !densityDash && !spacingDash && !contactCorrection;
                 bool upkeepCircle = refreshDash && circleDash && !hazardUrgent;
                 var origin = Hud.Game.Me.FloorCoordinate;
+                if (reservePullSpirit && !requiredUpkeep && !moltenEscape && !hazardUrgent && !hazardApproach
+                    && !contactCorrection && !spacingDash) planned=false;
                 bool selfRefresh = SelfDash && (requiredUpkeep || upkeepCircle)
                     && (_dashUpkeepRetryInPlace || (planned && !AssistUpkeepHasTravel(origin, landing)));
                 if (selfRefresh)
@@ -15434,7 +16035,19 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                     landing = origin; planned = requiredUpkeep = true; mapTransit = circleDash = false;
                     positionReason = "dash-upkeep-in-place";
                 }
-                if (planned && AllowAssistMovement(target,landing,now,moltenEscape || moltenEscapeOnly,requiredUpkeep,circleDash)
+                bool repeatedApproach=planned && approaching && !hazardUrgent && !moltenEscape
+                    && !requiredUpkeep && !refreshDash && !circleDash && !densityDash && !spacingDash
+                    && IsRepeatedAssistApproach(target,landing);
+                if (repeatedApproach)
+                {
+                    BeginAssistNativeNavigation(target,origin,now,true,false);
+                    if (TryAssistRecoveryRouteMovement(target,now,true))
+                    {
+                        TraceAssistApproachFallback(target.AcdId,"validated-walk",landing);
+                        return true;
+                    }
+                }
+                if (planned && !repeatedApproach && AllowAssistMovement(target,landing,now,moltenEscape || moltenEscapeOnly,requiredUpkeep,circleDash)
                     && PrepareAssistDoorDash(landing,moltenEscape || moltenEscapeOnly))
                 {
                     _assistPositionReason = navigationRetry ? "navigation-retry:" + positionReason
@@ -15478,7 +16091,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             {
                 if (!hazardUrgent && !approaching && IsAssistStationaryCombat(target) && CanUseAssistLocalPrimary())
                     SetAssistLocalPrimary(target, now, true);
-                else if (HandleAssistNativeNavigation(target, now)) return true;
+                else if (HandleAssistNativeNavigation(target,now,reservePullSpirit)) return true;
             }
             // A rejected/unavailable landing must never fall through to a hazardous walk.
             // Selection already tries another safe target; recheck after any state transition.
@@ -15504,7 +16117,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             if (approaching && !moltenEscape)
             {
                 BeginAssistNativeNavigation(target, Hud.Game.Me.FloorCoordinate, now);
-                if (HandleAssistNativeNavigation(target, now)) return true;
+                if (HandleAssistNativeNavigation(target,now,reservePullSpirit)) return true;
             }
             return HoldAssistAttack(target,now,meleeRange,canAttackHere,approaching);
         }
@@ -15674,6 +16287,9 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             _assistCircleWalkId = _assistCircleWalkRetryTarget = 0u;
             _assistCircleWalkRetryOrigin = null;
             ClearAssistSharedFocus();
+            _assistSharedFocusMarker=null;
+            _assistSwitchLaneOwner=null;
+            _assistCancelledApproachPoint=null;
             if (_heldDashTrialActive) CancelTarget();
             _dashUpkeepNeedsAttack = _dashUpkeepRetryInPlace = _dashUpkeepNeedsTravel = false;
             _dashUpkeepSerial = _dashUpkeepAttemptGameTick = _dashUpkeepRetryAt = int.MinValue;
@@ -15685,6 +16301,8 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             _assistMoltenPlanLookahead=_assistMoltenPlanBypass=false;
             _assistGroupPackTarget=null;_assistGroupPackCenter=null;_assistGroupMoving=false;
             _assistGroupTick=_assistGroupCoverageTick=int.MinValue;_assistShieldedPackMinions.Clear();
+            _assistLastPullAction=AssistPullAction.Normal;_assistLastPullBarb=0u;
+            _assistPullPartyTick=int.MinValue;Array.Clear(_assistPullParty,0,_assistPullParty.Length);
 
             _assistMalletTelegraphs.Clear();_assistMalletEffects.Clear();_assistMalletWorld=0;_assistMalletTick=int.MinValue;
             _guardianStageAcd=0;_verifiedHoverWorldPoint=null;
@@ -15731,6 +16349,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             _assistBlastPlaneOrigin=null;_assistBlastPlaneWorld=0u;
             _assistFrozenWarnings.Clear();_assistFrozenPrune.Clear();_assistFrozenWorld=0u;_assistFrozenTick=int.MinValue;
             _assistOrlashBoss=null;_assistOrlashWorld=_assistOrlashAcd=0u;_assistOrlashBreathing=_assistOrlashCoreAttempted=false;
+            _assistOrlashPreviousSide=null;
             _assistArcaneResponseStage=0;
             _assistDamageEscapePending = false; _assistDamageEscapeGameTick = int.MinValue;
             _assistDamageEscapeWorld = 0u; _assistDamageEscapeTrigger = "none";
@@ -15854,7 +16473,8 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                 && q.SnoQuest.Sno==382695 && q.QuestStepId==16);
         }
 
-        private IWorldCoordinate _guardianApproachPoint;
+        private IWorldCoordinate _guardianApproachPoint,_guardianWalkOrigin;
+        private int _guardianWalkProgressAt;
         private string _guardianStageBlockReason;
         private bool CanOwnAssistGuardianStage()
         {
@@ -15887,6 +16507,25 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
         private static bool GuardianPrimaryNeedsRearm(bool tracked,bool down,bool owned,bool idle,int heldMs,int idleMs)
         { return tracked && (!down || (owned && idle && heldMs>=150 && idleMs>=250)); }
 
+        private bool TryAssistGuardianStageWalk(IMonster boss,int now)
+        {
+            if (IsAssistHealingRecovery() || AssistUrgentEscapeDue() || _assistDamageEscapePending
+                || s7o_InputReleaseArbiter.HasPendingRelease) return false;
+            var me=Hud.Game.Me.FloorCoordinate;
+            if (_guardianWalkOrigin==null || !AssistSameHeight(me,_guardianWalkOrigin)
+                || me.XYDistanceTo(_guardianWalkOrigin)>=2)
+            {
+                _guardianWalkOrigin=me.Offset(0,0,0);
+                _guardianWalkProgressAt=now;
+            }
+            if (ElapsedMs(now,_guardianWalkProgressAt)>900)
+            { if (_assistRouteWalkStage!=0) ReleaseAssistAttack();return false; }
+            if (!TryAssistRecoveryRouteMovement(boss,now,true,true)) return false;
+            _assistStatus="guardian-pre-spawn-walk";
+            TraceAssistGuardianGate("validated-walk",boss);
+            return true;
+        }
+
         private bool TryAssistGuardianPreSpawn(IPlayerSkill dash, int now)
         {
             if (_guardianWorld!=Hud.Game.Me.WorldId)
@@ -15900,6 +16539,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                     if(HasAssistAttackContact(actor))_guardianAttackableSeen.Add(actor.AcdId);
                     if(_guardianStageAcd==actor.AcdId)
                     {
+                        if (_assistRouteWalkStage!=0) ReleaseAssistAttack();
                         _assistTargetAcd=actor.AcdId;_guardianStageAcd=0;_guardianApproachPoint=null;
                         TraceAssistGuardianGate("combat-handoff",actor);
                     }
@@ -15927,6 +16567,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             if(_guardianStageAcd!=boss.AcdId)
             {
                 _guardianStageAcd=boss.AcdId;_guardianStageTick=Hud.Game.CurrentGameTick;_guardianApproachPoint=null;
+                _guardianWalkOrigin=null;
                 ReleaseAssistAttack();CancelTarget();
                 _assistTargetAcd=0u; // Staging replaces the previous combat owner.
                 TraceAssistTrial("GUARDIAN_STAGE_START","boss="+boss.AcdId+" xyz="+boss.FloorCoordinate);
@@ -15936,10 +16577,12 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             var me=Hud.Game.Me.FloorCoordinate;
             if(!CanAttackAssistFrom(me,boss) || MapAssistAttackBlocked(me,boss))
             {
-                ReleaseAssistAttack();
                 if(!AutoDash || !CanApproachDash(dash) || s7o_GenMonkInput.IsDown(dash.Key)
                     || s7o_InputReleaseArbiter.HasPendingRelease)
-                { _assistStatus="guardian-pre-spawn-wait-dash";TraceAssistGuardianGate("wait-dash-or-input",boss);return true; }
+                {
+                    if (TryAssistGuardianStageWalk(boss,now)) return true;
+                    ReleaseAssistAttack();
+                    _assistStatus="guardian-pre-spawn-wait-dash";TraceAssistGuardianGate("wait-dash-or-input",boss);return true; }
                 IWorldCoordinate best=null;double distance=double.MaxValue;
                 float radius=boss.RadiusScaled+5f;
                 for(int i=0;i<AssistEdgeX.Length;i++)
@@ -15955,17 +16598,27 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                     if(length<distance && IsAssistDashPointSafe(point,null,out x,out y,mapTransit:true))
                     {best=point;distance=length;}
                 }
-                if(best==null){_assistStatus="guardian-pre-spawn-no-landing";TraceAssistGuardianGate("no-safe-approach",boss);return true;}
+                if(best==null)
+                {
+                    if (TryAssistGuardianStageWalk(boss,now)) return true;
+                    ReleaseAssistAttack();
+                    _assistStatus="guardian-pre-spawn-no-landing";TraceAssistGuardianGate("no-safe-approach",boss);return true;
+                }
+                ReleaseAssistAttack();
                 CancelTarget();_guardianApproachPoint=best.Offset(0,0,0);
                 // Record this transaction before the generic Dash machinery reads
                 // the reason; it must not inherit the preceding Frozen/Molten exit.
                 _assistPositionReason=_assistStatus="guardian-pre-spawn-approach";
                 MaintainDash(dash,now,null,best,mapTransit:true);
                 if(_selfDashKey==ActionKey.Unknown)
-                { _guardianApproachPoint=null;TraceAssistGuardianGate("approach-not-admitted",boss); }
+                {
+                    _guardianApproachPoint=null;
+                    if (!TryAssistGuardianStageWalk(boss,now)) TraceAssistGuardianGate("approach-not-admitted",boss);
+                }
                 return true;
             }
             _guardianApproachPoint=null;
+            if (_assistRouteWalkStage!=0) ReleaseAssistAttack();
             var screen=boss.FloorCoordinate.ToScreenCoordinate(true,true);
             if(screen==null || !IsLeftClickPointSafe(screen.X,screen.Y)){TraceAssistGuardianGate("unsafe-spawn-screen",boss);return true;}
             CursorPoint cursor;
@@ -17554,7 +18207,8 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
         private void BeginAssistBossRaimentObservation(int now)
         {
             if (!_assistActive || !AssistRequested()) return;
-            bool required = _dashUpkeepSerial == _selfDashSerial && _selfDashUpkeep && _selfDashRequiredRenewal;
+            bool required = _dashUpkeepSerial == _selfDashSerial && _selfDashUpkeep
+                && _selfDashRequiredRenewal && _assistBossUpkeepPurpose!=AssistBossUpkeepPurpose.Rune;
             if (!required && (Hud.Game.Me.GetSetItemCount(755275u) < 6 || AssistRaimentBoss() == null)) return;
             if (_bossRaimentPending) TraceAssistBossRaimentTimer("superseded", _bossRaimentLastTimer);
             _bossRaimentPressAt = now;
@@ -17586,6 +18240,12 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             return previous >= 0 && current >= 4.5 && current > previous + 0.1;
         }
 
+        private static bool AssistKeepObservingBossRenewal(int elapsed,double left,bool sameCast)
+        {
+            // Leave enough time for an aim and retry when the last readable deadline is close.
+            return sameCast && elapsed<AssistBossRaimentObserveMaxMs && left>0.35;
+        }
+
         private void ObserveAssistBossRaiment(int now)
         {
             if (!_bossRaimentPending) return;
@@ -17610,7 +18270,11 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             }
 
             // Keep this observation separate from releasing the input and resuming attacks.
-            if (ElapsedMs(now, _bossRaimentPressAt) < AssistBossRaimentObserveMs) return;
+            int elapsed=ElapsedMs(now,_bossRaimentPressAt);
+            if (elapsed<AssistBossRaimentObserveMs) return;
+            bool sameCast=_bossRaimentPressSerial==_selfDashSerial
+                && (_selfDashObserved || _selfDashKey!=ActionKey.Unknown);
+            if (AssistKeepObservingBossRenewal(elapsed,left,sameCast)) return;
             _bossRaimentPending = false;
             if (_bossRaimentRequired) _dashUpkeepRetryAt = unchecked(now + AssistBossRaimentRetryMs);
             TraceAssistBossRaimentTimer("unconfirmed", left);
@@ -17641,7 +18305,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             return false;
         }
 
-        private bool TryAssistBossRaimentRenewal(IPlayerSkill dash,int now,IMonster target)
+        private bool TryAssistBossDashUpkeep(IPlayerSkill dash,int now,IMonster target,AssistBossUpkeepPurpose purpose)
         {
             if (_bossRaimentPending || !CanApproachDash(dash) || dash.Key==ActionKey.LeftSkill || dash.Key==ActionKey.RightSkill
                 || s7o_GenMonkInput.IsDown(dash.Key) || s7o_InputReleaseArbiter.HasPendingRelease
@@ -17698,8 +18362,9 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                     +" core="+holdCore+" charges="+dash.Charges);
                 return false;
             }
+            _assistBossUpkeepPurpose=purpose;
             TrackAssistDashUpkeep();
-            TraceAssistTrial("BOSS_RAIMENT_UPKEEP","phase=aim left="
+            TraceAssistTrial("BOSS_RAIMENT_UPKEEP","phase=aim purpose="+purpose+" left="
                 +BuffLeft(Hud.Sno.SnoPowers.Generic_P2ItemPassiveUniqueRing033.Sno,2)
                 +" charges="+dash.Charges+" contact="+(contact!=null)+" inPlace="+inPlace
                 +" core="+holdCore+" serial="+_selfDashSerial);
@@ -17710,8 +18375,9 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
         {
             if (!_assistActive || !AssistRequested() || !AutoDash || AssistUrgentEscapeDue() || !DashDue(dash, now)) return false;
             var target = FindAssistCandidate(_assistTargetAcd);
-            if (_dashDeadlineReason=="boss-raiment-deadline")
-                return TryAssistBossRaimentRenewal(dash,now,AssistRaimentBoss());
+            if (IsAssistBossUpkeepDeadline())
+                return TryAssistBossDashUpkeep(dash,now,AssistRaimentBoss(),_dashDeadlineReason=="boss-raiment-deadline"
+                    ? AssistBossUpkeepPurpose.Raiment : AssistBossUpkeepPurpose.Rune);
             bool targetReady = IsAssistEligible(target) && CanAttackAssistFrom(Hud.Game.Me.FloorCoordinate, target)
                 && !MapAssistTargetBlocked(target);
             // Guardian staging owns the primary before ordinary target selection can vouch for it.
@@ -18077,20 +18743,11 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                 || rune.IndexOf("Blinding Speed", StringComparison.OrdinalIgnoreCase) >= 0;
             if (shortRune)
             {
-                var buff = Hud.Game.Me.Powers.GetBuff(Hud.Sno.SnoPowers.Monk_DashingStrike.Sno);
-                double runeLeft = 0; bool runeTimerSeen = false;
-                if (buff != null && buff.TimeLeftSeconds != null && buff.TimeElapsedSeconds != null)
-                    for (int i = 0; i < Math.Min(buff.TimeLeftSeconds.Length, buff.TimeElapsedSeconds.Length); i++)
-                    {
-                        double left = Math.Max(0, buff.TimeLeftSeconds[i]);
-                        double duration = left + Math.Max(0, buff.TimeElapsedSeconds[i]);
-                        if (duration >= 3.75 && duration <= 4.25)
-                        { runeTimerSeen = true; runeLeft = Math.Max(runeLeft, left); }
-                    }
-                if (runeTimerSeen)
+                double runeLeft=ReadAssistDashRuneTimer();
+                if (runeLeft>=0)
                 {
-                    if (runeLeft <= 0.6) return SetAssistRuneDashDeadline("rune-deadline");
-                    _dashDeadlineReason = "rune-active";
+                    if (runeLeft<=0.6) return SetAssistRuneDashDeadline("rune-deadline");
+                    _dashDeadlineReason="rune-active";
                     return false;
                 }
                 // Native clocks accommodate speed changes. No guessed sub-index mapping.
@@ -18107,10 +18764,51 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             return false;
         }
 
+        private bool IsAssistBossUpkeepDeadline()
+        {
+            return _dashDeadlineReason=="boss-raiment-deadline" || _dashDeadlineReason=="boss-rune-deadline";
+        }
+
+        private double ReadAssistDashRuneTimer()
+        {
+            var buff=Hud.Game.Me.Powers.GetBuff(Hud.Sno.SnoPowers.Monk_DashingStrike.Sno);
+            if (buff==null || buff.TimeLeftSeconds==null || buff.TimeElapsedSeconds==null) return -1;
+            double remaining=-1;
+            for (int i=0;i<Math.Min(buff.TimeLeftSeconds.Length,buff.TimeElapsedSeconds.Length);i++)
+            {
+                double left=Math.Max(0,buff.TimeLeftSeconds[i]);
+                double duration=left+Math.Max(0,buff.TimeElapsedSeconds[i]);
+                if (duration>=3.75 && duration<=4.25) remaining=Math.Max(remaining,left);
+            }
+            return remaining;
+        }
+
+        private static bool IsAssistUpkeepTimerHealthy(double left,double deadline)
+        {
+            return !double.IsInfinity(left) && left>deadline;
+        }
+
+        private bool CancelFreshAssistBossUpkeep(int now)
+        {
+            if (_assistBossUpkeepPurpose==AssistBossUpkeepPurpose.None) return false;
+            double raiment=ReadAssistBossRaimentTimer();
+            // A rune aim can still fulfill the Raiment deadline if it became due during aim.
+            if (_assistBossUpkeepPurpose==AssistBossUpkeepPurpose.Rune && raiment>=0 && AssistBossRaimentDue(raiment))
+                _assistBossUpkeepPurpose=AssistBossUpkeepPurpose.Raiment;
+            bool raimentAim=_assistBossUpkeepPurpose==AssistBossUpkeepPurpose.Raiment;
+            double live=raimentAim?raiment:ReadAssistDashRuneTimer();
+            double deadline=raimentAim?(IsAssistStagingBoss() && AssistRaimentBoss()==null
+                ? AssistStagedRaimentRenewalLead : AssistBossRaimentRenewalLead):0.6;
+            if (!IsAssistUpkeepTimerHealthy(live,deadline)) return false;
+            TraceAssistTrial("BOSS_UPKEEP_VETO","purpose="+_assistBossUpkeepPurpose+" left="+live+" serial="+_selfDashSerial);
+            CancelAssistDashAim(raimentAim?"raiment-already-refreshed":"dash-rune-already-refreshed",now);
+            return true;
+        }
+
         private bool SetAssistRuneDashDeadline(string reason)
         {
             _dashDeadlineReason = _assistActive && Hud.Game.Me.GetSetItemCount(755275u) >= 6
-                && AssistRaimentBoss() != null ? "boss-raiment-deadline" : reason;
+                && AssistRaimentBoss() != null ? "boss-rune-deadline" : reason;
             return true;
         }
 
@@ -18818,7 +19516,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             return false;
         }
 
-        private bool TryMapAssistApproach(IMonster target,ref IWorldCoordinate landing,out bool transit)
+        private bool TryMapAssistApproach(IMonster target,ref IWorldCoordinate landing,out bool transit,bool preferLiveGoal=false)
         {
             transit=false;_assistMapRouteReady=false;_assistMapDoorAcd=0;_assistMapPlanReason="planning";
             var status=MapAssistStatus();
@@ -18828,6 +19526,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                 var me=Hud.Game.Me.FloorCoordinate;
                 if(_assistMapGoal==null||_assistMapGoalAcd!=target.AcdId||_assistMapGoalWorld!=target.WorldId
                     ||_assistMapTargetPosition==null||_assistMapTargetPosition.XYDistanceTo(AssistTargetGround(target))>4f
+                    || (preferLiveGoal && _assistMapGoal.XYDistanceTo(landing)>3f)
                     // A cached contact can be on the wrong side after small target
                     // movement or newly loaded geometry. Use the current valid goal.
                     || (CanAttackAssistFrom(_assistMapGoal,target) && MapAssistAttackBlocked(_assistMapGoal,target))) {
@@ -18951,6 +19650,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                     if (!SetCursorPos(_dashTargetX, _dashTargetY)) return;
                     _selfDashMallet = null;
                     _selfDashUpkeep = upkeep;_selfDashRequiredRenewal = requiredRenewal;_selfDashFrozenPulse=frozenPulseContact;
+                    _assistBossUpkeepPurpose=AssistBossUpkeepPurpose.None;
                     _selfDashCircleUpgrade = circleUpgrade;
                     _selfDashGuardChargeRetry = guardChargeRetry;
                     _selfDashOptionalCircle = !assistEscapeOnly && !upkeep ? optionalCircle : 0u;
@@ -18973,6 +19673,8 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                     _selfDashTargetAcd = attackTarget != null ? attackTarget.AcdId : 0u;
                     _selfDashObserved = false;
                     _selfDashEarlyPrimary = false;
+                    _selfDashEarlyFallbackAcd = _selfDashEarlyFallbackAnn = 0u;
+                    _selfDashFallbackProbeTick = int.MinValue;
                     _assistDashFreshAnimation = _assistDashPositionObserved = _assistDashLandingConfirmed = false;
                     _assistDashNativeEndGameTick = int.MinValue;
                     _assistDashActualSafe = _assistDashMovementFailed = false;
@@ -19028,27 +19730,58 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
 
         // Stationary primary input may resume while the submitted Dash retains movement ownership.
         private void AdvanceDashPrimary(int now, bool waiting, bool safeContact, bool ordinary,
-            bool nativeCalm, bool inFlight, int releasedTicks, bool terminalFailure, IMonster target)
+            bool nativeCalm, bool inFlight, int releasedTicks, bool terminalFailure, IMonster target, bool noMovement)
         {
             if (!_selfDashEarlyPrimary && (!waiting || !ordinary || !nativeCalm || inFlight
-                || !safeContact || !_assistDashPositionSettled || releasedTicks < 2
+                || (!safeContact && !noMovement) || !_assistDashPositionSettled || releasedTicks < 2
                 || ElapsedMs(now, _selfDashCastTick) < 80 || !_restoreCursor)) return;
+
+            bool probeLocal = !_selfDashEarlyPrimary && !safeContact;
+            bool localFallback = _selfDashEarlyPrimary && _selfDashEarlyFallbackAcd != 0u;
+            bool deferLocal = (probeLocal || localFallback) && (_juggerFocusAcd != 0u
+                || _assistSharedFocusPending || _assistSharedFocusAcd != 0u || _autoLootYieldPending);
+            int tick = probeLocal ? Hud.Game.CurrentGameTick : 0;
+            if (probeLocal && (deferLocal || (_selfDashFallbackProbeTick != int.MinValue
+                && unchecked(tick - _selfDashFallbackProbeTick) < 4))) return;
+
             CursorPoint cursor;
-            bool safe = ordinary && nativeCalm && !inFlight && safeContact && !terminalFailure && releasedTicks >= 2
+            bool safe = ordinary && nativeCalm && !inFlight && !terminalFailure && !deferLocal && releasedTicks >= 2
                 && _assistActive && !_assistEnding && AssistRequested()
                 && !_selfDashUpkeep && !_selfDashFrozenPulse && _selfDashMallet == null
                 && !_assistMapDashTransit && !_assistNavigationPending && !_rangedCleanup
                 && _assistMainKey != ActionKey.Unknown && _targetKey == ActionKey.Unknown
-                && _assistDashLandingWorldId == Hud.Game.Me.WorldId
-                && target != null && target.AcdId == _assistTargetAcd && target.Rarity != ActorRarity.Boss
-                && !IsAssistGuardianPhase() && IsAssistEligible(target) && AssistTargetTier(target) >= 0
-                && CanUseAssistLocalPrimary() && IsAssistElectrifiedPointFree(Hud.Game.Me.FloorCoordinate, target)
-                && IsAssistPositionWorldPoint(_assistDashLanding) && IsAssistPositionHazardFree(_assistDashLanding)
-                && IsAssistMalletPointFree(_assistDashLanding) && IsAssistElectrifiedPointFree(_assistDashLanding, target)
+                && _assistDashLandingWorldId == Hud.Game.Me.WorldId && !IsAssistGuardianPhase()
+                && CanUseAssistLocalPrimary() && IsAssistPositionWorldPoint(_assistDashLanding)
+                && IsAssistPositionHazardFree(_assistDashLanding) && IsAssistMalletPointFree(_assistDashLanding)
                 && !s7o_GenMonkInput.IsDown(_selfDashKey) && GetCursorPos(out cursor)
                 && (_selfDashEarlyPrimary ? _assistCursorOwned && cursor.X == _assistAimX && cursor.Y == _assistAimY
                     && IsAssistCursorUiSafe() : Math.Abs((long)cursor.X - _dashTargetX) <= 12
                     && Math.Abs((long)cursor.Y - _dashTargetY) <= 12);
+
+            if (safe)
+            {
+                if (localFallback)
+                {
+                    target = FindAssistCandidate(_selfDashEarlyFallbackAcd);
+                    safe = target != null && target.AnnId == _selfDashEarlyFallbackAnn
+                        && IsAssistLocalPrimaryTarget(target);
+                }
+                else if (probeLocal)
+                {
+                    // The original Dash retains movement ownership. Poll for local
+                    // attack contact at most once per four native ticks.
+                    _selfDashFallbackProbeTick = tick;
+                    target = PickAssistLocalPrimaryByTier(null, false, dashFallback: true);
+                    safe = localFallback = target != null;
+                }
+                else
+                {
+                    safe = safeContact && target != null && target.AcdId == _assistTargetAcd
+                        && target.Rarity != ActorRarity.Boss && IsAssistEligible(target) && AssistTargetTier(target) >= 0
+                        && IsAssistElectrifiedPointFree(Hud.Game.Me.FloorCoordinate, target);
+                }
+                safe = safe && (probeLocal || IsAssistElectrifiedPointFree(_assistDashLanding, target));
+            }
             if (!safe || (_assistAttackKey != ActionKey.Unknown && (_assistAttackKey != _assistMainKey
                 || !s7o_GenMonkInput.Owns(_assistMainKey) || !s7o_GenMonkInput.IsDown(_assistMainKey)
                 || !s7o_GenMonkInput.IsStandstillDown() || (_assistMainKey == ActionKey.LeftSkill && !IsLeftClickSafe()))))
@@ -19059,10 +19792,13 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             if (!waiting || _assistAttackKey != ActionKey.Unknown || s7o_GenMonkInput.IsDown(_assistMainKey)) return;
             // Do not claim a landing. Only transfer the cursor to the existing standstill attack path.
             _selfDashEarlyPrimary = true;
+            _selfDashEarlyFallbackAcd = localFallback ? target.AcdId : 0u;
+            _selfDashEarlyFallbackAnn = localFallback ? target.AnnId : 0u;
             HoldAssistAttack(target, now, AssistAttackReachYards, true, false, primaryHandoff: true);
             if (_restoreCursor) _selfDashEarlyPrimary = false; // Aim failed before ownership transfer.
             if (_assistAttackKey == _assistMainKey)
-                TraceAssistHandoff("DASH_EARLY_PRIMARY", target, "serial=" + _selfDashSerial + " ageMs=" + ElapsedMs(Environment.TickCount, _selfDashCastTick));
+                TraceAssistHandoff(localFallback ? "DASH_EARLY_LOCAL_PRIMARY" : "DASH_EARLY_PRIMARY", target,
+                    "serial=" + _selfDashSerial + " ageMs=" + ElapsedMs(Environment.TickCount, _selfDashCastTick));
         }
 
         private void AdvanceSelfDash(int now)
@@ -19119,6 +19855,11 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                 if (_selfDashApproach && _assistDashLanding != null)
                 {
                     if (_assistDashLandingWorldId != Hud.Game.Me.WorldId) { CancelAssistDashAim("cancelled-world",now); return; }
+                    if (_assistPositionReason == AssistOrlashContactReason
+                        && (!RefreshAssistPositionActors() || !IsAssistOrlashContactEscape()
+                            || !IsAssistMainOrlash(liveDashTarget)
+                            || !IsAssistHazardAttackContact(_assistDashLanding,liveDashTarget)))
+                    { CancelAssistDashAim("hazard-contact-changed",now); return; }
                     if (IsAssistPerendi(liveDashTarget)
                         && _assistPositionReason.EndsWith("boss-impact:attack-contact",StringComparison.Ordinal)
                         && (IsAssistPerendiSmashActive() || AssistFallingRockContains(_assistDashLanding,true)
@@ -19246,6 +19987,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                         ? (double[])pressBuff.TimeLeftSeconds.Clone() : new double[0];
                     _assistDashOutcome = "pressed";
                 }
+                if (_selfDashUpkeep && CancelFreshAssistBossUpkeep(now)) return;
                 if (_selfDashUpkeep && _selfDashRequiredRenewal && IsAssistStagingBoss()
                     && !CanFundStagedBossRenewal(Hud.Game.Me.Powers.GetUsedSkill(Hud.Sno.SnoPowers.Monk_DashingStrike),now))
                 { CancelAssistDashAim("cancelled-staging-low-spirit",now); return; }
@@ -19442,8 +20184,13 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                     _selfDashObserved || _assistDashFreshAnimation || malletCoreReached, ElapsedMs(now,_selfDashCastTick),
                     unchecked(Hud.Game.CurrentGameTick-_selfDashPressGameTick),watchdog);
                 bool waitingForLanding = !freshLanding && !nativeBlocked && !watchdog && !contactHandoff && !malletCoreUnobserved;
+                bool noDashMovement = worldPosition && !_assistDashPositionObserved && !atPlannedLanding
+                    && _assistDashVerticalRequested <= 0.75f;
+                bool keepLocalAtWatchdog = _selfDashEarlyPrimary && _selfDashEarlyFallbackAcd != 0u && noDashMovement;
                 AdvanceDashPrimary(now, waitingForLanding, directSafeContact, ordinaryHandoff && movingDash,
-                    nativeCalm, approachInFlight, releasedTicks, nativeBlocked || malletCoreUnobserved || (watchdog && !freshLanding), liveContact);
+                    nativeCalm, approachInFlight, releasedTicks,
+                    nativeBlocked || malletCoreUnobserved || (watchdog && !freshLanding && !keepLocalAtWatchdog),
+                    liveContact, noDashMovement);
                 if (waitingForLanding)
                 {
                     if(hazardWait && _selfDashResult!="await-coherent-position")
