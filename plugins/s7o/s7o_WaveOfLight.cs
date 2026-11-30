@@ -15,6 +15,7 @@ namespace Turbo.Plugins.s7o
     public class s7o_WaveOfLightCyclone : BasePlugin, IAfterCollectHandler, IS7oAutoLootInputHandoff, IS7oAutoLootPickupGuard
     {
         public Keys AssistKey = Keys.Space;
+        public bool AssistEnabled { get; private set; } = true;
         public int CycloneHoldMs = 800; // Fallback time for two self-casts; doubled without Epiphany. Native evidence can finish early.
         public bool DashToCircles = true;
         public bool SpreadUnpullableBells = true;
@@ -63,6 +64,7 @@ namespace Turbo.Plugins.s7o
         private bool _recoveryDetonationSent;
         private int _bellRecoveryUntil = int.MinValue;
         private bool _autoLootYieldPending, _waitForAssistRelease;
+        private volatile bool _assistKeyCaptureSuppressed;
         private int _autoLootYieldTick;
         private s7o_AutoLoot _autoLoot;
 #if WOL_DIAGNOSTIC
@@ -176,6 +178,38 @@ namespace Turbo.Plugins.s7o
 
         public s7o_WaveOfLightCyclone() { Enabled = true; Order = -100; }
 
+        public bool CanAssignAssistKey(Keys key)
+        {
+            return key != Keys.None && key != Skill1Key && key != Skill2Key
+                && key != Skill3Key && key != Skill4Key && key != PotionKey
+                && key != StandstillKey && key != ForceMoveKey;
+        }
+
+        public void ConfigureAssist(Keys key, bool enabled)
+        {
+            lock (_inputLock)
+            {
+                if (key == Keys.None) key = AssistKey;
+                if (key == AssistKey && enabled == AssistEnabled) return;
+                AssistKey = key;
+                AssistEnabled = enabled;
+                _waitForAssistRelease = Held(key);
+                if (_assistHeld || _wavePress != 0) CancelInput(preserveLootYield: true);
+            }
+        }
+
+        public void SetAssistKeyCapture(bool active)
+        {
+            lock (_inputLock)
+            {
+                if (_assistKeyCaptureSuppressed == active) return;
+                _assistKeyCaptureSuppressed = active;
+                _waitForAssistRelease = Held(AssistKey);
+                if (active && (_holdActive || _wavePress != 0 || _pressedKey != 0 || _epiphanyKey != 0))
+                    CancelInput(preserveLootYield: true);
+            }
+        }
+
         public override void Load(IController hud)
         {
             base.Load(hud);
@@ -269,6 +303,7 @@ namespace Turbo.Plugins.s7o
             }
             FinishReleasedCyclone(tick);
             _ownsAutoCyclone = false;
+            if (_assistKeyCaptureSuppressed) return;
             if (_cycloneSelfAim != null && Age(Environment.TickCount, _cycloneSelfAim.Started) >= 130)
                 CancelCycloneAim();
             if (!Enabled || !game.IsInGame || game.IsLoading || game.IsPaused || game.IsInTown
@@ -308,12 +343,13 @@ namespace Turbo.Plugins.s7o
             SampleBellBurstWork(me);
             var waveKey = wave == null ? Keys.None : Binding(wave.Key);
             var cycloneKey = cyclone == null ? Keys.None : Binding(cyclone.Key);
-            bool assistKeyHeld = AssistKey != Keys.None && AssistKey != waveKey && Held(AssistKey);
+            // Only a physical release clears the latch after capture, rebinding or a loot handoff.
+            bool assistKeyHeld = Held(AssistKey);
             if (!assistKeyHeld) _waitForAssistRelease = false;
-            bool assist = assistKeyHeld && !_waitForAssistRelease;
+            bool assist = assistKeyHeld && AssistKey != waveKey && AssistEnabled && !_waitForAssistRelease;
             if (!assist && _assistHeld)
             {
-                ReportWave("Space released", me, wave);
+                ReportWave("assist key released", me, wave);
                 LeaveAssist();
             }
             if (waveKey == Keys.None)
@@ -3813,10 +3849,11 @@ namespace Turbo.Plugins.s7o
             lock (_inputLock)
             {
                 int vk = (int)key;
-                if (!Held(AssistKey) || !Hud.Window.IsForeground)
+                if (!AssistEnabled || _assistKeyCaptureSuppressed || _waitForAssistRelease
+                    || !Held(AssistKey) || !Hud.Window.IsForeground)
                 {
                     StopWave();
-                    return "Space or focus lost";
+                    return "assist key or focus lost";
                 }
                 if (vk <= 0 || vk > 254 || vk == _pressedKey || vk == _epiphanyKey) return "Wave binding blocked";
                 if (_wavePress != 0)
@@ -3863,7 +3900,8 @@ namespace Turbo.Plugins.s7o
             lock (_inputLock)
             {
                 if (_wavePress == 0 || (int)state != _waveSerial) return;
-                string reason = !Held(AssistKey) ? "Space released"
+                string reason = !AssistEnabled || _assistKeyCaptureSuppressed || _waitForAssistRelease
+                    ? "assist suspended" : !Held(AssistKey) ? "assist key released"
                     : GetForegroundWindow() != _waveWindow ? "foreground changed"
                     : Age(Environment.TickCount, _waveHeartbeat) >= 400 ? "collector heartbeat expired" : null;
                 if (reason == null) return;
@@ -3949,7 +3987,7 @@ namespace Turbo.Plugins.s7o
             if (key == Keys.None || key == AssistKey || key == waveKey || key == cycloneKey) return;
             lock (_inputLock)
             {
-                if (_epiphanyKey != 0 || _pressedKey == (int)key || Held(key) || !Hud.Window.IsForeground) return;
+                if (_assistKeyCaptureSuppressed || _epiphanyKey != 0 || _pressedKey == (int)key || Held(key) || !Hud.Window.IsForeground) return;
                 if (key == Keys.LButton)
                 {
                     var actor = Hud.Game.SelectedActor;
@@ -4030,7 +4068,7 @@ namespace Turbo.Plugins.s7o
             int vk = (int)key;
             lock (_inputLock)
             {
-                if (_pressedKey != 0 || vk == _wavePress || vk == _epiphanyKey || vk <= 0 || vk > 254 || Held(key) || !Hud.Window.IsForeground
+                if (_assistKeyCaptureSuppressed || _pressedKey != 0 || vk == _wavePress || vk == _epiphanyKey || vk <= 0 || vk > 254 || Held(key) || !Hud.Window.IsForeground
                     || InputBusy() || (aim != null && !StillAiming(aim))) return false;
                 if (key == Keys.LButton && !moveOnly)
                 {
@@ -4108,10 +4146,10 @@ namespace Turbo.Plugins.s7o
             _standstillOwned = 0;
         }
 
-        private void CancelInput()
+        private void CancelInput(bool preserveLootYield = false)
         {
             _freshBellBatch.Reset();_bellCycleDetonating=false;
-            _autoLootYieldPending = false;
+            if (!preserveLootYield) _autoLootYieldPending = false;
             _holdActive = false;
             LeaveAssist();
             ReleaseEpiphany(Volatile.Read(ref _epiphanySerial));
