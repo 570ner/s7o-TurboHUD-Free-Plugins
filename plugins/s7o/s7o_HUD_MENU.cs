@@ -1,6 +1,7 @@
 // s7o HUD MENU - FREEHUD in-game manager for plugin controls,
 // macros, visual helpers, hotkeys, and persistent global plugin states.
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -19,12 +20,18 @@ namespace Turbo.Plugins.s7o
 {
     // s7o HUD MENU - FREEHUD in-game manager for plugin controls,
     // macros, visual helpers, hotkeys, and persistent global plugin states.
-    public class s7o_HUD_MENU : BasePlugin, IKeyEventHandler, IAfterCollectHandler, IInGameWorldPainter, IInGameTopPainter, IMouseClickHandler, INewAreaHandler
+    public class s7o_HUD_MENU : BasePlugin, IKeyEventHandler, IAfterCollectHandler, IInGameWorldPainter, IInGameTopPainter, IMouseClickHandler, IMouseClickBlocker, INewAreaHandler
     {
-        // Hook-free wheel scrolling. Read only the wheel axis while this menu is visible.
         public bool MouseWheelScrollingEnabled = true;
+        // Consume vertical wheel input over the HUD window. Set false to use the DirectInput-only reader.
+        public bool BlockGameWheelOverMenu = true;
         private MenuWheelReader _menuWheelReader;
+        private MenuWheelHook _menuWheelHook;
+        private IntPtr _menuWheelGameWindow;
+        private int _menuWheelHookRetryAt = int.MinValue;
         private int _menuWheelRetryAt=int.MinValue, _menuWheelRemainder, _menuWheelLastTarget;
+        private bool _menuCursorEnabled = true;
+        private IBrush _bMenuPointerCenter, _bMenuPointerIcon, _bMenuPointerRing;
         private RectangleF _autoGemSpecificWheelRect=RectangleF.Empty;
         private enum MenuWheelTarget { None, Main, Plugins, Visual, Macros, Tts, GemList }
 
@@ -67,11 +74,283 @@ namespace Turbo.Plugins.s7o
             }
         }
 
+        private struct MenuWheelScope
+        {
+            public readonly IntPtr GameWindow;
+            public readonly Rectangle ClientScreen;
+            public readonly Size Viewport;
+            public readonly RectangleF Window, Pane, GemList;
+            public readonly MenuWheelTarget BaseTarget;
+
+            public MenuWheelScope(IntPtr gameWindow, Rectangle clientScreen, Size viewport,
+                RectangleF window, RectangleF pane, RectangleF gemList, MenuWheelTarget baseTarget)
+            {
+                GameWindow = gameWindow;
+                ClientScreen = clientScreen;
+                Viewport = viewport;
+                Window = window;
+                Pane = pane;
+                GemList = gemList;
+                BaseTarget = baseTarget;
+            }
+
+            public bool TryCapture(int screenX, int screenY, out MenuWheelTarget target)
+            {
+                target = MenuWheelTarget.None;
+                if (!ClientScreen.Contains(screenX,screenY) || Viewport.Width <= 0 || Viewport.Height <= 0)
+                    return false;
+
+                float x = (screenX - ClientScreen.Left) * ((float)Viewport.Width / ClientScreen.Width);
+                float y = (screenY - ClientScreen.Top) * ((float)Viewport.Height / ClientScreen.Height);
+                if (!Window.Contains(x,y)) return false;
+                if (Pane.Contains(x,y))
+                    target = GemList.Contains(x,y) ? MenuWheelTarget.GemList : BaseTarget;
+                return true;
+            }
+
+            public bool SameBounds(MenuWheelScope other)
+            {
+                return GameWindow == other.GameWindow && ClientScreen.Equals(other.ClientScreen)
+                    && Viewport.Equals(other.Viewport) && Window.Equals(other.Window)
+                    && Pane.Equals(other.Pane) && GemList.Equals(other.GemList) && BaseTarget == other.BaseTarget;
+            }
+        }
+
+        private sealed class MenuWheelHook : IDisposable
+        {
+            private const int LowLevelMouseHook = 14, VerticalWheel = 0x020A;
+            private const uint QuitMessage = 0x0012;
+            private const int CaptureExpiryMs = 750, QueueLimit = 64;
+            private readonly HookProc _callback;
+            private readonly ConcurrentQueue<WheelEvent> _events = new ConcurrentQueue<WheelEvent>();
+            private volatile Capture _capture;
+            private volatile bool _stopping, _running, _stopped;
+            private int _threadId, _lastPublish, _queued;
+
+            private sealed class Capture
+            {
+                public readonly MenuWheelScope Scope;
+                public Capture(MenuWheelScope scope) { Scope = scope; }
+            }
+
+            private struct WheelEvent
+            {
+                public readonly Capture Owner;
+                public readonly MenuWheelTarget Target;
+                public readonly int Delta;
+                public WheelEvent(Capture owner, MenuWheelTarget target, int delta)
+                {
+                    Owner = owner;
+                    Target = target;
+                    Delta = delta;
+                }
+            }
+
+            public MenuWheelHook()
+            {
+                _callback = OnMouseEvent;
+                var thread = new Thread(Run) { IsBackground = true, Name = "s7o HUD wheel capture" };
+                thread.Start();
+            }
+
+            public bool Running { get { return _running; } }
+            public bool Stopped { get { return _stopped; } }
+
+            public void Publish(MenuWheelScope scope, int now)
+            {
+                if (_stopping || scope.GameWindow == IntPtr.Zero || scope.Window.Width <= 0 || scope.Window.Height <= 0)
+                {
+                    _capture = null;
+                    return;
+                }
+
+                var previous = _capture;
+                if (previous == null || !previous.Scope.SameBounds(scope))
+                    _capture = new Capture(scope);
+                Volatile.Write(ref _lastPublish,now);
+            }
+
+            public bool TryRead(out MenuWheelTarget target, out int delta)
+            {
+                WheelEvent input;
+                while (_events.TryDequeue(out input))
+                {
+                    Interlocked.Decrement(ref _queued);
+                    if (!ReferenceEquals(input.Owner,_capture)) continue;
+                    target = input.Target;
+                    delta = input.Delta;
+                    return true;
+                }
+                target = MenuWheelTarget.None;
+                delta = 0;
+                return false;
+            }
+
+            public void Dispose()
+            {
+                _stopping = true;
+                _capture = null;
+                int id = Volatile.Read(ref _threadId);
+                if (id != 0) PostThreadMessage(unchecked((uint)id),QuitMessage,UIntPtr.Zero,IntPtr.Zero);
+            }
+
+            private void Run()
+            {
+                IntPtr hook = IntPtr.Zero;
+                try
+                {
+                    // Create the worker's message queue before publishing its thread ID.
+                    NativeMessage message;
+                    PeekMessage(out message,IntPtr.Zero,0,0,0);
+                    Volatile.Write(ref _threadId,unchecked((int)GetCurrentThreadId()));
+                    if (_stopping) return;
+                    hook = SetWindowsHookEx(LowLevelMouseHook,_callback,GetModuleHandle(null),0);
+                    if (hook == IntPtr.Zero) return;
+                    _running = true;
+                    while (!_stopping && GetMessage(out message,IntPtr.Zero,0,0) > 0) { }
+                }
+                catch { } // Fall back to DirectInput if the native hook cannot run.
+                finally
+                {
+                    _capture = null;
+                    if (hook != IntPtr.Zero) UnhookWindowsHookEx(hook);
+                    _running = false;
+                    Volatile.Write(ref _threadId,0);
+                    _stopped = true;
+                }
+            }
+
+            private bool QueueWheel(IntPtr foreground,int now,int screenX,int screenY,int delta)
+            {
+                var current = _capture;
+                if (_stopping || current == null || delta == 0 || foreground != current.Scope.GameWindow
+                    || unchecked(now - Volatile.Read(ref _lastPublish)) > CaptureExpiryMs)
+                    return false;
+                MenuWheelTarget target;
+                if (!current.Scope.TryCapture(screenX,screenY,out target) || !ReferenceEquals(current,_capture))
+                    return false;
+                // Headers, borders and the category rail consume the wheel without scrolling a list.
+                if (target == MenuWheelTarget.None) return true;
+                if (Interlocked.Increment(ref _queued) > QueueLimit)
+                {
+                    Interlocked.Decrement(ref _queued);
+                    // Drop excess menu deltas rather than let them move the hero during a HUD stall.
+                    return true;
+                }
+                _events.Enqueue(new WheelEvent(current,target,delta));
+                return true;
+            }
+
+            private IntPtr OnMouseEvent(int code, IntPtr message, IntPtr data)
+            {
+                if (code == 0 && message == (IntPtr)VerticalWheel && _capture != null)
+                {
+                    try
+                    {
+                        var wheel = Marshal.PtrToStructure<MouseHookData>(data);
+                        int delta = unchecked((short)(wheel.MouseData >> 16));
+                        if (QueueWheel(GetForegroundWindow(),Environment.TickCount,wheel.Point.X,wheel.Point.Y,delta))
+                            return (IntPtr)1;
+                    }
+                    catch { } // Leave the game's input alone if the hook cannot resolve it.
+                }
+                return CallNextHookEx(IntPtr.Zero,code,message,data);
+            }
+
+            [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+            private delegate IntPtr HookProc(int code, IntPtr message, IntPtr data);
+            [StructLayout(LayoutKind.Sequential)]
+            private struct NativePoint { public int X, Y; }
+            [StructLayout(LayoutKind.Sequential)]
+            private struct NativeRect { public int Left, Top, Right, Bottom; }
+            [StructLayout(LayoutKind.Sequential)]
+            private struct MouseHookData
+            {
+                public NativePoint Point;
+                public uint MouseData, Flags, Time;
+                public UIntPtr ExtraInfo;
+            }
+            [StructLayout(LayoutKind.Sequential)]
+            private struct NativeMessage
+            {
+                public IntPtr Window;
+                public uint Message;
+                public UIntPtr WParam;
+                public IntPtr LParam;
+                public uint Time;
+                public NativePoint Point;
+                public uint Private;
+            }
+
+            [DllImport("user32.dll", EntryPoint = "SetWindowsHookExW", SetLastError = true)]
+            private static extern IntPtr SetWindowsHookEx(int id, HookProc callback, IntPtr module, uint thread);
+            [DllImport("user32.dll")]
+            private static extern bool UnhookWindowsHookEx(IntPtr hook);
+            [DllImport("user32.dll")]
+            private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
+            [DllImport("user32.dll", EntryPoint = "PeekMessageW")]
+            private static extern bool PeekMessage(out NativeMessage message, IntPtr window, uint min, uint max, uint remove);
+            [DllImport("user32.dll", EntryPoint = "GetMessageW")]
+            private static extern int GetMessage(out NativeMessage message, IntPtr window, uint min, uint max);
+            [DllImport("user32.dll", EntryPoint = "PostThreadMessageW")]
+            private static extern bool PostThreadMessage(uint thread, uint message, UIntPtr wParam, IntPtr lParam);
+            [DllImport("kernel32.dll")]
+            private static extern uint GetCurrentThreadId();
+            [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleW", CharSet = CharSet.Unicode)]
+            private static extern IntPtr GetModuleHandle(string module);
+            [DllImport("user32.dll")]
+            public static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")]
+            private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+            [DllImport("user32.dll")]
+            private static extern bool GetClientRect(IntPtr window, out NativeRect rect);
+            [DllImport("user32.dll")]
+            private static extern bool ClientToScreen(IntPtr window, ref NativePoint origin);
+
+            public static bool IsDiabloWindow(IntPtr window)
+            {
+                if (window == IntPtr.Zero) return false;
+                uint processId;
+                if (GetWindowThreadProcessId(window,out processId) == 0 || processId == 0) return false;
+                using (var process = Process.GetProcessById((int)processId))
+                {
+                    return string.Equals(process.ProcessName,"Diablo III64",StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(process.ProcessName,"Diablo III",StringComparison.OrdinalIgnoreCase);
+                }
+            }
+
+            public static bool TryReadClientScreenRect(IntPtr window, out Rectangle bounds)
+            {
+                bounds = Rectangle.Empty;
+                NativeRect client;
+                var origin = new NativePoint();
+                if (!GetClientRect(window,out client) || client.Right <= 0 || client.Bottom <= 0
+                    || !ClientToScreen(window,ref origin)) return false;
+                bounds = new Rectangle(origin.X,origin.Y,client.Right,client.Bottom);
+                return true;
+            }
+        }
+
+        private void DisposeMenuWheelHook()
+        {
+            var hook = _menuWheelHook;
+            _menuWheelHook = null;
+            _menuWheelGameWindow = IntPtr.Zero;
+            if (hook != null) hook.Dispose();
+        }
+
+        private void DisposeMenuWheelReader()
+        {
+            var reader = _menuWheelReader;
+            _menuWheelReader = null;
+            if (reader != null) reader.Dispose();
+        }
+
         private void DisposeMenuWheel()
         {
-            var reader=_menuWheelReader;_menuWheelReader=null;
-            if(reader!=null) reader.Dispose();
-            _menuWheelRemainder=_menuWheelLastTarget=0;
+            DisposeMenuWheelHook();
+            DisposeMenuWheelReader();
+            _menuWheelRemainder = _menuWheelLastTarget = 0;
         }
         private void OnMenuWheelExit(object sender,EventArgs e) { DisposeMenuWheel(); }
 
@@ -86,19 +365,27 @@ namespace Turbo.Plugins.s7o
             if(layout==null)return MenuWheelTarget.None;
             RectangleF pane=_activePage==MenuPageTab.Main?layout.ContentPane:layout.MainPane;
             if(!Contains(pane,x,y))return MenuWheelTarget.None;
-            if(_activePage==MenuPageTab.Main)
-                return _autoGemExpanded && _autoGemSpecificExpanded && Contains(_autoGemSpecificWheelRect,x,y)
-                    ?MenuWheelTarget.GemList:MenuWheelTarget.Main;
+            if (_activePage == MenuPageTab.Main && _autoGemExpanded && _autoGemSpecificExpanded
+                && Contains(_autoGemSpecificWheelRect,x,y)) return MenuWheelTarget.GemList;
+            return GetMainMenuWheelTarget();
+        }
+
+        private MenuWheelTarget GetMainMenuWheelTarget()
+        {
+            if(_activePage==MenuPageTab.Main)return MenuWheelTarget.Main;
             if(_activePage==MenuPageTab.Plugins)return MenuWheelTarget.Plugins;
             return _activeToggleCategory==ToggleCategory.Visual?MenuWheelTarget.Visual
                 :_activeToggleCategory==ToggleCategory.Macros?MenuWheelTarget.Macros:MenuWheelTarget.Tts;
         }
         private bool ApplyMenuWheelDelta(MenuLayout layout,int delta,float x,float y)
         {
-            if(!Enabled || !_visible || !MouseWheelScrollingEnabled || MenuWheelDragging())
-            { _menuWheelRemainder=_menuWheelLastTarget=0; return false; }
-            var target=GetMenuWheelTarget(layout,x,y);
-            if(target==MenuWheelTarget.None)
+            return ApplyMenuWheelTarget(layout,delta,GetMenuWheelTarget(layout,x,y));
+        }
+
+        private bool ApplyMenuWheelTarget(MenuLayout layout,int delta,MenuWheelTarget target)
+        {
+            if(!Enabled || !_visible || !MouseWheelScrollingEnabled || MenuWheelDragging()
+                || target==MenuWheelTarget.None)
             { _menuWheelRemainder=_menuWheelLastTarget=0; return false; }
             if((int)target!=_menuWheelLastTarget)_menuWheelRemainder=0;
             _menuWheelLastTarget=(int)target;
@@ -121,6 +408,65 @@ namespace Turbo.Plugins.s7o
             }
             return true;
         }
+        private bool UpdateMenuWheelHook(int now)
+        {
+            if (!BlockGameWheelOverMenu)
+            {
+                DisposeMenuWheelHook();
+                return false;
+            }
+            if (_menuWheelHook != null && _menuWheelHook.Stopped)
+            {
+                DisposeMenuWheelHook();
+                _menuWheelHookRetryAt = unchecked(now + 5000);
+            }
+
+            try
+            {
+                if (_menuWheelHook == null)
+                {
+                    if (_menuWheelHookRetryAt != int.MinValue && unchecked(now - _menuWheelHookRetryAt) < 0)
+                        return false;
+                    _menuWheelHook = new MenuWheelHook();
+                }
+                if (!_menuWheelHook.Running) return false;
+                IntPtr foreground = MenuWheelHook.GetForegroundWindow();
+                if (foreground != _menuWheelGameWindow)
+                    _menuWheelGameWindow = MenuWheelHook.IsDiabloWindow(foreground) ? foreground : IntPtr.Zero;
+                Rectangle client;
+                var viewport = Hud.Window.Size;
+                if (_menuWheelGameWindow == IntPtr.Zero || viewport.Width <= 0 || viewport.Height <= 0
+                    || !MenuWheelHook.TryReadClientScreenRect(_menuWheelGameWindow,out client))
+                {
+                    _menuWheelHook.Publish(default(MenuWheelScope),now);
+                    return false;
+                }
+
+                var layout = GetLayout();
+                bool main = _activePage == MenuPageTab.Main;
+                bool dragging = MenuWheelDragging();
+                var pane = dragging ? RectangleF.Empty : (main ? layout.ContentPane : layout.MainPane);
+                var gemList = !dragging && main && _autoGemExpanded && _autoGemSpecificExpanded
+                    ? _autoGemSpecificWheelRect : RectangleF.Empty;
+                var scope = new MenuWheelScope(_menuWheelGameWindow,client,viewport,layout.Window,
+                    pane,gemList,dragging ? MenuWheelTarget.None : GetMainMenuWheelTarget());
+                DisposeMenuWheelReader();
+                _menuWheelHook.Publish(scope,now);
+
+                MenuWheelTarget target;
+                int delta;
+                for (int i = 0; i < 64 && _menuWheelHook.TryRead(out target,out delta); i++)
+                    ApplyMenuWheelTarget(layout,delta,target);
+                return true;
+            }
+            catch
+            {
+                DisposeMenuWheelHook();
+                _menuWheelHookRetryAt = unchecked(now + 5000);
+                return false;
+            }
+        }
+
         private void UpdateMenuMouseWheel()
         {
             // Background cooperative mode keeps HUD's overlay unfocused. Our own foreground
@@ -130,6 +476,7 @@ namespace Turbo.Plugins.s7o
                 || Hud.Render.UiHidden || !Hud.Game.IsInGame || Hud.Game.IsLoading)
             { DisposeMenuWheel(); return; }
             int now=Environment.TickCount;
+            if (UpdateMenuWheelHook(now)) return;
             if(_menuWheelRetryAt!=int.MinValue && unchecked(now-_menuWheelRetryAt)<0)return;
             try
             {
@@ -145,7 +492,7 @@ namespace Turbo.Plugins.s7o
             }
             catch
             {
-                DisposeMenuWheel();
+                DisposeMenuWheelReader();
                 _menuWheelRetryAt=unchecked(now+5000); // No acquisition loops; existing scrollbar controls stay usable.
             }
         }
@@ -163,15 +510,6 @@ namespace Turbo.Plugins.s7o
         private const float AutoLootIndicatorBaseX = 450f;
         private const float AutoLootIndicatorBaseY = 1027f;
         private const float AutoLootIndicatorBaseSize = 17f;
-
-        // Profile/no-click background timing copied from the Auto Gem Upgrader pattern.
-        private const int ProfileOpenGraceMs = 500;
-        private const int ChatCloseBeforeProfileCloseMs = 75;
-        private const int ProfileCloseOverlayHideDelayMs = 140;
-        // The Profile X mask visual and click target must use the same rectangle.
-        // This padding makes the mask slightly larger than the raw Profile X anchor,
-        // while avoiding the old overly large +4f inflated hit test.
-        private const float ProfileCloseMaskPaddingPx = 3f;
 
         private const int SettingsVersion = 22;
 
@@ -287,9 +625,8 @@ namespace Turbo.Plugins.s7o
             public RectangleF ContentPane;
             public RectangleF HoverTipsCheck;
             public RectangleF HoverTipsLabel;
-            public RectangleF NoClickCheck;
-            public RectangleF NoClickLabel;
-            public RectangleF ProfileCloseMask;
+            public RectangleF MenuCursorCheck;
+            public RectangleF MenuCursorIcon;
 
             public RectangleF LeftPane;
             public RectangleF MainPane;
@@ -356,7 +693,7 @@ namespace Turbo.Plugins.s7o
                 || _draggingScrollThumb || _draggingMacrosThumb || _draggingVisualThumb
                 || _draggingMainThumb || _draggingTtsScrollThumb || _draggingGlobalTtsSlider
                 || _draggingAutoGemSpecificScrollThumb || _playerBuffsHotkeyCapture
-                || _genMonkMeleeHotkeyCapture || _genMonkTargetControlCapture || _zbarbAutoSnapHotkeyCapture
+                || _genMonkMeleeHotkeyCapture || _genMonkTargetControlCapture || _zbarbAutoSnapHotkeyCapture || _waveOfLightAssistCapture
                 || _playerCoeHotkeyCapture || _playerCoeElementHotkeyCapture || _minimapHotkeyCapture
                 || _partyInspectorHotkeyCapture || _tipsPlayerMarkerHotkeyCapture
                 || _autoLootPauseHotkeyCapture || _pestilenceRgkJuggerHotkeyCapture
@@ -373,18 +710,24 @@ namespace Turbo.Plugins.s7o
         private RectangleF _hoverHelpClip;
         private bool _visible = false;
         private bool _showDot = true;
+        private volatile MenuClickRegions _menuClickRegions;
+
+        private sealed class MenuClickRegions
+        {
+            public readonly RectangleF Window, Dot;
+            public MenuClickRegions(RectangleF window, RectangleF dot)
+            {
+                Window = window;
+                Dot = dot;
+            }
+        }
         private bool _editMode = false;
-        private bool _noClickBackground = true;
 
         private bool _draggingWindow = false;
         private bool _draggingDot = false;
         private bool _draggingScrollThumb = false;
         private bool _menuConsumedLeftMouseDown = false;
         private bool _hideButtonMouseDown = false;
-        private bool _profileCloseMaskMouseDown = false;
-        private bool _profileCloseMaskReleasePending = false;
-        private bool _suppressNextProfileCloseEscape = false;
-        private int _suppressNextProfileCloseEscapeUntil = int.MinValue;
         private int _lastMenuBoundaryLeftUpTick = int.MinValue;
 
         private float _dragOffsetX;
@@ -415,6 +758,11 @@ namespace Turbo.Plugins.s7o
             "Automation", "Barbarian", "Crusader", "Demon Hunter", "Monk", "Necromancer", "Witch Doctor", "Wizard"
         };
         private readonly HashSet<string> _visualFavorites = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private Key _waveOfLightAssistKey = Key.Unknown;
+        private bool _waveOfLightAssistEnabled = true;
+        private bool _waveOfLightAssistCapture;
+        private const string WaveOfLightAssistToggle = "macro:wol:toggle";
+        private const string WaveOfLightAssistHotkey = "macro:wol:hotkey";
         private Key _zbarbAutoSnapHotkey = Key.Space;
         private bool _zbarbAutoSnapHotkeyCapture = false;
         private bool _zbarbAutoSnapExpanded = false;
@@ -1250,22 +1598,7 @@ namespace Turbo.Plugins.s7o
             return DisplayText(englishName ?? string.Empty);
         }
 
-        private bool _profileOpenedByHudMenu;
-        private bool _profileWasVisibleBeforeMenu;
-        private bool _profileBackgroundActiveForMenu;
-        private bool _profileOpenRequested;
-        private int _profileOpenRequestTick = int.MinValue;
-        private bool _profileConfirmedVisibleForMenu;
-        private bool _pendingProfileCloseAfterChat;
-        private int _pendingProfileCloseAt = int.MinValue;
-        private bool _pendingProfileCloseHideMenu = true;
-        private bool _pendingOverlayHideAfterProfileClose;
-        private bool _pendingOverlayHideShouldHideMenu = true;
-        private int _pendingOverlayHideAt = int.MinValue;
-        private int _pendingOverlayHideStartedAt = int.MinValue;
-
         private IUiElement _chatEditLine;
-        private IUiElement _profileUiElement;
 
         private IBrush _bShadow, _bFrame, _bFrameBorder, _bInner, _bTitle, _bPane, _bPaneBorder;
         private IBrush _bRow, _bRowAlt, _bBtnGloss, _bBtnEdge;
@@ -1302,7 +1635,6 @@ namespace Turbo.Plugins.s7o
         private readonly Dictionary<IWorldDecorator, bool> _guardianSentryDefaultDecoratorStates = new Dictionary<IWorldDecorator, bool>();
 
         private IBrush _bDotHalo, _bDotFill, _bDotFillOpen, _bDotShadow, _bDotShadowOpen, _bDotRim, _bDotSpec, _bDotHot, _bEditDash, _bTextDimBg;
-        private IBrush _bProfileMask;
         private IBrush _bPreviewBlack;
         private IBrush _bPreviewBorder;
         private IBrush _bPrevGreenDash;
@@ -1398,21 +1730,12 @@ namespace Turbo.Plugins.s7o
             try { _chatEditLine = Hud.Render.RegisterUiElement("Root.NormalLayer.chatentry_dialog_backgroundScreen.chatentry_content.chat_editline", null, null); }
             catch { _chatEditLine = null; }
 
-            // Runtime UI path left unchanged intentionally. The No-Click backdrop is controlled
-            // by Shift+P/Profile, but this FreeHUD/Diablo UI locator must not be renamed
-            // without verifying the actual in-game UI path.
-            try { _profileUiElement = Hud.Render.RegisterUiElement("Root.NormalLayer.seasonal_check_dialog", null, null); }
-            catch { _profileUiElement = null; }
-
-            // Public-test safety: never restore an open overlay/Profile session after HUD reload.
             _visible = false;
             _editMode = false;
             _capturingHotkey = false;
             _tipsPlayerMarkerHotkeyCapture = false;
             _playerCoeHotkeyCapture = false; _playerBuffsHotkeyCapture = false;
             _playerCoeElementHotkeyCapture = false;
-            ClearProfileBackgroundState();
-
             RelocateLegacyRightCenterDotIfNeeded();
 
             _menuKeyEvent = Hud.Input.CreateKeyEvent(true, MenuHotkey, false, false, false);
@@ -1430,6 +1753,7 @@ namespace Turbo.Plugins.s7o
 
         public void OnNewArea(bool newGame, ISnoArea area)
         {
+            EndWaveOfLightAssistCapture();
             DisposeMenuWheel();
             if (!newGame) return;
             // Unavailable/loading frames are not proof that the game session ended.
@@ -1447,14 +1771,6 @@ namespace Turbo.Plugins.s7o
         {
             int now = Environment.TickCount;
             SampleXpTracker(now);
-
-            ProcessPendingProfileClose();
-            ProcessPendingOverlayHideAfterProfileClose();
-            ProcessPendingProfileMaskReleaseClose();
-            SyncProfileAndOverlayPair();
-
-            if (!_pendingProfileCloseAfterChat && !_pendingOverlayHideAfterProfileClose && !_profileCloseMaskReleasePending)
-                SyncExternalProfileClosure();
 
             ClaimAutoGemUiOwnership();
 
@@ -1505,8 +1821,20 @@ namespace Turbo.Plugins.s7o
             RunCustomTtsBroadcastHotkeys();
             UpdateMenuMouseWheel();
 
-            bool leftDown = false;
-            try { leftDown = Hud.Input.IsKeyDown(Keys.LButton); } catch { }
+            bool active = CanBlockMenuClicks();
+            if (_waveOfLightAssistCapture && (!active || IsChatEntryOpen()))
+                EndWaveOfLightAssistCapture();
+            if (!active)
+            {
+                _menuClickRegions = null;
+                _menuConsumedLeftMouseDown = false;
+                _hideButtonMouseDown = false;
+            }
+            // The native blocker can prevent the OS button state from changing.
+            // FreeHUD still delivers MouseDown/MouseUp for a captured menu drag.
+            bool leftDown = active && _menuConsumedLeftMouseDown;
+            if (active && !leftDown)
+                try { leftDown = Hud.Input.IsKeyDown(Keys.LButton); } catch { }
 
             if (!leftDown)
             {
@@ -1671,8 +1999,11 @@ namespace Turbo.Plugins.s7o
             if (IsChatEntryOpen())
                 return;
 
-            if (ConsumeProfileCloseEscapeSuppression(keyEvent.Key))
+            if (_waveOfLightAssistCapture)
+            {
+                CaptureWaveOfLightAssistKey(keyEvent);
                 return;
+            }
 
             if (_minimapHotkeyCapture)
             {
@@ -1837,6 +2168,13 @@ namespace Turbo.Plugins.s7o
 
                 int slot = _autoSkillKeybindCaptureSlot;
                 _autoSkillKeybindCaptureSlot = -1;
+                if (keyEvent.ControlPressed && !keyEvent.AltPressed && !keyEvent.ShiftPressed && keyEvent.Key == Key.Back)
+                {
+                    var autoSkill = GetAutoSkillPlugin();
+                    if (autoSkill != null && autoSkill.UseNativeCastVirtualKey(_autoSkillBindActions[slot]))
+                        _status = "AUTOSKILL " + AutoSkillBindSlotName(slot) + " SET TO AUTO";
+                    return;
+                }
                 ApplyAutoSkillKeybindFromCapturedKey(slot, keyEvent.Key);
                 return;
             }
@@ -2060,7 +2398,7 @@ namespace Turbo.Plugins.s7o
                 if (_lastHotkeyTick == int.MinValue || unchecked(now - _lastHotkeyTick) >= HotkeyDebounceMs)
                 {
                     _lastHotkeyTick = now;
-                    if (_visible) CloseMenu(true);
+                    if (_visible) CloseMenu();
                     else OpenMenu();
 
                     SaveSettings();
@@ -2073,10 +2411,7 @@ namespace Turbo.Plugins.s7o
 
             if (keyEvent.Key == Key.Escape || keyEvent.Key == Key.Space)
             {
-                // Physical Escape/Space is allowed to close the No-Click background directly.
-                // Hide this menu immediately and clear our binding state.
-                CloseMenu(false);
-                ClearProfileBackgroundState();
+                CloseMenu();
                 SaveSettings();
                 return;
             }
@@ -2211,6 +2546,35 @@ namespace Turbo.Plugins.s7o
             catch { return true; }
         }
 
+        private bool CanBlockMenuClicks()
+        {
+            return Enabled && Hud != null && Hud.Game != null && Hud.Game.IsInGame && !Hud.Game.IsLoading
+                && Hud.Window != null && Hud.Window.IsForeground && Hud.Render != null && !Hud.Render.UiHidden;
+        }
+
+        private void PublishMenuClickRegions(MenuLayout layout)
+        {
+            if (!CanBlockMenuClicks())
+            {
+                _menuClickRegions = null;
+                return;
+            }
+
+            var window = _visible ? layout.Window : RectangleF.Empty;
+            var dot = _showDot ? layout.Dot : RectangleF.Empty;
+            var previous = _menuClickRegions;
+            if (previous == null || !previous.Window.Equals(window) || !previous.Dot.Equals(dot))
+                _menuClickRegions = new MenuClickRegions(window,dot);
+        }
+
+        public bool MouseClickShouldBeBlocked(MouseButtons button, int x, int y)
+        {
+            var regions = _menuClickRegions;
+            if (!Enabled || regions == null || button == MouseButtons.None) return false;
+            return regions.Window.Contains(x,y)
+                || (button == MouseButtons.Left && regions.Dot.Contains(x,y));
+        }
+
         public bool MouseDown(MouseButtons button)
         {
             if (button != MouseButtons.Left) return false;
@@ -2225,17 +2589,6 @@ namespace Turbo.Plugins.s7o
             if (_visible && Contains(layout.Window, x, y))
                 TryStartVisualClickAnimation(x, y);
 
-            if (_visible && ShouldShowProfileCloseMask() && ContainsProfileCloseMask(layout.ProfileCloseMask, x, y))
-            {
-                // Bound Profile X-mask. Let Diablo's real Profile X button receive
-                // the physical mouse-down. HUD MENU only tracks this so it can hide
-                // after the real Profile window actually closes.
-                _profileCloseMaskMouseDown = true;
-                _profileCloseMaskReleasePending = false;
-                _menuConsumedLeftMouseDown = false;
-                return false;
-            }
-
             if (_showDot && Contains(layout.Dot, x, y))
             {
                 if (_editMode)
@@ -2246,7 +2599,7 @@ namespace Turbo.Plugins.s7o
                 }
                 else
                 {
-                    if (_visible) CloseMenu(true);
+                    if (_visible) CloseMenu();
                     else OpenMenu();
 
                     SaveSettings();
@@ -2294,34 +2647,6 @@ namespace Turbo.Plugins.s7o
         {
             if (button != MouseButtons.Left) return false;
 
-            if (_profileCloseMaskMouseDown)
-            {
-                bool releaseOnProfileMask = false;
-
-                try
-                {
-                    float x = Hud.Window.CursorX;
-                    float y = Hud.Window.CursorY;
-                    var layout = GetLayout();
-                    releaseOnProfileMask = _visible && ShouldShowProfileCloseMask() && ContainsProfileCloseMask(layout.ProfileCloseMask, x, y);
-                }
-                catch { releaseOnProfileMask = false; }
-
-                _profileCloseMaskMouseDown = false;
-                _menuConsumedLeftMouseDown = false;
-
-                if (releaseOnProfileMask)
-                {
-                    // Do not send Shift+P here. The physical mouse-up must pass
-                    // through to Diablo's real Profile X button. HUD MENU will
-                    // hide only after Profile is actually no longer visible.
-                    _profileCloseMaskReleasePending = true;
-                    _status = "NO-CLICK BACKGROUND: CLOSING BACKDROP";
-                }
-
-                return false;
-            }
-
             if (_hideButtonMouseDown)
             {
                 bool releaseOnHide = false;
@@ -2344,7 +2669,7 @@ namespace Turbo.Plugins.s7o
                 if (releaseOnHide)
                 {
                     ReleaseLeftMouseForMenuBoundary();
-                    CloseMenu(true);
+                    CloseMenu();
                     SaveSettings();
                 }
 
@@ -2431,15 +2756,14 @@ namespace Turbo.Plugins.s7o
             try { DrawXpTracker(); } catch { }
 
             var layout = GetLayout();
+            PublishMenuClickRegions(layout);
 
             if (_showDot)
                 DrawDot(layout.Dot);
 
-            if (!_visible)
-                return;
+            if (!_visible) return;
 
             DrawWindow(layout);
-            DrawProfileCloseMask(layout);
             PaintHoverHelp();
 
             // Menu-only click animation. Draw last so it appears above the HUD Manager overlay.
@@ -2448,15 +2772,40 @@ namespace Turbo.Plugins.s7o
                 DrawVisualClickAnimation();
             }
             catch { }
+
+            DrawMenuPrecisionPointer(layout);
+        }
+
+        private void DrawMenuPrecisionPointer(MenuLayout layout)
+        {
+            if (!_menuCursorEnabled || _menuClickRegions == null || !Hud.Window.IsForeground) return;
+
+            float x = Hud.Window.CursorX, y = Hud.Window.CursorY;
+            if (!layout.Window.Contains(x,y)) return;
+
+            float scale = ViClampF(Hud.Window.Size.Height / 1080f,.85f,1.5f);
+            float radius = 31f * scale;
+            _bMenuPointerRing.DrawEllipse(x,y,radius,radius);
+            _bMenuPointerCenter.DrawEllipse(x,y,2.8f * scale,2.8f * scale);
         }
 
         private void HandleMenuClick(MenuLayout layout, float x, float y)
         {
+            if (_waveOfLightAssistCapture && !string.Equals(FindToggleHit(x, y), WaveOfLightAssistHotkey, StringComparison.Ordinal))
+                EndWaveOfLightAssistCapture();
+
             if (HandleHeaderClick(layout, x, y))
                 return;
 
-            if (HandleNoClickClick(layout, x, y))
+            if (HandleHoverTipsClick(layout, x, y))
                 return;
+
+            if (Contains(layout.MenuCursorCheck, x, y) || Contains(layout.MenuCursorIcon, x, y))
+            {
+                _menuCursorEnabled = !_menuCursorEnabled;
+                SaveSettings();
+                return;
+            }
 
             if (HandlePageTabClick(layout, x, y))
                 return;
@@ -2524,7 +2873,7 @@ namespace Turbo.Plugins.s7o
             return false;
         }
 
-        private bool HandleNoClickClick(MenuLayout layout, float x, float y)
+        private bool HandleHoverTipsClick(MenuLayout layout, float x, float y)
         {
             if (Contains(layout.HoverTipsCheck,x,y) || Contains(layout.HoverTipsLabel,x,y))
             {
@@ -2532,12 +2881,6 @@ namespace Turbo.Plugins.s7o
                 try {if(HoverTipsPainter!=null)HoverTipsPainter(null,null,null,RectangleF.Empty);}catch { }
                 SaveSettings();return true;
             }
-            if (Contains(layout.NoClickCheck, x, y) || Contains(layout.NoClickLabel, x, y))
-            {
-                ToggleNoClickBackground();
-                return true;
-            }
-
             return false;
         }
 
@@ -3583,6 +3926,11 @@ namespace Turbo.Plugins.s7o
             if (action != "visual:minimap:hotkey") _minimapHotkeyCapture = false;
             if (action!="sanctifiedmonk:option:hotkey" && action!="sanctifiedmonk:option:12")
                 EndGenMonkHotkeyCapture();
+            if (action == WaveOfLightAssistToggle || action == WaveOfLightAssistHotkey)
+            {
+                HandleWaveOfLightAssistAction(action);
+                return;
+            }
             if (action.StartsWith("toggles:cat:", StringComparison.OrdinalIgnoreCase))
             {
                 string raw = action.Substring("toggles:cat:".Length);
@@ -5635,6 +5983,7 @@ namespace Turbo.Plugins.s7o
 
         private void ApplyHudMenuRuntimeControlledSettings(bool force)
         {
+            ApplyWaveOfLightAssistSettings();
             ApplyMonsterVisualToggles();
             ApplyRiftFishingMapSettings();
             ApplyPlayerCoeSettingsToPlugin();
@@ -5751,31 +6100,16 @@ namespace Turbo.Plugins.s7o
             float pageGap = 8f;
 
             // Four fixed top-level pages.
-            // No-Click Background occupies the far-right side of this same row.
             foreach (MenuPageTab page in MenuPageOrder)
             {
                 l.PageTabRects[page] = new RectangleF(pageX, pageY, pageW, 24f);
                 pageX += pageW + pageGap;
             }
 
-            float noClickW = 174f;
-            float noClickCheckSize = 12f;
-            float noClickX = l.PageTabBand.Right - noClickW;
-            float noClickY = l.PageTabBand.Top + 6f;
-            l.HoverTipsCheck=new RectangleF(noClickX-136f,noClickY,12f,12f);
-            l.HoverTipsLabel=new RectangleF(l.HoverTipsCheck.Right+6f,l.PageTabBand.Top+3f,112f,18f);
-
-            l.NoClickCheck = new RectangleF(
-                noClickX,
-                noClickY,
-                noClickCheckSize,
-                noClickCheckSize);
-
-            l.NoClickLabel = new RectangleF(
-                l.NoClickCheck.Right + 6f,
-                l.PageTabBand.Top + 3f,
-                noClickW - noClickCheckSize - 6f,
-                18f);
+            l.MenuCursorIcon = new RectangleF(l.PageTabBand.Right - 16f,l.PageTabBand.Top + 3f,16f,18f);
+            l.MenuCursorCheck = new RectangleF(l.MenuCursorIcon.Left - 16f,l.PageTabBand.Top + 6f,12f,12f);
+            l.HoverTipsCheck = new RectangleF(l.MenuCursorCheck.Left - 136f,l.PageTabBand.Top + 6f,12f,12f);
+            l.HoverTipsLabel = new RectangleF(l.HoverTipsCheck.Right + 6f,l.PageTabBand.Top + 3f,112f,18f);
 
             float statusY = l.PageTabBand.Bottom + 5f;
             l.StatusBar = new RectangleF(
@@ -5887,29 +6221,6 @@ namespace Turbo.Plugins.s7o
                     l.ContentScrollUp.Bottom + 2f,
                     csW - 2f,
                     Math.Max(8f, l.ContentScrollDown.Top - l.ContentScrollUp.Bottom - 4f));
-            }
-
-            try
-            {
-                float sw = Hud.Window.Size.Width;
-                float sh = Hud.Window.Size.Height;
-
-                if (sw > 100f && sh > 100f)
-                {
-                    l.ProfileCloseMask = new RectangleF(
-                        sw * (1567f / 1920f),
-                        sh * (100f / 1080f),
-                        sw * (23f / 1920f),
-                        sh * (23f / 1080f));
-                }
-                else
-                {
-                    l.ProfileCloseMask = new RectangleF(1567f, 100f, 23f, 23f);
-                }
-            }
-            catch
-            {
-                l.ProfileCloseMask = new RectangleF(1567f, 100f, 23f, 23f);
             }
 
             _layoutDirty = false;
@@ -6360,7 +6671,8 @@ namespace Turbo.Plugins.s7o
             DrawGlossButton(l.HideButton, "HIDE", false, false, true);
 
             DrawPageTabs(l);
-            DrawNoClickToggle(l);
+            DrawHoverTipsToggle(l);
+            DrawMenuCursorToggle(l);
             DrawStatusBar(l);
             DrawTopControlBar(l);
             DrawPageContent(l);
@@ -8167,7 +8479,7 @@ namespace Turbo.Plugins.s7o
             }
 
             _autoSkillKeybindCaptureSlot = slot;
-            _status = "PRESS AUTOSKILL KEY FOR " + AutoSkillBindSlotName(slot);
+            _status = "PRESS AUTOSKILL KEY FOR " + AutoSkillBindSlotName(slot) + " (CTRL+BACKSPACE FOR AUTO)";
         }
 
         private void ApplyAutoSkillKeybindFromCapturedKey(int slot, Key key)
@@ -13533,6 +13845,12 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 installed = GetInventoryPlugin() != null;
                 enabled = installed && _inventoryDropEnabled;
             }
+            else if (entry.HotkeyAction == WaveOfLightAssistHotkey)
+            {
+                var plugin = GetWaveOfLightPlugin();
+                installed = plugin != null;
+                enabled = installed && plugin.AssistEnabled;
+            }
             else if (entry.IsZBarbSelector)
             {
                 IPlugin plugin = GetZBarbAutoSnapPlugin();
@@ -13630,8 +13948,10 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
 
             if (entry.HasHotkeyButton)
             {
-                string hotkeyLabel = GetZBarbAutoSnapHotkeyLabel();
-                DrawGlossButton(hotkeyR, hotkeyLabel, _zbarbAutoSnapHotkeyCapture, false, false);
+                bool waveOfLight = entry.HotkeyAction == WaveOfLightAssistHotkey;
+                string hotkeyLabel = waveOfLight ? GetWaveOfLightAssistKeyLabel() : GetZBarbAutoSnapHotkeyLabel();
+                bool capturing = waveOfLight ? _waveOfLightAssistCapture : _zbarbAutoSnapHotkeyCapture;
+                DrawGlossButton(hotkeyR, hotkeyLabel, capturing, false, false);
                 RegisterToggleHit(entry.HotkeyAction, hotkeyR);
             }
 
@@ -14179,8 +14499,82 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             catch { }
         }
 
+        private s7o_WaveOfLightCyclone GetWaveOfLightPlugin()
+        {
+            return FindPluginByTypeName("s7o_WaveOfLightCyclone") as s7o_WaveOfLightCyclone;
+        }
+
+        private string GetWaveOfLightAssistKeyLabel()
+        {
+            var plugin = GetWaveOfLightPlugin();
+            if (plugin == null) return "—";
+            if (_waveOfLightAssistKey != Key.Unknown && KeyToWinKeys(_waveOfLightAssistKey) == plugin.AssistKey)
+                return CaptureKeyLabel(_waveOfLightAssistKey);
+            return plugin.AssistKey.ToString();
+        }
+
+        private void ApplyWaveOfLightAssistSettings()
+        {
+            var plugin = GetWaveOfLightPlugin();
+            if (plugin == null) return;
+            Keys key = KeyToWinKeys(_waveOfLightAssistKey);
+            if (!plugin.CanAssignAssistKey(key) || key == KeyToWinKeys(MenuHotkey)) key = Keys.None;
+            plugin.ConfigureAssist(key, _waveOfLightAssistEnabled);
+        }
+
+        private void HandleWaveOfLightAssistAction(string action)
+        {
+            var plugin = GetWaveOfLightPlugin();
+            if (plugin == null) return;
+            if (action == WaveOfLightAssistHotkey)
+            {
+                CancelMenuHotkeyCaptures();
+                plugin.SetAssistKeyCapture(true);
+                _waveOfLightAssistCapture = true;
+                _status = T("wol.assist.key_prompt", "Press a Wave of Light assist key. Escape cancels.");
+                return;
+            }
+
+            _waveOfLightAssistEnabled = !plugin.AssistEnabled;
+            plugin.ConfigureAssist(Keys.None, _waveOfLightAssistEnabled);
+            SaveSettings();
+        }
+
+        private void CaptureWaveOfLightAssistKey(IKeyEvent keyEvent)
+        {
+            if (IsCaptureCancelKey(keyEvent.Key))
+            {
+                EndWaveOfLightAssistCapture();
+                _status = T("wol.assist.key_cancelled", "Wave of Light hotkey assignment cancelled.");
+                return;
+            }
+
+            var plugin = GetWaveOfLightPlugin();
+            Keys key = KeyToWinKeys(keyEvent.Key);
+            if (plugin == null || key == KeyToWinKeys(MenuHotkey) || keyEvent.ControlPressed
+                || keyEvent.AltPressed || keyEvent.ShiftPressed || !plugin.CanAssignAssistKey(key))
+            {
+                _status = T("wol.assist.key_unavailable", "Choose an unassigned key without modifiers.");
+                return;
+            }
+
+            plugin.ConfigureAssist(key, plugin.AssistEnabled);
+            _waveOfLightAssistKey = keyEvent.Key;
+            EndWaveOfLightAssistCapture();
+            _status = TF("wol.assist.key_set", "Wave of Light assist hotkey set to {0}.", CaptureKeyLabel(_waveOfLightAssistKey));
+            SaveSettings();
+        }
+
+        private void EndWaveOfLightAssistCapture()
+        {
+            if (!_waveOfLightAssistCapture) return;
+            _waveOfLightAssistCapture = false;
+            GetWaveOfLightPlugin()?.SetAssistKeyCapture(false);
+        }
+
         private void CancelMenuHotkeyCaptures()
         {
+            EndWaveOfLightAssistCapture();
             EndGenMonkHotkeyCapture();
             _capturingHotkey=false;_capturingHudHotkeyIdx=-1;
             _ttsCustomMessageHotkeyCaptureIndex=-1;_autoSkillKeybindCaptureSlot=-1;
@@ -15064,6 +15458,12 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                     PluginAction="toggles:plugin:dhstrafe" });
             AddAutoSkillEntries(allEntries,"DemonHunter");
             int monkStart = allEntries.Count;
+            if (GetWaveOfLightPlugin() != null)
+                allEntries.Add(new MacroEntry {
+                    Title=T("wol.assist.title", "Wave of Light Assist"),
+                    Description=T("wol.assist.description", "Hold the assigned key to activate assist."),
+                    Code="wave_of_light_assist", IsPlugin=true, HasHotkeyButton=true,
+                    PluginAction=WaveOfLightAssistToggle, HotkeyAction=WaveOfLightAssistHotkey });
             AddAutoSkillEntries(allEntries,"Monk");
             int necromancerStart = allEntries.Count;
             allEntries.Add(new MacroEntry { Title="Pestilence RGK",     Description="AutoSiphon Power Shift + Pestilence target assist. Expand for options.",
@@ -15608,37 +16008,22 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             }
         }
 
-        private void DrawNoClickToggle(MenuLayout l)
+        private void DrawHoverTipsToggle(MenuLayout l)
         {
             DrawSquareCheck(l.HoverTipsCheck,HoverTipsEnabled);
             DrawLeftFittedText(_fSmall,_fButtonTiny,T("hover_tips.title","Hover Tips"),l.HoverTipsLabel);
             SetHoverHelpContext("cat:shared.hover_tips",T("hover_tips.title","Hover Tips"));
             RegisterHoverHelp("row",new RectangleF(l.HoverTipsCheck.Left,l.HoverTipsLabel.Top,130f,22f));
-            SetHoverHelpContext("cat:shared.no_click",DisplayText("No-Click Background"));
-            RegisterHoverHelp("row",new RectangleF(l.NoClickCheck.Left,l.NoClickLabel.Top,l.NoClickLabel.Right-l.NoClickCheck.Left,22f));
-            DrawSquareCheck(l.NoClickCheck, _noClickBackground);
-            _fSmall.DrawText(DisplayText("No-Click Background"), l.NoClickLabel.Left, l.NoClickLabel.Top + 4f);
         }
 
-        private void DrawProfileCloseMask(MenuLayout l)
+        private void DrawMenuCursorToggle(MenuLayout l)
         {
-            if (!ShouldShowProfileCloseMask()) return;
-            if (_bProfileMask == null) return;
-
-            RectangleF raw = l.ProfileCloseMask;
-            RectangleF hit = GetProfileCloseMaskHitRect(raw);
-
-            if (hit.Width <= 0f || hit.Height <= 0f)
-                return;
-
-            // Draw exactly the same rectangle used for hit-testing.
-            _bProfileMask.DrawRectangle(hit.Left, hit.Top, hit.Width, hit.Height);
-
-            // Keep the X centered on the raw Profile X anchor, not the padded hitbox.
-            _fSmall.DrawText(
-                "X",
-                raw.Left + Math.Max(1f, raw.Width * 0.35f),
-                raw.Top + Math.Max(0f, raw.Height * 0.12f));
+            DrawSquareCheck(l.MenuCursorCheck,_menuCursorEnabled);
+            float x = l.MenuCursorIcon.Left + 3f, y = l.MenuCursorIcon.Top + 2f;
+            _bMenuPointerIcon.DrawLine(x,y,x,y + 12f);
+            _bMenuPointerIcon.DrawLine(x,y,x + 9f,y + 8f);
+            _bMenuPointerIcon.DrawLine(x + 9f,y + 8f,x + 4f,y + 8f);
+            _bMenuPointerIcon.DrawLine(x + 4f,y + 8f,x,y + 12f);
         }
 
         private void DrawTabs(MenuLayout l)
@@ -16494,71 +16879,32 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             ReleaseLeftMouseForMenuBoundary();
 
             _visible = true;
+            MarkLayoutDirty();
             _status = "MENU OPENED";
             RequestPluginCacheRefresh();
             _nextVisiblePluginRefreshTick = int.MinValue;
 
-            if (_noClickBackground)
-                RequestProfileBackgroundOpen();
-            else
-                ClearProfileBackgroundState();
-
             LogDebug("Menu opened.");
         }
 
-        private void CloseMenu(bool closeProfile)
+        private void CloseMenu()
         {
-            if (!_visible && !_capturingHotkey)
-            {
-                if (closeProfile)
-                    RequestProfileBackgroundClose(true);
-
-                return;
-            }
-
-            if (closeProfile && IsProfileBoundForMenu())
-            {
-                LogDebug("Menu close requested; No-Click background bound, delaying menu hide until Shift+P close is issued.");
-                _capturingHotkey = false;
-                _capturingHudHotkeyIdx = -1;
-                _ttsCustomMessageHotkeyCaptureIndex = -1;
-                _zbarbAutoSnapHotkeyCapture = false;
-                _autoLootPauseHotkeyCapture = false;
-                _playerCoeHotkeyCapture = false; _playerBuffsHotkeyCapture = false;
-                _playerCoeElementHotkeyCapture = false;
-                _partyInspectorHotkeyCapture = false;
-            _minimapHotkeyCapture = false;
-                _autoSkillKeybindCaptureSlot = -1;
-                _tipsPlayerMarkerHotkeyCapture = false;
-                _pestilenceRgkJuggerHotkeyCapture = false;
-                _pestilenceRgkOculusHotkeyCapture = false;
-                _inariusRgkJuggerHotkeyCapture = false;
-                ClearAnySnapHotkeyCapture();
-                _draggingWindow = false;
-                _draggingDot = false;
-                _draggingScrollThumb = false;
-                _draggingAutoGemSpecificScrollThumb = false;
-                _draggingGlobalTtsSlider = false;
-                RequestProfileBackgroundClose(true);
-                return;
-            }
-
+            if (!_visible && !_capturingHotkey) return;
             HideMenuStateOnly();
             _status = "MENU CLOSED";
-
-            if (closeProfile)
-                ClearProfileBackgroundState();
-
-            LogDebug("Menu closed. closeProfile=" + closeProfile + ".");
+            LogDebug("Menu closed.");
         }
 
         private void HideMenuStateOnly()
         {
+            EndWaveOfLightAssistCapture();
             EndGenMonkHotkeyCapture();
             DisposeMenuWheel();
             ReleaseLeftMouseForMenuBoundary();
 
             _visible = false;
+            _menuClickRegions = null;
+            MarkLayoutDirty();
             _editMode = false;
             _capturingHotkey = false;
             _capturingHudHotkeyIdx = -1;
@@ -16584,38 +16930,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             _draggingMainThumb = false;
             _menuConsumedLeftMouseDown = false;
             _hideButtonMouseDown = false;
-            _profileCloseMaskMouseDown = false;
-            _profileCloseMaskReleasePending = false;
-            _pendingOverlayHideStartedAt = int.MinValue;
-            ClearProfileCloseEscapeSuppression();
-
             ClearAnySnapHotkeyCapture();
-        }
-
-        private void ToggleNoClickBackground()
-        {
-            _noClickBackground = !_noClickBackground;
-
-            if (_visible)
-            {
-                if (_noClickBackground)
-                {
-                    ClearProfileBackgroundState();
-                    RequestProfileBackgroundOpen();
-                }
-                else
-                {
-                    RequestProfileBackgroundClose(false);
-                }
-            }
-            else if (!_noClickBackground)
-            {
-                ClearProfileBackgroundState();
-            }
-
-            _status = _noClickBackground ? "NO-CLICK BACKGROUND ON" : "NO-CLICK BACKGROUND OFF";
-            SaveSettings();
-            LogDebug("No-Click Background toggled. Enabled=" + _noClickBackground + ".");
         }
 
         private void RunCustomTtsBroadcastHotkeys()
@@ -17107,464 +17422,6 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             }
         }
 
-        private bool IsProfileWindowVisible()
-        {
-            try { return _profileUiElement != null && _profileUiElement.Visible; }
-            catch { return false; }
-        }
-
-        private bool IsProfileBoundForMenu()
-        {
-            return _profileBackgroundActiveForMenu || _profileOpenedByHudMenu || _profileConfirmedVisibleForMenu;
-        }
-
-        private void SchedulePendingProfileClose(bool hideMenuAfterClose, int delayMs)
-        {
-            _pendingProfileCloseAfterChat = true;
-            _pendingProfileCloseHideMenu = hideMenuAfterClose;
-            _pendingProfileCloseAt = unchecked(Environment.TickCount + delayMs);
-        }
-
-        private void ArmProfileCloseEscapeSuppression()
-        {
-            try
-            {
-                _suppressNextProfileCloseEscape = true;
-                _suppressNextProfileCloseEscapeUntil = unchecked(Environment.TickCount + 750);
-            }
-            catch { }
-        }
-
-        private bool ConsumeProfileCloseEscapeSuppression(Key key)
-        {
-            try
-            {
-                if (!_suppressNextProfileCloseEscape)
-                    return false;
-
-                if (key != Key.Escape)
-                    return false;
-
-                int now = Environment.TickCount;
-
-                if (_suppressNextProfileCloseEscapeUntil != int.MinValue &&
-                    unchecked(now - _suppressNextProfileCloseEscapeUntil) > 0)
-                {
-                    _suppressNextProfileCloseEscape = false;
-                    _suppressNextProfileCloseEscapeUntil = int.MinValue;
-                    return false;
-                }
-
-                _suppressNextProfileCloseEscape = false;
-                _suppressNextProfileCloseEscapeUntil = int.MinValue;
-                return true;
-            }
-            catch
-            {
-                _suppressNextProfileCloseEscape = false;
-                _suppressNextProfileCloseEscapeUntil = int.MinValue;
-                return false;
-            }
-        }
-
-        private void ClearProfileCloseEscapeSuppression()
-        {
-            _suppressNextProfileCloseEscape = false;
-            _suppressNextProfileCloseEscapeUntil = int.MinValue;
-        }
-
-        private void CloseChatIfNeeded()
-        {
-            if (!IsChatEntryOpen()) return;
-
-            try
-            {
-                MenuInput.SendEscape();
-                Thread.Sleep(35);
-            }
-            catch { }
-        }
-
-        private void RequestProfileBackgroundOpen()
-        {
-            if (!_visible || !_noClickBackground) return;
-
-            try
-            {
-                if (Hud.Window == null || !Hud.Window.IsForeground || Hud.Game == null || !Hud.Game.IsInGame)
-                    return;
-            }
-            catch { return; }
-
-            bool visibleNow = IsProfileWindowVisible();
-
-            if (_profileBackgroundActiveForMenu)
-            {
-                _profileOpenRequested = true;
-                if (_profileOpenRequestTick == int.MinValue)
-                    _profileOpenRequestTick = Environment.TickCount;
-
-                if (visibleNow)
-                    _profileConfirmedVisibleForMenu = true;
-
-                return;
-            }
-
-            _profileWasVisibleBeforeMenu = visibleNow;
-            _profileBackgroundActiveForMenu = true;
-            _profileOpenRequested = true;
-            _profileOpenRequestTick = Environment.TickCount;
-            _profileConfirmedVisibleForMenu = visibleNow;
-
-            if (visibleNow)
-            {
-                _profileOpenedByHudMenu = false;
-                return;
-            }
-
-            try
-            {
-                CloseChatIfNeeded();
-                _status = "NO-CLICK BACKGROUND: OPENING BACKDROP";
-                LogDebug("No-Click background open request: Shift+P sent.");
-                MenuInput.SendShiftP();
-                _profileOpenRequestTick = Environment.TickCount;
-                _profileOpenedByHudMenu = true;
-                _profileConfirmedVisibleForMenu = false;
-            }
-            catch { }
-        }
-
-        private void RequestProfileBackgroundClose(bool hideMenuAfterClose)
-        {
-            bool bound = IsProfileBoundForMenu();
-
-            if (!bound)
-            {
-                if (hideMenuAfterClose)
-                {
-                    HideMenuStateOnly();
-                    _status = "MENU CLOSED";
-                }
-
-                ClearProfileBackgroundState();
-                return;
-            }
-
-            LogDebug("No-Click background close requested. hideMenuAfterClose=" + hideMenuAfterClose + ".");
-
-            try
-            {
-                if (Hud.Window == null || !Hud.Window.IsForeground || Hud.Game == null || !Hud.Game.IsInGame)
-                {
-                    if (hideMenuAfterClose)
-                    {
-                        HideMenuStateOnly();
-                        _status = "MENU CLOSED";
-                    }
-
-                    ClearProfileBackgroundState();
-                    return;
-                }
-            }
-            catch
-            {
-                if (hideMenuAfterClose)
-                {
-                    HideMenuStateOnly();
-                    _status = "MENU CLOSED";
-                }
-
-                ClearProfileBackgroundState();
-                return;
-            }
-
-            try
-            {
-                if (IsChatEntryOpen())
-                {
-                    LogDebug("Chat detected before No-Click background close; Escape sent and Shift+P deferred.");
-
-                    // Schedule first. SendEscape may generate a key event immediately or shortly
-                    // after chat closes; the pending close must already exist before that happens.
-                    SchedulePendingProfileClose(hideMenuAfterClose, ChatCloseBeforeProfileCloseMs);
-                    ArmProfileCloseEscapeSuppression();
-
-                    MenuInput.SendEscape();
-                    return;
-                }
-
-                _status = "NO-CLICK BACKGROUND: CLOSING BACKDROP";
-                LogDebug("No-Click background close request: Shift+P sent.");
-                MenuInput.SendShiftP();
-
-                QueueOverlayHideAfterProfileClose(hideMenuAfterClose);
-            }
-            catch
-            {
-                if (hideMenuAfterClose)
-                {
-                    HideMenuStateOnly();
-                    _status = "MENU CLOSED";
-                }
-
-                ClearProfileBackgroundState();
-            }
-        }
-
-        private void QueueOverlayHideAfterProfileClose(bool hideMenuAfterClose)
-        {
-            int now = Environment.TickCount;
-
-            _pendingOverlayHideAfterProfileClose = true;
-            _pendingOverlayHideShouldHideMenu = hideMenuAfterClose;
-            _pendingOverlayHideStartedAt = now;
-            _pendingOverlayHideAt = unchecked(now + ProfileCloseOverlayHideDelayMs);
-        }
-
-        private void ProcessPendingProfileClose()
-        {
-            if (!_pendingProfileCloseAfterChat) return;
-
-            int now = Environment.TickCount;
-            if (unchecked(now - _pendingProfileCloseAt) < 0) return;
-
-            bool hideMenuAfterClose = _pendingProfileCloseHideMenu;
-
-            try
-            {
-                if (IsChatEntryOpen())
-                {
-                    // Chat is still open. Do not send Shift+P into chat.
-                    _pendingProfileCloseAt = unchecked(now + ChatCloseBeforeProfileCloseMs);
-                    return;
-                }
-
-                _pendingProfileCloseAfterChat = false;
-                _pendingProfileCloseAt = int.MinValue;
-                _pendingProfileCloseHideMenu = true;
-                ClearProfileCloseEscapeSuppression();
-
-                _status = "NO-CLICK BACKGROUND: CLOSING AFTER CHAT";
-                LogDebug("Pending No-Click background close after chat: Shift+P sent.");
-                MenuInput.SendShiftP();
-
-                QueueOverlayHideAfterProfileClose(hideMenuAfterClose);
-            }
-            catch
-            {
-                _pendingProfileCloseAfterChat = false;
-                _pendingProfileCloseAt = int.MinValue;
-                _pendingProfileCloseHideMenu = true;
-                ClearProfileCloseEscapeSuppression();
-
-                if (hideMenuAfterClose)
-                {
-                    HideMenuStateOnly();
-                    _status = "MENU CLOSED";
-                }
-
-                ClearProfileBackgroundState();
-                SaveSettings();
-            }
-        }
-
-        private void ProcessPendingOverlayHideAfterProfileClose()
-        {
-            if (!_pendingOverlayHideAfterProfileClose) return;
-
-            int now = Environment.TickCount;
-            if (unchecked(now - _pendingOverlayHideAt) < 0) return;
-
-            bool hideMenu = _pendingOverlayHideShouldHideMenu;
-
-            bool profileStillVisible = false;
-            try { profileStillVisible = IsProfileWindowVisible(); }
-            catch { profileStillVisible = false; }
-
-            if (profileStillVisible)
-            {
-                _pendingOverlayHideAt = unchecked(now + ProfileCloseOverlayHideDelayMs);
-                _status = "NO-CLICK BACKGROUND: WAITING FOR PROFILE CLOSE";
-                return;
-            }
-
-            _pendingOverlayHideAfterProfileClose = false;
-            _pendingOverlayHideAt = int.MinValue;
-            _pendingOverlayHideStartedAt = int.MinValue;
-            _pendingOverlayHideShouldHideMenu = true;
-
-            if (hideMenu)
-            {
-                HideMenuStateOnly();
-                _status = "MENU CLOSED";
-            }
-
-            ClearProfileBackgroundState();
-            SaveSettings();
-        }
-
-        private void ClearProfileBackgroundState()
-        {
-            _profileOpenedByHudMenu = false;
-            _profileWasVisibleBeforeMenu = false;
-            _profileBackgroundActiveForMenu = false;
-            _profileOpenRequested = false;
-            _profileOpenRequestTick = int.MinValue;
-            _profileConfirmedVisibleForMenu = false;
-
-            _pendingProfileCloseAfterChat = false;
-            _pendingProfileCloseAt = int.MinValue;
-            _pendingProfileCloseHideMenu = true;
-
-            _pendingOverlayHideAfterProfileClose = false;
-            _pendingOverlayHideShouldHideMenu = true;
-            _pendingOverlayHideAt = int.MinValue;
-            _pendingOverlayHideStartedAt = int.MinValue;
-
-            _profileCloseMaskMouseDown = false;
-            _profileCloseMaskReleasePending = false;
-            ClearProfileCloseEscapeSuppression();
-        }
-
-        private void ProcessPendingProfileMaskReleaseClose()
-        {
-            if (!_profileCloseMaskReleasePending)
-                return;
-
-            try
-            {
-                // Wait until Diablo actually closes Profile. Do not force-close it
-                // with Shift+P here, because that can toggle/reopen Profile.
-                if (IsProfileWindowVisible())
-                    return;
-
-                _profileCloseMaskReleasePending = false;
-                ClearProfileBackgroundState();
-                HideMenuStateOnly();
-                _status = "MENU CLOSED";
-                SaveSettings();
-            }
-            catch
-            {
-                _profileCloseMaskReleasePending = false;
-                ClearProfileBackgroundState();
-                HideMenuStateOnly();
-                _status = "MENU CLOSED";
-                SaveSettings();
-            }
-        }
-
-        private void SyncProfileAndOverlayPair()
-        {
-            try
-            {
-                if (!_visible)
-                    return;
-
-                bool bound =
-                    _profileBackgroundActiveForMenu ||
-                    _profileOpenedByHudMenu ||
-                    _profileConfirmedVisibleForMenu ||
-                    _profileCloseMaskReleasePending ||
-                    _pendingOverlayHideAfterProfileClose ||
-                    _pendingProfileCloseAfterChat;
-
-                if (!bound)
-                    return;
-
-                if (IsProfileWindowVisible())
-                {
-                    _profileConfirmedVisibleForMenu = true;
-                    return;
-                }
-
-                // Do not auto-hide just because Profile has not appeared yet.
-                // The Profile UI locator can lag during the initial Shift+P open.
-                if (_profileOpenRequested && !_profileConfirmedVisibleForMenu &&
-                    !_profileCloseMaskReleasePending &&
-                    !_pendingOverlayHideAfterProfileClose &&
-                    !_pendingProfileCloseAfterChat)
-                {
-                    return;
-                }
-
-                // If Profile was confirmed visible before, or we are actively waiting
-                // for a close operation to finish, Profile disappearing means HUD MENU
-                // should close too.
-                if (_profileConfirmedVisibleForMenu ||
-                    _profileCloseMaskReleasePending ||
-                    _pendingOverlayHideAfterProfileClose ||
-                    _pendingProfileCloseAfterChat)
-                {
-                    ClearProfileBackgroundState();
-                    HideMenuStateOnly();
-                    _status = "MENU CLOSED";
-                    SaveSettings();
-                }
-            }
-            catch { }
-        }
-
-        private void SyncExternalProfileClosure()
-        {
-            if (!_visible || !_profileBackgroundActiveForMenu || !_profileOpenRequested || _profileUiElement == null)
-                return;
-
-            bool visibleNow = IsProfileWindowVisible();
-
-            if (visibleNow)
-            {
-                _profileConfirmedVisibleForMenu = true;
-                return;
-            }
-
-            int elapsed = unchecked(Environment.TickCount - _profileOpenRequestTick);
-            if (elapsed < ProfileOpenGraceMs) return;
-
-            // Do not hide during Profile open latency. Only treat missing Profile
-            // as external closure after it was confirmed visible at least once.
-            if (!_profileConfirmedVisibleForMenu) return;
-
-            ClearProfileBackgroundState();
-            CloseMenu(false);
-            SaveSettings();
-        }
-
-        private bool ShouldShowProfileCloseMask()
-        {
-            return _visible && (_profileBackgroundActiveForMenu || _pendingOverlayHideAfterProfileClose || _pendingProfileCloseAfterChat);
-        }
-
-        private static RectangleF GetProfileCloseMaskHitRect(RectangleF r)
-        {
-            if (r.Width <= 0f || r.Height <= 0f)
-                return RectangleF.Empty;
-
-            const float leftTopInsetCorrectionPx = 2f;
-
-            float left = r.Left - ProfileCloseMaskPaddingPx + leftTopInsetCorrectionPx;
-            float top = r.Top - ProfileCloseMaskPaddingPx + leftTopInsetCorrectionPx;
-            float right = r.Right + ProfileCloseMaskPaddingPx;
-            float bottom = r.Bottom + ProfileCloseMaskPaddingPx;
-
-            return new RectangleF(
-                left,
-                top,
-                Math.Max(0f, right - left),
-                Math.Max(0f, bottom - top));
-        }
-
-        private static bool ContainsProfileCloseMask(RectangleF r, float x, float y)
-        {
-            RectangleF hit = GetProfileCloseMaskHitRect(r);
-
-            if (hit.Width <= 0f || hit.Height <= 0f)
-                return false;
-
-            return Contains(hit, x, y);
-        }
-
         private static bool IsHiddenPluginListRow(string typeName, string fullName)
         {
             string t = typeName ?? string.Empty;
@@ -17784,6 +17641,9 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             if (_resourcesReady) return;
             _resourcesReady = true;
 
+            _bMenuPointerCenter = Hud.Render.CreateBrush(255, 255, 55, 64, 0);
+            _bMenuPointerIcon = Hud.Render.CreateBrush(255, 245, 248, 255, 1.4f);
+            _bMenuPointerRing = Hud.Render.CreateBrush(145, 78, 255, 124, 2.2f);
             _bShadow      = Hud.Render.CreateBrush(165, 0, 0, 0, 0);
             _bFrame       = Hud.Render.CreateBrush(230, 36, 42, 46, 0);
             _bFrameBorder = Hud.Render.CreateBrush(255, 48, 180, 60, 1.4f);
@@ -17835,7 +17695,6 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             _bDotHot        = Hud.Render.CreateBrush(210, 255, 255, 255, 0);
             _bEditDash      = Hud.Render.CreateBrush(225, 120, 210, 255, 1.2f);
             _bTextDimBg     = Hud.Render.CreateBrush(120, 24, 30, 35, 0);
-            _bProfileMask   = Hud.Render.CreateBrush(210, 255, 70, 70, 1.6f);
 
             _bPreviewBlack = Hud.Render.CreateBrush(230, 0, 0, 0, 0);
             _bPreviewBorder = Hud.Render.CreateBrush(170, 120, 120, 120, 1.0f);
@@ -19884,7 +19743,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 lines.Add("XP_TRACKER_PERSIST=" + _xpTrackerPersist);
                 lines.Add("EDIT_MODE=" + _editMode);
                 lines.Add("HOVER_TIPS=" + HoverTipsEnabled);
-                lines.Add("NOCLICK_BACKGROUND=" + _noClickBackground);
+                lines.Add("MENU_CURSOR=" + _menuCursorEnabled);
                 lines.Add("MENU_HOTKEY=" + MenuHotkey);
                 lines.Add("DEBUG_LOGGING=" + _debugLogging);
                 lines.Add("PAGE=" + _activePage);
@@ -20111,6 +19970,9 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 lines.Add("TOGGLE_DETAIL_SCROLL=" + _toggleDetailScroll.ToString(CultureInfo.InvariantCulture));
                 lines.Add("GLOBAL_TTS_ENABLED=" + _globalTtsEnabled);
                 lines.Add("GLOBAL_TTS_VOLUME=" + _globalTtsVolume.ToString(CultureInfo.InvariantCulture));
+                lines.Add("WOL_ASSIST_ENABLED=" + _waveOfLightAssistEnabled);
+                if (_waveOfLightAssistKey != Key.Unknown)
+                    lines.Add("WOL_ASSIST_HOTKEY=" + _waveOfLightAssistKey);
                 lines.Add("ZBARB_AUTOSNAP_HOTKEY=" + _zbarbAutoSnapHotkey);
                 lines.Add("ZBARB_AUTOSNAP_EXPANDED=" + _zbarbAutoSnapExpanded.ToString(CultureInfo.InvariantCulture));
                 lines.Add("ZBARB_AUTOSNAP_CONE_DEGREES=" + _zbarbAutoSnapConeDegrees.ToString(CultureInfo.InvariantCulture));
@@ -20452,7 +20314,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                     else if (key == "XP_TRACKER_PERSIST") _xpTrackerPersist = ParseBool(val, _xpTrackerPersist);
                     else if (key == "EDIT_MODE") _editMode = ParseBool(val, _editMode);
                     else if (key == "HOVER_TIPS") HoverTipsEnabled = ParseBool(val, HoverTipsEnabled);
-                    else if (key == "NOCLICK_BACKGROUND") _noClickBackground = ParseBool(val, _noClickBackground);
+                    else if (key == "MENU_CURSOR") _menuCursorEnabled = ParseBool(val, _menuCursorEnabled);
                     else if (key == "MENU_HOTKEY")
                     {
                         Key hk;
@@ -20900,6 +20762,15 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                         int iv;
                         if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv))
                             _globalTtsVolume = ClampGlobalTtsVolume(iv);
+                    }
+                    else if (key == "WOL_ASSIST_ENABLED")
+                    {
+                        _waveOfLightAssistEnabled = ParseBool(val, _waveOfLightAssistEnabled);
+                    }
+                    else if (key == "WOL_ASSIST_HOTKEY")
+                    {
+                        if (Enum.TryParse<Key>(val, true, out var wolKey) && KeyToWinKeys(wolKey) != Keys.None)
+                            _waveOfLightAssistKey = wolKey;
                     }
                     else if (key == "ZBARB_AUTOSNAP_HOTKEY")
                     {
@@ -21825,112 +21696,5 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             catch { }
         }
 
-        private static class MenuInput
-        {
-            private const ushort VK_SHIFT = 0x10;
-            private const ushort VK_P = 0x50;
-            private const ushort VK_ESCAPE = 0x1B;
-
-            private const uint INPUT_KEYBOARD = 1;
-            private const uint KEYEVENTF_KEYUP = 0x0002;
-
-            [StructLayout(LayoutKind.Sequential)]
-            private struct INPUT
-            {
-                public uint type;
-                public InputUnion U;
-            }
-
-            [StructLayout(LayoutKind.Explicit)]
-            private struct InputUnion
-            {
-                [FieldOffset(0)]
-                public KEYBDINPUT ki;
-            }
-
-            [StructLayout(LayoutKind.Sequential)]
-            private struct KEYBDINPUT
-            {
-                public ushort wVk;
-                public ushort wScan;
-                public uint dwFlags;
-                public uint time;
-                public IntPtr dwExtraInfo;
-            }
-
-            [DllImport("user32.dll", SetLastError = true)]
-            private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
-
-            public static void SendEscape()
-            {
-                try
-                {
-                    SendKeys.SendWait("{ESC}");
-                }
-                catch
-                {
-                    SendVirtualKey(VK_ESCAPE);
-                }
-            }
-
-            public static void SendShiftP()
-            {
-                try
-                {
-                    // Same SendKeys pattern used by the working Auto Gem no-click background logic.
-                    // +p means Shift+P.
-                    SendKeys.SendWait("+p");
-                }
-                catch
-                {
-                    // Fallback to the existing raw SendInput method if SendKeys fails.
-                    SendKeyCombo(VK_SHIFT, VK_P);
-                }
-            }
-
-            private static void SendVirtualKey(ushort vk)
-            {
-                if (vk == 0) return;
-
-                SendKeyboard(vk, false);
-                Thread.Sleep(10);
-                SendKeyboard(vk, true);
-            }
-
-            private static void SendKeyCombo(ushort modifierVk, ushort keyVk)
-            {
-                if (modifierVk == 0 || keyVk == 0) return;
-
-                SendKeyboard(modifierVk, false);
-                Thread.Sleep(10);
-                SendVirtualKey(keyVk);
-                Thread.Sleep(10);
-                SendKeyboard(modifierVk, true);
-            }
-
-            private static void SendKeyboard(ushort vk, bool up)
-            {
-                var input = new[]
-                {
-                    new INPUT
-                    {
-                        type = INPUT_KEYBOARD,
-                        U = new InputUnion
-                        {
-                            ki = new KEYBDINPUT
-                            {
-                                wVk = vk,
-                                wScan = 0,
-                                dwFlags = up ? KEYEVENTF_KEYUP : 0,
-                                time = 0,
-                                dwExtraInfo = IntPtr.Zero
-                            }
-                        }
-                    }
-                };
-
-                SendInput(1, input, Marshal.SizeOf(typeof(INPUT)));
-            }
-        }
     }
 }
