@@ -119,6 +119,8 @@ namespace Turbo.Plugins.s7o
             { "macro.zdh_helper_plugin", new HelpText("ZDH Helper","Track important support effects on elites and optionally help apply support skills. Expand to choose each automatic cast and display separately.") },
             { "macro.armory_bug_fix_plugin", new HelpText("Armory Bug Fix","Help complete an Armory build swap when equipment is left unchanged or only partly swapped. Retries a failed Equip action.") },
             { "macro.autoskill_keybindings", new HelpText("AutoSkill Keybindings","Match AutoSkill's cast keys to your game's skill and potion bindings so enabled automation uses the intended skills.") },
+            { "macro.wave_of_light_assist", new HelpText("Wave of Light Assist","Toggle hold-to-assist. Manual Wave of Light play remains available when assist is off.") },
+            { "macro.wave_of_light_assist_hotkey", new HelpText("Wave of Light Assist Hotkey","Click and press an unused key. Hold that key in combat to activate assist. Escape cancels assignment.") },
             { "macro.zbarb_autosnap_plugin", new HelpText("Z-Barb AutoSnap","Assist Ancient Spear pulls toward useful groups. The aim cone limits how far a pull may deviate from your pointer.") },
             { "macro.barbarian_warcry_keepup", new HelpText("War Cry","Refresh War Cry when its buff is missing or close to expiring.") },
             { "macro.barbarian_battlerage_keepup", new HelpText("Battle Rage","Refresh Battle Rage when its buff is missing or close to expiring.") },
@@ -499,6 +501,8 @@ namespace Turbo.Plugins.s7o
                 return pk;
             }
             if(a=="favorite" || a.Contains(":star:")){args=new object[]{label};return "shared.favorite";}
+            if(a=="macro:wol:toggle")return "macro.wave_of_light_assist";
+            if(a=="macro:wol:hotkey")return "macro.wave_of_light_assist_hotkey";
             if(a.StartsWith("macro:toggle:"))return ParentKey("macro:"+action.Substring(action.LastIndexOf(':')+1));
             if(a.StartsWith("global:tts"))return a=="global:tts-toggle"?"shared.tts_enabled":"shared.tts_volume";
             if(a.StartsWith("toggles:cat:"))return a.EndsWith(":0")?"shared.visual":a.EndsWith(":1")?"shared.macros":"shared.tts_alerts";
