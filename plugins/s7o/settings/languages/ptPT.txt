@@ -3758,6 +3758,42 @@ overlay.party.chd=CHD
 
 overlay.party.cdr=Rec.
 
+updates.title=Atualizações s7o
+updates.button.check=VERIFICAR
+updates.button.update=ATUALIZAR
+updates.button.wait=AGUARDE
+updates.button.force=FORÇAR
+updates.button.changelog=NOVIDADES
+updates.button.yes=SIM
+updates.button.no=NÃO
+updates.status.checking=A verificar atualizações no GitHub...
+updates.status.checking_force=A verificar a versão mais recente para reinstalação forçada...
+updates.status.install_prompt=Instalar a versão v{0}? Confirme abaixo.
+updates.status.force_prompt=Reinstalar a versão v{0}? Confirme abaixo.
+updates.status.force_cancelled=Atualização forçada cancelada. Escolha FORÇAR para tentar novamente.
+updates.status.available=A atualização v{0} está disponível.
+updates.status.current=Já tem a versão mais recente (v{0}).
+updates.status.downloading=A transferir a versão v{0}...
+updates.status.download_start_failed=Não foi possível iniciar a transferência da atualização.
+updates.status.check_start_failed=Não foi possível iniciar a verificação de versões.
+updates.status.check_failed=Falha ao verificar atualizações: {0}
+updates.status.unavailable=Atualizador indisponível.
+updates.status.saving_version=Versão v{0} instalada; os ficheiros INI existentes foram preservados. A guardar a versão...
+updates.status.install_failed=Falha ao instalar a atualização: {0}
+updates.status.cleanup_failed=Falha ao limpar o arquivo temporário: {0}
+updates.status.updated=Atualizado para v{0}. Reinicie o TurboHUD para carregar os ficheiros.
+updates.status.save_failed=Ficheiros instalados, mas não foi possível guardar S7O_VERSION: {0}
+updates.changelog.title=Novidades da versão mais recente
+updates.changelog.title_version=Novidades da versão v{0}
+updates.changelog.loading=A carregar novidades...
+updates.changelog.unavailable=Novidades indisponíveis. Verifique as atualizações e tente novamente.
+updates.changelog.empty=Esta versão não tem novidades.
+updates.changelog.close=FECHAR
+updates.changelog.previous=ANTERIOR
+updates.changelog.next=SEGUINTE
+updates.changelog.page=Página {0}/{1}
+updates.changelog.truncated=Novidades abreviadas.
+
 overlay.party.rcr=Custo
 
 overlay.party.ad=AD

@@ -3758,6 +3758,42 @@ overlay.party.chd=CHD
 
 overlay.party.cdr=AZR
 
+updates.title=s7o-Updates
+updates.button.check=PRÜFEN
+updates.button.update=UPDATE
+updates.button.wait=WARTEN
+updates.button.force=ERZWINGEN
+updates.button.changelog=ÄNDERUNGEN
+updates.button.yes=JA
+updates.button.no=NEIN
+updates.status.checking=Suche auf GitHub nach Updates...
+updates.status.checking_force=Suche neueste Version für erzwungene Neuinstallation...
+updates.status.install_prompt=Version v{0} installieren? Unten bestätigen.
+updates.status.force_prompt=Version v{0} erneut installieren? Unten bestätigen.
+updates.status.force_cancelled=Erzwungenes Update abgebrochen. Wähle ERZWINGEN für einen neuen Versuch.
+updates.status.available=Update v{0} ist verfügbar.
+updates.status.current=Du verwendest bereits die neueste Version (v{0}).
+updates.status.downloading=Version v{0} wird heruntergeladen...
+updates.status.download_start_failed=Der Update-Download konnte nicht gestartet werden.
+updates.status.check_start_failed=Die Versionsprüfung konnte nicht gestartet werden.
+updates.status.check_failed=Updateprüfung fehlgeschlagen: {0}
+updates.status.unavailable=Updater nicht verfügbar.
+updates.status.saving_version=Version v{0} installiert; vorhandene INI-Dateien wurden beibehalten. Version wird gespeichert...
+updates.status.install_failed=Updateinstallation fehlgeschlagen: {0}
+updates.status.cleanup_failed=Temporäres Archiv konnte nicht entfernt werden: {0}
+updates.status.updated=Auf v{0} aktualisiert. TurboHUD neu starten, um die Dateien zu laden.
+updates.status.save_failed=Dateien installiert, aber S7O_VERSION konnte nicht gespeichert werden: {0}
+updates.changelog.title=Neueste Versionshinweise
+updates.changelog.title_version=Versionshinweise - v{0}
+updates.changelog.loading=Versionshinweise werden geladen...
+updates.changelog.unavailable=Versionshinweise nicht verfügbar. Suche nach Updates und versuche es erneut.
+updates.changelog.empty=Diese Version enthält keine Versionshinweise.
+updates.changelog.close=SCHLIESSEN
+updates.changelog.previous=ZURÜCK
+updates.changelog.next=WEITER
+updates.changelog.page=Seite {0}/{1}
+updates.changelog.truncated=Versionshinweise gekürzt.
+
 overlay.party.rcr=RKR
 
 overlay.party.ad=AD

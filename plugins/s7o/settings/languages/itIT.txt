@@ -3758,6 +3758,42 @@ overlay.party.chd=CHD
 
 overlay.party.cdr=RDT
 
+updates.title=Aggiornamenti s7o
+updates.button.check=VERIFICA
+updates.button.update=AGGIORNA
+updates.button.wait=ATTENDI
+updates.button.force=FORZA
+updates.button.changelog=NOVITÀ
+updates.button.yes=SÌ
+updates.button.no=NO
+updates.status.checking=Ricerca aggiornamenti su GitHub...
+updates.status.checking_force=Ricerca dell'ultima versione per la reinstallazione forzata...
+updates.status.install_prompt=Installare la versione v{0}? Conferma qui sotto.
+updates.status.force_prompt=Reinstallare la versione v{0}? Conferma qui sotto.
+updates.status.force_cancelled=Aggiornamento forzato annullato. Scegli FORZA per riprovare.
+updates.status.available=È disponibile l'aggiornamento v{0}.
+updates.status.current=È già installata l'ultima versione (v{0}).
+updates.status.downloading=Download della versione v{0}...
+updates.status.download_start_failed=Impossibile avviare il download dell'aggiornamento.
+updates.status.check_start_failed=Impossibile avviare la verifica delle versioni.
+updates.status.check_failed=Verifica aggiornamenti non riuscita: {0}
+updates.status.unavailable=Aggiornamento automatico non disponibile.
+updates.status.saving_version=Versione v{0} installata; i file INI esistenti sono stati mantenuti. Salvataggio versione...
+updates.status.install_failed=Installazione aggiornamento non riuscita: {0}
+updates.status.cleanup_failed=Pulizia archivio temporaneo non riuscita: {0}
+updates.status.updated=Aggiornato a v{0}. Riavvia TurboHUD per caricare i file.
+updates.status.save_failed=File installati, ma impossibile salvare S7O_VERSION: {0}
+updates.changelog.title=Novità dell'ultima versione
+updates.changelog.title_version=Note della versione v{0}
+updates.changelog.loading=Caricamento delle note...
+updates.changelog.unavailable=Note non disponibili. Verifica gli aggiornamenti e riprova.
+updates.changelog.empty=Questa versione non contiene note.
+updates.changelog.close=CHIUDI
+updates.changelog.previous=PRECEDENTE
+updates.changelog.next=SUCCESSIVO
+updates.changelog.page=Pagina {0}/{1}
+updates.changelog.truncated=Note abbreviate.
+
 overlay.party.rcr=RCR
 
 overlay.party.ad=AD

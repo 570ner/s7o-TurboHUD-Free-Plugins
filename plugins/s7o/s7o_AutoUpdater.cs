@@ -5,6 +5,7 @@ using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using Turbo.Plugins.Default;
@@ -31,8 +32,10 @@ namespace Turbo.Plugins.s7o
 
         private int _state;
         private int _startupCheckStarted;
-        private volatile string _statusMessage = "Checking GitHub releases...";
+        private volatile string _statusMessage;
         private volatile string _availableVersion;
+        private volatile string _latestReleaseVersion;
+        private volatile string _latestReleaseNotes;
         private volatile string _downloadUrl;
         private volatile string _expectedSha256;
         private volatile string _pendingInstalledVersion;
@@ -43,11 +46,22 @@ namespace Turbo.Plugins.s7o
         {
             Enabled = true;
             Order = -10000;
+            _statusMessage = T("updates.status.checking", "Checking GitHub for updates...");
         }
 
         public string UpdateStatusText
         {
             get { return _statusMessage; }
+        }
+
+        public string LatestReleaseVersion
+        {
+            get { return _latestReleaseVersion; }
+        }
+
+        public string LatestReleaseNotes
+        {
+            get { return _latestReleaseNotes; }
         }
 
         public bool IsUpdateAvailable
@@ -115,7 +129,7 @@ namespace Turbo.Plugins.s7o
                     (int)UpdateState.Available) == (int)UpdateState.Available)
                 {
                     _forcedUpdate = false;
-                    _statusMessage = "Install version v" + _availableVersion + "? Confirm below.";
+                    _statusMessage = TF("updates.status.install_prompt", "Install version v{0}? Confirm below.", _availableVersion);
                 }
                 return;
             }
@@ -131,10 +145,10 @@ namespace Turbo.Plugins.s7o
                 (int)UpdateState.AwaitingConfirmation) != (int)UpdateState.AwaitingConfirmation)
                 return;
 
-            _statusMessage = "Downloading version v" + _availableVersion + "...";
+            _statusMessage = TF("updates.status.downloading", "Downloading version v{0}...", _availableVersion);
             if (!ThreadPool.QueueUserWorkItem(DownloadAndInstall))
             {
-                _statusMessage = "Could not start the update download.";
+                _statusMessage = T("updates.status.download_start_failed", "Could not start the update download.");
                 Interlocked.Exchange(ref _state, (int)UpdateState.Failed);
             }
         }
@@ -152,8 +166,8 @@ namespace Turbo.Plugins.s7o
                 return;
 
             _statusMessage = forced
-                ? "Forced update cancelled. Choose FORCE to try again."
-                : "Version v" + _availableVersion + " is available.";
+                ? T("updates.status.force_cancelled", "Forced update cancelled. Choose FORCE to try again.")
+                : TF("updates.status.available", "Update v{0} is available.", _availableVersion);
             _forcedUpdate = false;
             _forceHadUpdate = false;
         }
@@ -171,10 +185,12 @@ namespace Turbo.Plugins.s7o
                 return;
 
             _forcedUpdate = force;
-            _statusMessage = force ? "Checking latest release for forced reinstall..." : "Checking GitHub for updates...";
+            _statusMessage = force
+                ? T("updates.status.checking_force", "Checking latest release for forced reinstall...")
+                : T("updates.status.checking", "Checking GitHub for updates...");
             if (!ThreadPool.QueueUserWorkItem(CheckForUpdates, force))
             {
-                _statusMessage = "Could not start the release check.";
+                _statusMessage = T("updates.status.check_start_failed", "Could not start the release check.");
                 Interlocked.Exchange(ref _state, (int)UpdateState.Failed);
             }
         }
@@ -187,13 +203,16 @@ namespace Turbo.Plugins.s7o
                 Version latestVersion;
                 string downloadUrl;
                 string expectedSha256;
-                ReadLatestRelease(out latestVersion, out downloadUrl, out expectedSha256);
+                string releaseNotes;
+                ReadLatestRelease(out latestVersion, out downloadUrl, out expectedSha256, out releaseNotes);
 
                 Version installedVersion;
                 if (!Version.TryParse(GetInstalledVersion(), out installedVersion))
                     throw new InvalidDataException("S7O_VERSION in the HUD Menu settings is invalid.");
 
                 _availableVersion = latestVersion.ToString();
+                _latestReleaseVersion = _availableVersion;
+                _latestReleaseNotes = releaseNotes;
                 _downloadUrl = downloadUrl;
                 _expectedSha256 = expectedSha256;
                 _forceHadUpdate = latestVersion > installedVersion;
@@ -201,30 +220,34 @@ namespace Turbo.Plugins.s7o
                 if (force)
                 {
                     _forcedUpdate = true;
-                    _statusMessage = "Reinstall version v" + _availableVersion + "? Confirm below.";
+                    _statusMessage = TF("updates.status.force_prompt", "Reinstall version v{0}? Confirm below.", _availableVersion);
                     Interlocked.Exchange(ref _state, (int)UpdateState.AwaitingConfirmation);
                 }
                 else if (latestVersion > installedVersion)
                 {
                     _forcedUpdate = false;
-                    _statusMessage = "Update v" + _availableVersion + " is available.";
+                    _statusMessage = TF("updates.status.available", "Update v{0} is available.", _availableVersion);
                     Interlocked.Exchange(ref _state, (int)UpdateState.Available);
                 }
                 else
                 {
                     _forcedUpdate = false;
-                    _statusMessage = "Already on the latest version (v" + installedVersion + ").";
+                    _statusMessage = TF("updates.status.current", "Already on the latest version (v{0}).", installedVersion);
                     Interlocked.Exchange(ref _state, (int)UpdateState.Current);
                 }
             }
             catch (Exception ex)
             {
-                _statusMessage = "Update check failed: " + ex.Message;
+                _statusMessage = TF("updates.status.check_failed", "Update check failed: {0}", ex.Message);
                 Interlocked.Exchange(ref _state, (int)UpdateState.Failed);
             }
         }
 
-        private static void ReadLatestRelease(out Version version, out string downloadUrl, out string expectedSha256)
+        private static void ReadLatestRelease(
+            out Version version,
+            out string downloadUrl,
+            out string expectedSha256,
+            out string releaseNotes)
         {
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             string releaseJson;
@@ -257,6 +280,52 @@ namespace Turbo.Plugins.s7o
             Match digest = Regex.Match(assetJson, "\"digest\"\\s*:\\s*\"sha256:([a-fA-F0-9]{64})\"");
             downloadUrl = uri.AbsoluteUri;
             expectedSha256 = digest.Success ? digest.Groups[1].Value : null;
+
+            Match body = Regex.Match(releaseJson, "\"body\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+            releaseNotes = body.Success ? DecodeJsonString(body.Groups[1].Value) : string.Empty;
+        }
+
+        private static string DecodeJsonString(string value)
+        {
+            var result = new StringBuilder(value.Length);
+            for (int i = 0; i < value.Length; i++)
+            {
+                char current = value[i];
+                if (current != '\\')
+                {
+                    result.Append(current);
+                    continue;
+                }
+
+                if (++i >= value.Length)
+                    throw new InvalidDataException("The GitHub release notes contain an incomplete escape sequence.");
+
+                switch (value[i])
+                {
+                    case '"': result.Append('"'); break;
+                    case '\\': result.Append('\\'); break;
+                    case '/': result.Append('/'); break;
+                    case 'b': result.Append('\b'); break;
+                    case 'f': result.Append('\f'); break;
+                    case 'n': result.Append('\n'); break;
+                    case 'r': result.Append('\r'); break;
+                    case 't': result.Append('\t'); break;
+                    case 'u':
+                        if (i + 4 >= value.Length)
+                            throw new InvalidDataException("The GitHub release notes contain an incomplete Unicode escape.");
+                        int codePoint;
+                        if (!int.TryParse(value.Substring(i + 1, 4), System.Globalization.NumberStyles.HexNumber,
+                            System.Globalization.CultureInfo.InvariantCulture, out codePoint))
+                            throw new InvalidDataException("The GitHub release notes contain an invalid Unicode escape.");
+                        result.Append((char)codePoint);
+                        i += 4;
+                        break;
+                    default:
+                        throw new InvalidDataException("The GitHub release notes contain an invalid escape sequence.");
+                }
+            }
+
+            return result.ToString();
         }
 
         private void DownloadAndInstall(object state)
@@ -277,12 +346,15 @@ namespace Turbo.Plugins.s7o
                     throw new InvalidDataException("The release archive contains no files under plugins/s7o.");
 
                 _pendingInstalledVersion = _availableVersion;
-                _statusMessage = "Release v" + _availableVersion + " installed; existing INI files were preserved. Saving version...";
+                _statusMessage = TF(
+                    "updates.status.saving_version",
+                    "Release v{0} installed; existing INI files were preserved. Saving version...",
+                    _availableVersion);
                 Interlocked.Exchange(ref _state, (int)UpdateState.PersistingVersion);
             }
             catch (Exception ex)
             {
-                _statusMessage = "Update installation failed: " + ex.Message;
+                _statusMessage = TF("updates.status.install_failed", "Update installation failed: {0}", ex.Message);
                 Interlocked.Exchange(ref _state, (int)UpdateState.Failed);
             }
             finally
@@ -295,7 +367,7 @@ namespace Turbo.Plugins.s7o
                     }
                     catch (IOException ex)
                     {
-                        _statusMessage += " Temporary archive cleanup failed: " + ex.Message;
+                        _statusMessage += " " + TF("updates.status.cleanup_failed", "Temporary archive cleanup failed: {0}", ex.Message);
                     }
                 }
             }
@@ -505,12 +577,12 @@ namespace Turbo.Plugins.s7o
                 if (menu == null || !menu.TrySetS7oInstalledVersion(version))
                     throw new IOException("Could not save S7O_VERSION to s7o_HUD_MENU.ini.");
 
-                _statusMessage = "Updated to v" + version + ". Restart TurboHUD to load the new files.";
+                _statusMessage = TF("updates.status.updated", "Updated to v{0}. Restart TurboHUD to load the new files.", version);
                 Interlocked.Exchange(ref _state, (int)UpdateState.Updated);
             }
             catch (Exception ex)
             {
-                _statusMessage = "Files were installed, but S7O_VERSION could not be saved: " + ex.Message;
+                _statusMessage = TF("updates.status.save_failed", "Files were installed, but S7O_VERSION could not be saved: {0}", ex.Message);
                 Interlocked.Exchange(ref _state, (int)UpdateState.Failed);
             }
         }
@@ -533,6 +605,16 @@ namespace Turbo.Plugins.s7o
         private UpdateState GetState()
         {
             return (UpdateState)Interlocked.CompareExchange(ref _state, 0, 0);
+        }
+
+        private static string T(string key, string fallback)
+        {
+            return s7o_Localization.Get(key, fallback);
+        }
+
+        private static string TF(string key, string fallback, params object[] args)
+        {
+            return s7o_Localization.Format(key, fallback, args);
         }
 
         private static string ComputeSha256(string path)
