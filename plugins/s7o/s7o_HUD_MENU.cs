@@ -512,6 +512,7 @@ namespace Turbo.Plugins.s7o
         private const float AutoLootIndicatorBaseSize = 17f;
 
         private const int SettingsVersion = 22;
+        private const string DefaultS7oVersion = "1.6.1";
 
         // Default menu-dot placement target:
         // lower-right skill-bar area on 1920x1080, away from chat and other overlays.
@@ -527,6 +528,27 @@ namespace Turbo.Plugins.s7o
 
         // Default menu hotkey. Can be changed from the in-game header button.
         public Key MenuHotkey = Key.F8;
+        private string _s7oInstalledVersion = DefaultS7oVersion;
+
+        public string S7oInstalledVersion
+        {
+            get { return _s7oInstalledVersion; }
+        }
+
+        public bool TrySetS7oInstalledVersion(string version)
+        {
+            Version parsed;
+            if (!Version.TryParse(version, out parsed))
+                return false;
+
+            string previous = _s7oInstalledVersion;
+            _s7oInstalledVersion = parsed.ToString();
+            if (SaveSettings())
+                return true;
+
+            _s7oInstalledVersion = previous;
+            return false;
+        }
 
         private enum MenuPageTab
         {
@@ -3539,6 +3561,42 @@ namespace Turbo.Plugins.s7o
             string action = FindMainHit(x, y);
             if (string.IsNullOrWhiteSpace(action))
                 return;
+
+            if (action == "updates:check")
+            {
+                var updater = FindS7oAutoUpdater();
+                if (updater != null)
+                    updater.RequestUpdateFromMenu();
+                else
+                    _status = "UPDATER NOT AVAILABLE";
+                return;
+            }
+
+            if (action == "updates:force")
+            {
+                var updater = FindS7oAutoUpdater();
+                if (updater != null)
+                    updater.RequestUpdateFromMenu(true);
+                else
+                    _status = "UPDATER NOT AVAILABLE";
+                return;
+            }
+
+            if (action == "updates:confirm")
+            {
+                var updater = FindS7oAutoUpdater();
+                if (updater != null)
+                    updater.ConfirmUpdateFromMenu();
+                return;
+            }
+
+            if (action == "updates:cancel")
+            {
+                var updater = FindS7oAutoUpdater();
+                if (updater != null)
+                    updater.CancelUpdateFromMenu();
+                return;
+            }
 
             if (HandleMainNavigationAction(action))
                 return;
@@ -6873,9 +6931,10 @@ namespace Turbo.Plugins.s7o
 
         private enum MainPanelKind
         {
-            AutoGem = 0,
-            AutoSnap = 1,
-            Hotkeys = 2
+            Updates = 0,
+            AutoGem = 1,
+            AutoSnap = 2,
+            Hotkeys = 3
         }
 
         private struct MainPanelItem
@@ -6887,6 +6946,7 @@ namespace Turbo.Plugins.s7o
         {
             return new List<MainPanelItem>
             {
+                new MainPanelItem { Kind = MainPanelKind.Updates },
                 new MainPanelItem { Kind = MainPanelKind.AutoGem },
                 new MainPanelItem { Kind = MainPanelKind.AutoSnap },
                 new MainPanelItem { Kind = MainPanelKind.Hotkeys }
@@ -6895,6 +6955,9 @@ namespace Turbo.Plugins.s7o
 
         private float GetMainPanelHeight(MainPanelKind kind)
         {
+            if (kind == MainPanelKind.Updates)
+                return 88f;
+
             if (kind == MainPanelKind.AutoGem)
                 return _autoGemExpanded ? (_autoGemSpecificExpanded ? 420f : 212f) : 72f;
 
@@ -6915,12 +6978,71 @@ namespace Turbo.Plugins.s7o
 
         private void DrawMainPanelItem(RectangleF r, MainPanelKind kind)
         {
-            if (kind == MainPanelKind.AutoGem)
+            if (kind == MainPanelKind.Updates)
+                DrawUpdatesPanel(r);
+            else if (kind == MainPanelKind.AutoGem)
                 DrawAutoGemMainPanel(r);
             else if (kind == MainPanelKind.AutoSnap)
                 DrawAutoSnapPanel(r);
             else if (kind == MainPanelKind.Hotkeys)
                 DrawHotkeysPanel(r);
+        }
+
+        private void DrawUpdatesPanel(RectangleF r)
+        {
+            SetHoverHelpContext("cat:updates.overview", DisplayText("s7o Updates"));
+            RegisterHoverHelp("row", r);
+            _bTextDimBg.DrawRectangle(r.Left, r.Top, r.Width, r.Height);
+            _bPaneBorder.DrawRectangle(r.Left, r.Top, r.Width, r.Height);
+
+            var updater = FindS7oAutoUpdater();
+            var status = updater == null ? "Updater unavailable" : updater.UpdateStatusText;
+            bool updateAvailable = updater != null && updater.IsUpdateAvailable;
+            bool busy = updater != null && updater.IsBusy;
+            bool confirmation = updater != null && updater.IsAwaitingConfirmation;
+            var primaryButton = new RectangleF(r.Right - 198f, r.Top + 54f, 86f, 25f);
+            var secondaryButton = new RectangleF(r.Right - 104f, r.Top + 54f, 94f, 25f);
+
+            _fSection.DrawText(DisplayText("s7o Updates"), r.Left + 10f, r.Top + 8f);
+            DrawLeftFittedText(
+                _fSmall,
+                _fButtonTiny,
+                DisplayText(status),
+                new RectangleF(r.Left + 10f, r.Top + 29f, r.Width - 22f, 18f));
+
+            if (confirmation)
+            {
+                DrawGlossButton(primaryButton, "YES", true, false, true);
+                DrawGlossButton(secondaryButton, "NO", false, false, true);
+                RegisterMainHit("updates:confirm", primaryButton);
+                RegisterMainHit("updates:cancel", secondaryButton);
+            }
+            else
+            {
+                string primaryText = updater == null ? "N/A" : busy ? "WAIT" : updateAvailable ? "UPDATE" : "CHECK";
+                DrawGlossButton(primaryButton, primaryText, updateAvailable, false, true);
+                DrawGlossButton(secondaryButton, busy ? "WAIT" : "FORCE", false, false, true);
+                if (!busy && updater != null)
+                {
+                    RegisterMainHit("updates:check", primaryButton);
+                    RegisterMainHit("updates:force", secondaryButton);
+                }
+            }
+        }
+
+        private s7o_AutoUpdater FindS7oAutoUpdater()
+        {
+            if (Hud == null || Hud.AllPlugins == null)
+                return null;
+
+            foreach (var plugin in Hud.AllPlugins)
+            {
+                var updater = plugin as s7o_AutoUpdater;
+                if (updater != null)
+                    return updater;
+            }
+
+            return null;
         }
 
         private int CountVisibleMainPanels(List<MainPanelItem> panels, int start, float viewportHeight)
@@ -19721,7 +19843,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             return s;
         }
 
-        private void SaveSettings()
+        private bool SaveSettings()
         {
             try
             {
@@ -19734,6 +19856,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 var lines = new List<string>();
                 lines.Add("# s7o HUD Manager settings");
                 lines.Add("SETTINGS_VERSION=" + SettingsVersion.ToString(CultureInfo.InvariantCulture));
+                lines.Add("S7O_VERSION=" + _s7oInstalledVersion);
                 lines.Add("VISIBLE=False"); // start closed after HUD restart
                 lines.Add("SHOW_DOT=" + _showDot);
                 lines.Add("XP_TRACKER_ENABLED=" + _xpTrackerEnabled);
@@ -20068,8 +20191,13 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 }
 
                 File.WriteAllLines(path, lines.ToArray());
+                return true;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LogDebug("Settings save failed: " + ex.Message);
+                return false;
+            }
         }
 
 
@@ -20263,6 +20391,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
         private void LoadSettings()
         {
             bool settingsMigrationApplied = false;
+            bool s7oVersionSettingFound = false;
             _loadedSettingsVersion = 0;
             _collapsedMacroSections.Clear();
             _favorites.Clear();
@@ -20305,6 +20434,15 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                         int iv;
                         if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv))
                             _loadedSettingsVersion = iv;
+                    }
+                    else if (key == "S7O_VERSION")
+                    {
+                        Version parsed;
+                        if (Version.TryParse(val, out parsed))
+                        {
+                            _s7oInstalledVersion = parsed.ToString();
+                            s7oVersionSettingFound = true;
+                        }
                     }
                     else if (key == "SHOW_DOT") _showDot = ParseBool(val, _showDot);
                     else if (key == "XP_TRACKER_ENABLED") _xpTrackerEnabled = ParseBool(val, _xpTrackerEnabled);
@@ -21185,7 +21323,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
 
                 try
                 {
-                    if (settingsMigrationApplied || !SamePath(readPath, officialPath))
+                    if (settingsMigrationApplied || !SamePath(readPath, officialPath) || !s7oVersionSettingFound)
                     {
                         SaveSettings();
 

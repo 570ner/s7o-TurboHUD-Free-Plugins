@@ -21,6 +21,10 @@ C:\TurboHUD\plugins\s7o\s7o_HUD_MENU.cs
 3. Start TurboHUD Free.
 4. Press **F8** in-game to open the **s7o HUD Menu**.
 
+## Updates
+
+The **s7o Updates** panel checks GitHub releases. Choose **UPDATE** when a newer release is available, then confirm with **YES**. **FORCE** reinstalls the latest release even when the installed version is current; it also requires confirmation. The installed version is stored as `S7O_VERSION` in `settings/s7o_HUD_MENU.ini`. Restart TurboHUD after installation.
+
 ## Main menu
 
 Default hotkey: **F8**
