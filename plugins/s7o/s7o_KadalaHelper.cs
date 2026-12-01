@@ -315,7 +315,8 @@ namespace Turbo.Plugins.s7o
             int sent = 0;
             for (int i = 0; i < clickCount; i++)
             {
-                if (!s7o_KadalaInput.RightClickRect(region.Rectangle))
+                if (!s7o_KadalaInput.RightClickRect(
+                    region.Rectangle, Hud.Window.Offset.X, Hud.Window.Offset.Y))
                     break;
                 sent++;
             }
@@ -661,7 +662,8 @@ namespace Turbo.Plugins.s7o
         private bool ClickTab(int tabIndex)
         {
             IUiElement tab = GetTab(tabIndex);
-            return tab != null && tab.Visible && s7o_KadalaInput.LeftClickRect(tab.Rectangle);
+            return tab != null && tab.Visible && s7o_KadalaInput.LeftClickRect(
+                tab.Rectangle, Hud.Window.Offset.X, Hud.Window.Offset.Y);
         }
 
         private IUiElement GetRegion(int regionIndex)
@@ -1154,32 +1156,34 @@ namespace Turbo.Plugins.s7o
             return SetCursorPos(x, y);
         }
 
-        public static bool LeftClickRect(RectangleF rect)
+        public static bool LeftClickRect(RectangleF rect, int offsetX, int offsetY)
         {
-            return ClickRect(rect.X, rect.Y, rect.Width, rect.Height, MouseLeftDown, MouseLeftUp);
+            return ClickRect(rect.X, rect.Y, rect.Width, rect.Height, MouseLeftDown, MouseLeftUp, offsetX, offsetY);
         }
 
-        public static bool LeftClickRect(System.Drawing.RectangleF rect)
+        public static bool LeftClickRect(System.Drawing.RectangleF rect, int offsetX, int offsetY)
         {
-            return ClickRect(rect.X, rect.Y, rect.Width, rect.Height, MouseLeftDown, MouseLeftUp);
+            return ClickRect(rect.X, rect.Y, rect.Width, rect.Height, MouseLeftDown, MouseLeftUp, offsetX, offsetY);
         }
 
-        public static bool RightClickRect(RectangleF rect)
+        public static bool RightClickRect(RectangleF rect, int offsetX, int offsetY)
         {
-            return ClickRect(rect.X, rect.Y, rect.Width, rect.Height, MouseRightDown, MouseRightUp);
+            return ClickRect(rect.X, rect.Y, rect.Width, rect.Height, MouseRightDown, MouseRightUp, offsetX, offsetY);
         }
 
-        public static bool RightClickRect(System.Drawing.RectangleF rect)
+        public static bool RightClickRect(System.Drawing.RectangleF rect, int offsetX, int offsetY)
         {
-            return ClickRect(rect.X, rect.Y, rect.Width, rect.Height, MouseRightDown, MouseRightUp);
+            return ClickRect(rect.X, rect.Y, rect.Width, rect.Height, MouseRightDown, MouseRightUp, offsetX, offsetY);
         }
 
-        private static bool ClickRect(float rectX, float rectY, float rectWidth, float rectHeight, uint downFlag, uint upFlag)
+        private static bool ClickRect(float rectX, float rectY, float rectWidth, float rectHeight, uint downFlag, uint upFlag, int offsetX, int offsetY)
         {
             if (rectWidth <= 0 || rectHeight <= 0) return false;
-            int x = (int)Math.Round(rectX + rectWidth * 0.5f);
-            int y = (int)Math.Round(rectY + rectHeight * 0.5f);
-            if (!SetCursorPos(x, y)) return false;
+            long x = (long)Math.Round(rectX + rectWidth * 0.5f) + offsetX;
+            long y = (long)Math.Round(rectY + rectHeight * 0.5f) + offsetY;
+            if (x < int.MinValue || x > int.MaxValue || y < int.MinValue || y > int.MaxValue)
+                return false;
+            if (!SetCursorPos((int)x, (int)y)) return false;
 
             var input = new INPUT[2];
             input[0].Type = InputMouse;
