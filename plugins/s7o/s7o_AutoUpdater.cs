@@ -277,7 +277,7 @@ namespace Turbo.Plugins.s7o
                     throw new InvalidDataException("The release archive contains no files under plugins/s7o.");
 
                 _pendingInstalledVersion = _availableVersion;
-                _statusMessage = "Files installed for v" + _availableVersion + ". Saving version...";
+                _statusMessage = "Release v" + _availableVersion + " installed; existing INI files were preserved. Saving version...";
                 Interlocked.Exchange(ref _state, (int)UpdateState.PersistingVersion);
             }
             catch (Exception ex)
@@ -308,87 +308,156 @@ namespace Turbo.Plugins.s7o
             if (openRead == null)
                 throw new InvalidOperationException("The .NET runtime does not provide ZIP archive reading.");
 
-            object archive = openRead.Invoke(null, new object[] { archivePath });
-            if (archive == null)
-                throw new InvalidDataException("Could not open the downloaded release archive.");
-
-            int updatedFiles = 0;
+            string pluginDirectory = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "plugins", "s7o"));
+            string stagingDirectory = Path.Combine(Path.GetTempPath(), "s7o_update_stage_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stagingDirectory);
             try
             {
-                PropertyInfo entriesProperty = archive.GetType().GetProperty("Entries");
-                IEnumerable entries = entriesProperty == null
-                    ? null
-                    : entriesProperty.GetValue(archive, null) as IEnumerable;
-                if (entries == null)
-                    throw new InvalidDataException("The release archive has no readable file list.");
+                int stagedFiles = 0;
+                object archive = openRead.Invoke(null, new object[] { archivePath });
+                if (archive == null)
+                    throw new InvalidDataException("Could not open the downloaded release archive.");
 
-                string pluginDirectory = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "plugins", "s7o"));
-                string allowedPrefix = pluginDirectory.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-                foreach (object entry in entries)
+                try
                 {
-                    PropertyInfo nameProperty = entry.GetType().GetProperty("FullName");
-                    string entryName = nameProperty == null ? null : nameProperty.GetValue(entry, null) as string;
-                    if (string.IsNullOrEmpty(entryName))
-                        continue;
+                    PropertyInfo entriesProperty = archive.GetType().GetProperty("Entries");
+                    IEnumerable entries = entriesProperty == null
+                        ? null
+                        : entriesProperty.GetValue(archive, null) as IEnumerable;
+                    if (entries == null)
+                        throw new InvalidDataException("The release archive has no readable file list.");
 
-                    string normalizedName = entryName.Replace('\\', '/');
-                    if (!normalizedName.StartsWith(ArchivePrefix, StringComparison.OrdinalIgnoreCase))
-                        continue;
-
-                    string relativePath = normalizedName.Substring(ArchivePrefix.Length);
-                    if (relativePath.Length == 0 || relativePath.EndsWith("/", StringComparison.Ordinal))
-                        continue;
-                    if ((relativePath.StartsWith("settings/", StringComparison.OrdinalIgnoreCase) &&
-                         relativePath.EndsWith(".ini", StringComparison.OrdinalIgnoreCase)) ||
-                        string.Equals(relativePath, "s7o_HUD_MENU.cs", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(relativePath, "s7o_AutoUpdater.cs", StringComparison.OrdinalIgnoreCase))
-                        continue;
-
-                    string[] segments = relativePath.Split('/');
-                    bool invalidPath = false;
-                    foreach (string segment in segments)
+                    string stagingPrefix = Path.GetFullPath(stagingDirectory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                    foreach (object entry in entries)
                     {
-                        if (segment.Length == 0 || segment == "." || segment == "..")
+                        PropertyInfo nameProperty = entry.GetType().GetProperty("FullName");
+                        string entryName = nameProperty == null ? null : nameProperty.GetValue(entry, null) as string;
+                        if (string.IsNullOrEmpty(entryName))
+                            continue;
+
+                        string normalizedName = entryName.Replace('\\', '/');
+                        if (!normalizedName.StartsWith(ArchivePrefix, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        string relativePath = normalizedName.Substring(ArchivePrefix.Length);
+                        if (relativePath.Length == 0 || relativePath.EndsWith("/", StringComparison.Ordinal))
+                            continue;
+
+                        string[] segments = relativePath.Split('/');
+                        bool invalidPath = false;
+                        foreach (string segment in segments)
                         {
-                            invalidPath = true;
-                            break;
+                            if (segment.Length == 0 || segment == "." || segment == ".." ||
+                                segment.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                            {
+                                invalidPath = true;
+                                break;
+                            }
                         }
+                        if (invalidPath)
+                            throw new InvalidDataException("The archive contains an invalid destination path.");
+
+                        string destination = Path.GetFullPath(Path.Combine(
+                            stagingDirectory, relativePath.Replace('/', Path.DirectorySeparatorChar)));
+                        if (!destination.StartsWith(stagingPrefix, StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException("The archive attempted to write outside its staging directory.");
+
+                        MethodInfo openEntry = entry.GetType().GetMethod("Open", Type.EmptyTypes);
+                        if (openEntry == null)
+                            throw new InvalidDataException("Could not read an entry from the release archive.");
+
+                        using (var source = openEntry.Invoke(entry, null) as Stream)
+                        {
+                            if (source == null)
+                                throw new InvalidDataException("A release archive entry could not be opened.");
+
+                            string directory = Path.GetDirectoryName(destination);
+                            if (!Directory.Exists(directory))
+                                Directory.CreateDirectory(directory);
+
+                            using (var target = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
+                                source.CopyTo(target);
+                        }
+                        stagedFiles++;
                     }
-                    if (invalidPath)
-                        throw new InvalidDataException("The archive contains an invalid destination path.");
-
-                    string destination = Path.GetFullPath(Path.Combine(
-                        pluginDirectory, relativePath.Replace('/', Path.DirectorySeparatorChar)));
-                    if (!destination.StartsWith(allowedPrefix, StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidDataException("The archive attempted to write outside plugins/s7o.");
-
-                    MethodInfo openEntry = entry.GetType().GetMethod("Open", Type.EmptyTypes);
-                    if (openEntry == null)
-                        throw new InvalidDataException("Could not read an entry from the release archive.");
-
-                    using (var source = openEntry.Invoke(entry, null) as Stream)
-                    {
-                        if (source == null)
-                            throw new InvalidDataException("A release archive entry could not be opened.");
-
-                        string directory = Path.GetDirectoryName(destination);
-                        if (!Directory.Exists(directory))
-                            Directory.CreateDirectory(directory);
-
-                        using (var target = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
-                            source.CopyTo(target);
-                    }
-                    updatedFiles++;
                 }
+                finally
+                {
+                    IDisposable disposable = archive as IDisposable;
+                    if (disposable != null)
+                        disposable.Dispose();
+                }
+
+                if (stagedFiles == 0)
+                    throw new InvalidDataException("The release archive contains no files under plugins/s7o.");
+
+                if (Directory.Exists(pluginDirectory) &&
+                    (File.GetAttributes(pluginDirectory) & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("The plugins/s7o directory is a reparse point; refusing to replace its contents.");
+
+                RemoveExistingFilesExceptIni(pluginDirectory);
+                int installedFiles = CopyStagedFiles(stagingDirectory, pluginDirectory);
+                if (installedFiles == 0)
+                    throw new InvalidDataException("The release archive did not install any files.");
+
+                return installedFiles;
             }
             finally
             {
-                IDisposable disposable = archive as IDisposable;
-                if (disposable != null)
-                    disposable.Dispose();
+                if (Directory.Exists(stagingDirectory))
+                    Directory.Delete(stagingDirectory, true);
+            }
+        }
+
+        private static void RemoveExistingFilesExceptIni(string directory)
+        {
+            if (!Directory.Exists(directory))
+                return;
+
+            foreach (string file in Directory.GetFiles(directory))
+            {
+                if (!string.Equals(Path.GetExtension(file), ".ini", StringComparison.OrdinalIgnoreCase))
+                    File.Delete(file);
             }
 
-            return updatedFiles;
+            foreach (string childDirectory in Directory.GetDirectories(directory))
+            {
+                if ((File.GetAttributes(childDirectory) & FileAttributes.ReparsePoint) != 0)
+                {
+                    Directory.Delete(childDirectory, false);
+                    continue;
+                }
+
+                RemoveExistingFilesExceptIni(childDirectory);
+                if (Directory.GetFileSystemEntries(childDirectory).Length == 0)
+                    Directory.Delete(childDirectory, false);
+            }
+        }
+
+        private static int CopyStagedFiles(string sourceDirectory, string destinationDirectory)
+        {
+            Directory.CreateDirectory(destinationDirectory);
+            int copiedFiles = 0;
+
+            foreach (string sourceFile in Directory.GetFiles(sourceDirectory))
+            {
+                string destinationFile = Path.Combine(destinationDirectory, Path.GetFileName(sourceFile));
+                if (string.Equals(Path.GetExtension(sourceFile), ".ini", StringComparison.OrdinalIgnoreCase) &&
+                    File.Exists(destinationFile))
+                    continue;
+
+                File.Copy(sourceFile, destinationFile, true);
+                copiedFiles++;
+            }
+
+            foreach (string sourceSubdirectory in Directory.GetDirectories(sourceDirectory))
+            {
+                string destinationSubdirectory = Path.Combine(
+                    destinationDirectory, Path.GetFileName(sourceSubdirectory));
+                copiedFiles += CopyStagedFiles(sourceSubdirectory, destinationSubdirectory);
+            }
+
+            return copiedFiles;
         }
 
         private static Type GetZipFileType()

@@ -23,7 +23,7 @@ C:\TurboHUD\plugins\s7o\s7o_HUD_MENU.cs
 
 ## Updates
 
-The **s7o Updates** panel checks GitHub releases. Choose **UPDATE** when a newer release is available, then confirm with **YES**. **FORCE** reinstalls the latest release even when the installed version is current; it also requires confirmation. The installed version is stored as `S7O_VERSION` in `settings/s7o_HUD_MENU.ini`. Restart TurboHUD after installation.
+The **s7o Updates** panel checks GitHub releases. Choose **UPDATE** when a newer release is available, then confirm with **YES**. **FORCE** reinstalls the latest release even when the installed version is current; it also requires confirmation. The updater replaces the existing plugin files with the release contents while preserving local `.ini` settings. Only modules included in the release ZIP remain installed. The installed version is stored as `S7O_VERSION` in `settings/s7o_HUD_MENU.ini`. Restart TurboHUD after installation.
 
 ## Main menu
 
