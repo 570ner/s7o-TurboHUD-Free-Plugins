@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Reflection;
@@ -38,7 +39,7 @@ namespace Turbo.Plugins.s7o
         private volatile string _latestReleaseNotes;
         private volatile string _downloadUrl;
         private volatile string _expectedSha256;
-        private volatile string _pendingInstalledVersion;
+        private InstallTransaction _pendingInstall;
         private volatile bool _forcedUpdate;
         private volatile bool _forceHadUpdate;
 
@@ -255,6 +256,7 @@ namespace Turbo.Plugins.s7o
             {
                 client.Headers[HttpRequestHeader.UserAgent] = "s7o-TurboHUD-AutoUpdater";
                 client.Headers[HttpRequestHeader.Accept] = "application/vnd.github+json";
+                client.Encoding = Encoding.UTF8;
                 releaseJson = client.DownloadString(LatestReleaseUrl);
             }
 
@@ -331,6 +333,7 @@ namespace Turbo.Plugins.s7o
         private void DownloadAndInstall(object state)
         {
             string archivePath = null;
+            InstallTransaction install = null;
             try
             {
                 archivePath = Path.Combine(Path.GetTempPath(), "s7o_plugins_" + Guid.NewGuid().ToString("N") + ".zip");
@@ -341,11 +344,10 @@ namespace Turbo.Plugins.s7o
                     !string.Equals(ComputeSha256(archivePath), _expectedSha256, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("The downloaded archive failed its SHA-256 check.");
 
-                int updatedFiles = ExtractS7oFiles(archivePath);
-                if (updatedFiles == 0)
-                    throw new InvalidDataException("The release archive contains no files under plugins/s7o.");
-
-                _pendingInstalledVersion = _availableVersion;
+                install = new InstallTransaction(AppDomain.CurrentDomain.BaseDirectory, _availableVersion);
+                install.Prepare(archivePath);
+                install.Apply();
+                Interlocked.Exchange(ref _pendingInstall, install);
                 _statusMessage = TF(
                     "updates.status.saving_version",
                     "Release v{0} installed; existing INI files were preserved. Saving version...",
@@ -354,8 +356,7 @@ namespace Turbo.Plugins.s7o
             }
             catch (Exception ex)
             {
-                _statusMessage = TF("updates.status.install_failed", "Update installation failed: {0}", ex.Message);
-                Interlocked.Exchange(ref _state, (int)UpdateState.Failed);
+                FailInstall(install, ex);
             }
             finally
             {
@@ -365,7 +366,7 @@ namespace Turbo.Plugins.s7o
                     {
                         File.Delete(archivePath);
                     }
-                    catch (IOException ex)
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                     {
                         _statusMessage += " " + TF("updates.status.cleanup_failed", "Temporary archive cleanup failed: {0}", ex.Message);
                     }
@@ -373,163 +374,246 @@ namespace Turbo.Plugins.s7o
             }
         }
 
-        private static int ExtractS7oFiles(string archivePath)
+        private static void ExtractS7oFiles(string archivePath, string stagingDirectory)
         {
             Type zipFileType = GetZipFileType();
             MethodInfo openRead = zipFileType.GetMethod("OpenRead", new[] { typeof(string) });
             if (openRead == null)
                 throw new InvalidOperationException("The .NET runtime does not provide ZIP archive reading.");
 
-            string pluginDirectory = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "plugins", "s7o"));
-            string stagingDirectory = Path.Combine(Path.GetTempPath(), "s7o_update_stage_" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(stagingDirectory);
-            try
+            object archive = openRead.Invoke(null, new object[] { archivePath });
+            using (archive as IDisposable)
             {
-                int stagedFiles = 0;
-                object archive = openRead.Invoke(null, new object[] { archivePath });
-                if (archive == null)
-                    throw new InvalidDataException("Could not open the downloaded release archive.");
+                var entries = archive?.GetType().GetProperty("Entries")?.GetValue(archive, null) as IEnumerable;
+                if (entries == null)
+                    throw new InvalidDataException("The release archive has no readable file list.");
 
-                try
+                var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (object entry in entries)
                 {
-                    PropertyInfo entriesProperty = archive.GetType().GetProperty("Entries");
-                    IEnumerable entries = entriesProperty == null
-                        ? null
-                        : entriesProperty.GetValue(archive, null) as IEnumerable;
-                    if (entries == null)
-                        throw new InvalidDataException("The release archive has no readable file list.");
+                    string name = entry.GetType().GetProperty("FullName")?.GetValue(entry, null) as string;
+                    string normalized = name?.Replace('\\', '/');
+                    if (normalized == null || !normalized.StartsWith(ArchivePrefix, StringComparison.OrdinalIgnoreCase))
+                        continue;
 
-                    string stagingPrefix = Path.GetFullPath(stagingDirectory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-                    foreach (object entry in entries)
+                    string relative = normalized.Substring(ArchivePrefix.Length);
+                    if (relative.Length == 0 || relative.EndsWith("/", StringComparison.Ordinal))
+                        continue;
+
+                    foreach (string segment in relative.Split('/'))
                     {
-                        PropertyInfo nameProperty = entry.GetType().GetProperty("FullName");
-                        string entryName = nameProperty == null ? null : nameProperty.GetValue(entry, null) as string;
-                        if (string.IsNullOrEmpty(entryName))
-                            continue;
-
-                        string normalizedName = entryName.Replace('\\', '/');
-                        if (!normalizedName.StartsWith(ArchivePrefix, StringComparison.OrdinalIgnoreCase))
-                            continue;
-
-                        string relativePath = normalizedName.Substring(ArchivePrefix.Length);
-                        if (relativePath.Length == 0 || relativePath.EndsWith("/", StringComparison.Ordinal))
-                            continue;
-
-                        string[] segments = relativePath.Split('/');
-                        bool invalidPath = false;
-                        foreach (string segment in segments)
-                        {
-                            if (segment.Length == 0 || segment == "." || segment == ".." ||
-                                segment.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-                            {
-                                invalidPath = true;
-                                break;
-                            }
-                        }
-                        if (invalidPath)
+                        if (segment.Length == 0 || segment.EndsWith(".", StringComparison.Ordinal) ||
+                            segment.EndsWith(" ", StringComparison.Ordinal) ||
+                            segment.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                            Regex.IsMatch(segment, @"^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", RegexOptions.IgnoreCase))
                             throw new InvalidDataException("The archive contains an invalid destination path.");
+                    }
 
-                        string destination = Path.GetFullPath(Path.Combine(
-                            stagingDirectory, relativePath.Replace('/', Path.DirectorySeparatorChar)));
-                        if (!destination.StartsWith(stagingPrefix, StringComparison.OrdinalIgnoreCase))
-                            throw new InvalidDataException("The archive attempted to write outside its staging directory.");
+                    if (!paths.Add(relative))
+                        throw new InvalidDataException("The archive repeats a destination path.");
 
-                        MethodInfo openEntry = entry.GetType().GetMethod("Open", Type.EmptyTypes);
-                        if (openEntry == null)
-                            throw new InvalidDataException("Could not read an entry from the release archive.");
-
-                        using (var source = openEntry.Invoke(entry, null) as Stream)
-                        {
-                            if (source == null)
-                                throw new InvalidDataException("A release archive entry could not be opened.");
-
-                            string directory = Path.GetDirectoryName(destination);
-                            if (!Directory.Exists(directory))
-                                Directory.CreateDirectory(directory);
-
-                            using (var target = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None))
-                                source.CopyTo(target);
-                        }
-                        stagedFiles++;
+                    string destination = Path.Combine(stagingDirectory, relative.Replace('/', Path.DirectorySeparatorChar));
+                    Directory.CreateDirectory(Path.GetDirectoryName(destination));
+                    using (var source = entry.GetType().GetMethod("Open", Type.EmptyTypes)?.Invoke(entry, null) as Stream)
+                    {
+                        if (source == null)
+                            throw new InvalidDataException("A release archive entry could not be opened.");
+                        using (var target = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                            source.CopyTo(target);
                     }
                 }
-                finally
-                {
-                    IDisposable disposable = archive as IDisposable;
-                    if (disposable != null)
-                        disposable.Dispose();
-                }
-
-                if (stagedFiles == 0)
-                    throw new InvalidDataException("The release archive contains no files under plugins/s7o.");
-
-                if (Directory.Exists(pluginDirectory) &&
-                    (File.GetAttributes(pluginDirectory) & FileAttributes.ReparsePoint) != 0)
-                    throw new IOException("The plugins/s7o directory is a reparse point; refusing to replace its contents.");
-
-                RemoveExistingFilesExceptIni(pluginDirectory);
-                int installedFiles = CopyStagedFiles(stagingDirectory, pluginDirectory);
-                if (installedFiles == 0)
-                    throw new InvalidDataException("The release archive did not install any files.");
-
-                return installedFiles;
-            }
-            finally
-            {
-                if (Directory.Exists(stagingDirectory))
-                    Directory.Delete(stagingDirectory, true);
             }
         }
 
-        private static void RemoveExistingFilesExceptIni(string directory)
+        private sealed class InstallTransaction
         {
-            if (!Directory.Exists(directory))
-                return;
-
-            foreach (string file in Directory.GetFiles(directory))
+            private sealed class FileUpdate
             {
-                if (!string.Equals(Path.GetExtension(file), ".ini", StringComparison.OrdinalIgnoreCase))
-                    File.Delete(file);
+                public string Source;
+                public string Destination;
+                public string Backup;
+                public bool AttemptedReplacement;
+                public bool Created;
             }
 
-            foreach (string childDirectory in Directory.GetDirectories(directory))
+            private readonly string _baseDirectory, _plugins, _target, _work, _stage;
+            private readonly List<FileUpdate> _files = new List<FileUpdate>();
+            private readonly List<string> _createdDirectories = new List<string>();
+            public readonly string Version;
+
+            public InstallTransaction(string baseDirectory, string version)
             {
-                if ((File.GetAttributes(childDirectory) & FileAttributes.ReparsePoint) != 0)
+                _baseDirectory = Path.GetFullPath(baseDirectory);
+                _plugins = Path.Combine(_baseDirectory, "plugins");
+                _target = Path.Combine(_plugins, "s7o");
+                _work = Path.Combine(_baseDirectory, ".s7o-update-" + Guid.NewGuid().ToString("N"));
+                _stage = Path.Combine(_work, "staged");
+                Version = version;
+            }
+
+            public void Prepare(string archivePath)
+            {
+                CheckDirectory(_baseDirectory);
+                CheckDirectory(_plugins);
+                CheckDirectory(_target);
+                Directory.CreateDirectory(_stage);
+                ExtractS7oFiles(archivePath, _stage);
+
+                if (!File.Exists(Path.Combine(_stage, "s7o_AutoUpdater.cs")) ||
+                    !File.Exists(Path.Combine(_stage, "s7o_HUD_MENU.cs")))
+                    throw new InvalidDataException("The release is missing the updater or its matching HUD Menu. Install that release manually.");
+
+                string[] sources = Directory.GetFiles(_stage, "*", SearchOption.AllDirectories);
+                Array.Sort(sources, StringComparer.OrdinalIgnoreCase);
+                foreach (string source in sources)
                 {
-                    Directory.Delete(childDirectory, false);
-                    continue;
+                    string relative = source.Substring(_stage.Length + 1);
+                    if (relative.EndsWith(".override.txt", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    string destination = Path.Combine(_target, relative);
+                    CheckDestinationParents(destination);
+                    var attributes = ReadAttributes(destination);
+                    if (attributes.HasValue && relative.EndsWith(".ini", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if ((attributes.GetValueOrDefault() & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                        throw new IOException("Cannot replace a directory or linked file at " + destination);
+
+                    var file = new FileUpdate { Source = source, Destination = destination };
+                    if (attributes.HasValue)
+                    {
+                        file.Backup = Path.Combine(_work, "backup", relative);
+                        Directory.CreateDirectory(Path.GetDirectoryName(file.Backup));
+                        File.Copy(destination, file.Backup);
+                    }
+                    _files.Add(file);
+                }
+            }
+
+            public void Apply()
+            {
+                foreach (var file in _files)
+                {
+                    CheckDestinationParents(file.Destination);
+                    CreateParents(Path.GetDirectoryName(file.Destination));
+                    if (file.Backup != null)
+                    {
+                        if ((ReadAttributes(file.Destination).GetValueOrDefault() & FileAttributes.ReparsePoint) != 0)
+                            throw new IOException("The update destination became a linked file.");
+                        file.AttemptedReplacement = true;
+                        File.Replace(file.Source, file.Destination, null);
+                    }
+                    else
+                    {
+                        File.Move(file.Source, file.Destination);
+                        file.Created = true;
+                    }
+                }
+            }
+
+            public string Rollback()
+            {
+                var errors = new List<string>();
+                for (int i = _files.Count - 1; i >= 0; i--)
+                {
+                    var file = _files[i];
+                    if (!file.AttemptedReplacement && !file.Created)
+                        continue;
+
+                    try
+                    {
+                        CheckDestinationParents(file.Destination);
+                        var attributes = ReadAttributes(file.Destination);
+                        if ((attributes.GetValueOrDefault() & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                            throw new IOException("The update destination is no longer a regular file.");
+
+                        if (file.Created)
+                            File.Delete(file.Destination);
+                        else if (!attributes.HasValue)
+                            File.Move(file.Backup, file.Destination);
+                        else if (File.Exists(file.Source) &&
+                            string.Equals(ComputeSha256(file.Backup), ComputeSha256(file.Destination), StringComparison.Ordinal))
+                            continue; // The failed replacement left the original in place.
+                        else
+                            File.Replace(file.Backup, file.Destination, null);
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add(Path.GetFileName(file.Destination) + " - " + ex.Message);
+                    }
                 }
 
-                RemoveExistingFilesExceptIni(childDirectory);
-                if (Directory.GetFileSystemEntries(childDirectory).Length == 0)
-                    Directory.Delete(childDirectory, false);
+                for (int i = _createdDirectories.Count - 1; i >= 0; i--)
+                {
+                    string directory = _createdDirectories[i];
+                    try
+                    {
+                        CheckDestinationParents(directory);
+                        CheckDirectory(directory);
+                        if (Directory.Exists(directory) && Directory.GetFileSystemEntries(directory).Length == 0)
+                            Directory.Delete(directory);
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add(Path.GetFileName(directory) + " - " + ex.Message);
+                    }
+                }
+
+                if (errors.Count != 0)
+                    return "Rollback incomplete. Recovery files are at " + _work + ". " + string.Join(" | ", errors);
+                Cleanup();
+                return null;
             }
-        }
 
-        private static int CopyStagedFiles(string sourceDirectory, string destinationDirectory)
-        {
-            Directory.CreateDirectory(destinationDirectory);
-            int copiedFiles = 0;
-
-            foreach (string sourceFile in Directory.GetFiles(sourceDirectory))
+            public void Cleanup()
             {
-                string destinationFile = Path.Combine(destinationDirectory, Path.GetFileName(sourceFile));
-                if (string.Equals(Path.GetExtension(sourceFile), ".ini", StringComparison.OrdinalIgnoreCase) &&
-                    File.Exists(destinationFile))
-                    continue;
-
-                File.Copy(sourceFile, destinationFile, true);
-                copiedFiles++;
+                try
+                {
+                    if (Directory.Exists(_work))
+                        Directory.Delete(_work, true);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    // The update outcome does not depend on removing its work directory.
+                }
             }
 
-            foreach (string sourceSubdirectory in Directory.GetDirectories(sourceDirectory))
+            private void CheckDestinationParents(string destination)
             {
-                string destinationSubdirectory = Path.Combine(
-                    destinationDirectory, Path.GetFileName(sourceSubdirectory));
-                copiedFiles += CopyStagedFiles(sourceSubdirectory, destinationSubdirectory);
+                for (string directory = Path.GetDirectoryName(destination);
+                     !string.Equals(directory?.TrimEnd(Path.DirectorySeparatorChar),
+                         _baseDirectory.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
+                     directory = Path.GetDirectoryName(directory))
+                {
+                    if (directory == null)
+                        throw new IOException("The update destination is outside the FreeHUD directory.");
+                    CheckDirectory(directory);
+                }
             }
 
-            return copiedFiles;
+            private void CreateParents(string directory)
+            {
+                if (Directory.Exists(directory))
+                    return;
+                CreateParents(Path.GetDirectoryName(directory));
+                Directory.CreateDirectory(directory);
+                _createdDirectories.Add(directory);
+            }
+
+            private static void CheckDirectory(string path)
+            {
+                var attributes = ReadAttributes(path);
+                if (attributes.HasValue && ((attributes.Value & FileAttributes.Directory) == 0 ||
+                    (attributes.Value & FileAttributes.ReparsePoint) != 0))
+                    throw new IOException("The update destination must be a regular directory - " + path);
+            }
+
+            private static FileAttributes? ReadAttributes(string path)
+            {
+                try { return File.GetAttributes(path); }
+                catch (FileNotFoundException) { return null; }
+                catch (DirectoryNotFoundException) { return null; }
+            }
         }
 
         private static Type GetZipFileType()
@@ -567,24 +651,35 @@ namespace Turbo.Plugins.s7o
             if (GetState() != UpdateState.PersistingVersion)
                 return;
 
-            string version = Interlocked.Exchange(ref _pendingInstalledVersion, null);
-            if (string.IsNullOrEmpty(version))
+            var install = Interlocked.Exchange(ref _pendingInstall, null);
+            if (install == null)
                 return;
 
             try
             {
                 s7o_HUD_MENU menu = FindHudMenu();
-                if (menu == null || !menu.TrySetS7oInstalledVersion(version))
+                if (menu == null || !menu.TrySetS7oInstalledVersion(install.Version))
                     throw new IOException("Could not save S7O_VERSION to s7o_HUD_MENU.ini.");
-
-                _statusMessage = TF("updates.status.updated", "Updated to v{0}. Restart TurboHUD to load the new files.", version);
-                Interlocked.Exchange(ref _state, (int)UpdateState.Updated);
             }
             catch (Exception ex)
             {
-                _statusMessage = TF("updates.status.save_failed", "Files were installed, but S7O_VERSION could not be saved: {0}", ex.Message);
-                Interlocked.Exchange(ref _state, (int)UpdateState.Failed);
+                if (!ThreadPool.QueueUserWorkItem(_ => FailInstall(install, ex)))
+                    FailInstall(install, ex);
+                return;
             }
+
+            if (!ThreadPool.QueueUserWorkItem(_ => install.Cleanup()))
+                install.Cleanup();
+            _statusMessage = TF("updates.status.updated", "Updated to v{0}. Restart TurboHUD to load the new files.", install.Version);
+            Interlocked.Exchange(ref _state, (int)UpdateState.Updated);
+        }
+
+        private void FailInstall(InstallTransaction install, Exception cause)
+        {
+            string recovery = install?.Rollback();
+            string reason = recovery == null ? cause.Message : cause.Message + " " + recovery;
+            _statusMessage = TF("updates.status.install_failed", "Update installation failed: {0}", reason);
+            Interlocked.Exchange(ref _state, (int)UpdateState.Failed);
         }
 
         private s7o_HUD_MENU FindHudMenu()
