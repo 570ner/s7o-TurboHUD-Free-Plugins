@@ -6,7 +6,7 @@ https://turbohud.razorfish.dev/p/turbohud-free.html
 ## Install
 
 1. Install TurboHUD Free from the link above.
-2. Extract the plugin .ZIP into your TurboHUD Free folder so the files are here:
+2. Download `s7o_Plugins_v1.6.2.zip` from the [GitHub release](https://github.com/570ner/s7o-TurboHUD-Free-Plugins/releases/tag/v1.6.2) and extract it into your TurboHUD Free folder so the files are here:
 
 ```text
 ../plugins/s7o/
@@ -21,9 +21,12 @@ C:\TurboHUD\plugins\s7o\s7o_HUD_MENU.cs
 3. Start TurboHUD Free.
 4. Press **F8** in-game to open the **s7o HUD Menu**.
 
+
 ## Updates
 
-The **s7o Updates** panel checks GitHub releases. Choose **UPDATE** when a newer release is available, then confirm with **YES**. **FORCE** reinstalls the latest release even when the installed version is current; it also requires confirmation. **CHANGELOG** opens a closable, paginated popup with the latest release notes. The updater replaces the existing plugin files with the release contents while preserving local `.ini` settings. Only modules included in the release ZIP remain installed. The installed version is stored as `S7O_VERSION` in `settings/s7o_HUD_MENU.ini`. Restart TurboHUD after installation.
+Open **F8 > Main > s7o Updates**. Use **CHECK** to check GitHub, **UPDATE** to install an available release, or **FORCE** to reinstall the latest release. Installation requires confirmation. **CHANGELOG** opens a paginated view of the latest GitHub release notes. The panel’s controls and status messages support all 13 menu languages.
+
+Updates replace files supplied by the release ZIP and preserve existing INIs, personal `*.override.txt` translations, and custom files outside the ZIP’s file list. The updater attempts to restore prior files if a replacement or version save fails. The installed version is recorded as `S7O_VERSION` in `plugins/s7o/settings/s7o_HUD_MENU.ini`. Restart TurboHUD Free after an update.
 
 ## Main menu
 
@@ -36,6 +39,7 @@ Use the HUD Menu to toggle plugins, change visual options, manage TTS alerts, se
 | Plugin                         | What it does                                                                                                                                                            |
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **s7o_HUD_MENU**               | Main F8 menu for plugin toggles, visuals, TTS, hotkeys, and QoL controls.                                                                                               |
+| **s7o_AutoUpdater** | Checks GitHub releases, displays release notes, and installs updates after confirmation. Open **F8 > Main > s7o Updates**. |
 | **s7o_HoverTips**             | Short hover descriptions for HUD Menu options, with support for all 13 menu languages.                                                                                  |
 | **s7o_ArmoryBugFix**           | Armory reliability fix for the crafted primal/Armory equip bug. Helps validate and retry failed build swaps.                                                            |
 | **s7o_AutoLoot**               | Auto pickup helper with item filters, improved material/reward pickup, stacked-loot speedup, inventory-full feedback, and optional Talk to Urshi with return assistance. |
@@ -59,6 +63,7 @@ Use the HUD Menu to toggle plugins, change visual options, manage TTS alerts, se
 | **s7o_MapCursor**              | Customizable minimap mouse cursor with town visibility, multi-monitor positioning, and HUD Menu controls for color, size, and line thickness.                          |
 | **s7o_MapViewer**             | Native map geometry and collision/path queries for compatible plugins. Grid/debug controls are in F8 > Visual; developer examples are in `MapViewerData/README.md`. |
 | **s7o_Minimap**               | Expanded map overlay with explored/unexplored contrast, zoom, and arrow-key positioning. Configure its hotkey, color, and opacity in F8 > Visual. |
+| **s7o_MonkDash** | Dashing Strike hold helper for qualifying Shenlong/Raiment Monks. Detects the active Dash binding and Spirit cost, helps preserve native charges on a hold, and allows deliberate taps to spend them. Yields during a Channeling Pylon. |
 | **s7o_MysticEnchant**          | Mystic reroll helper. Select the stat you want to roll, then press the hotkey (**F3** by default).                                                                      |
 | **s7o_Oculus_Triune**          | Oculus/Triune circle visuals.                                                                                                                                           |
 | **s7o_Paragon_Builds**         | Saves and restores Paragon layouts per hero and Armory loadout.                                                 |
@@ -88,4 +93,6 @@ Use the HUD Menu to toggle plugins, change visual options, manage TTS alerts, se
 * Most options can be toggled or adjusted from the **F8 HUD Menu**.
 * Some plugins were created, borrowed, ported, or modified to work together with the HUD Menu.
 * Thanks to [@kr33n](https://github.com/kr33n) for contributing the Wave of Light Assist hotkey and HUD Menu integration in [PR #3](https://github.com/570ner/s7o-TurboHUD-Free-Plugins/pull/3).
+* Thanks to [@kr33n](https://github.com/kr33n) for the Auto Updater, HUD Menu integration, and translations in [PR #4](https://github.com/570ner/s7o-TurboHUD-Free-Plugins/pull/4) and the original bordered-window click corrections in [PR #6](https://github.com/570ner/s7o-TurboHUD-Free-Plugins/pull/6).
+* Thanks to the anonymous contributor who shared the MonkDash plugin.
 * If you find any bugs, please report them.
