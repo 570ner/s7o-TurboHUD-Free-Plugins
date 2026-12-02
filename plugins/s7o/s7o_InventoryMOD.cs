@@ -800,7 +800,7 @@ namespace Turbo.Plugins.s7o
 
             int x, y;
             GetDropAllPoint(out x, out y);
-            if (s7o_InventoryModInput.DragRectToPoint(rect, x, y))
+            if (s7o_InventoryModInput.DragRectToPoint(rect, x, y, Hud))
             {
                 _dropAllCount++;
                 if ((_dropAllCount % 5) == 0)
@@ -1355,7 +1355,7 @@ private static bool IsSpecialStackableStorageSafe(IItem item, StashPlan plan)
                     return;
                 }
 
-                if (!MoveToBackpackTooltip(rect))
+                if (!s7o_InventoryModInput.MoveToRect(rect, Hud))
                 {
                     _skippedCount++;
                     _merchantStage = MerchantStage.WaitAfterClick;
@@ -1397,12 +1397,12 @@ private static bool IsSpecialStackableStorageSafe(IItem item, StashPlan plan)
             {
                 int dropX, dropY;
                 GetMerchantDropPoint(out dropX, out dropY);
-                ok = s7o_InventoryModInput.DragRectToPoint(rect, dropX, dropY);
+                ok = s7o_InventoryModInput.DragRectToPoint(rect, dropX, dropY, Hud);
                 if (ok) _droppedCount++;
             }
             else
             {
-                ok = s7o_InventoryModInput.RightClickRect(rect);
+                ok = s7o_InventoryModInput.RightClickRect(rect, Hud);
                 if (ok) _soldCount++;
             }
 
@@ -2030,7 +2030,7 @@ private static bool IsSpecialStackableStorageSafe(IItem item, StashPlan plan)
                 RectangleF rect;
                 if (!TryResolveBackpackTarget(item, now, out rect)) return;
 
-                if (rect.Width <= 0 || rect.Height <= 0 || !MoveToBackpackTooltip(rect))
+                if (rect.Width <= 0 || rect.Height <= 0 || !s7o_InventoryModInput.MoveToRect(rect, Hud))
                 {
                     _skippedCount++;
                     _stage = StoreStage.WaitAfterClick;
@@ -2110,7 +2110,7 @@ private static bool IsSpecialStackableStorageSafe(IItem item, StashPlan plan)
                 return;
             }
 
-            if (s7o_InventoryModInput.RightClickRect(rect))
+            if (s7o_InventoryModInput.RightClickRect(rect, Hud))
             {
                 _storedCount++;
                 _stage = StoreStage.WaitAfterClick;
@@ -2322,7 +2322,7 @@ private static bool IsSpecialStackableStorageSafe(IItem item, StashPlan plan)
             if (rect.Width <= 0 || rect.Height <= 0)
                 return false;
 
-            return s7o_InventoryModInput.LeftClickRect(rect);
+            return s7o_InventoryModInput.LeftClickRect(rect, Hud);
         }
 
         public void PaintTopInGame(ClipState clipState)
@@ -3053,17 +3053,10 @@ private static bool IsSpecialStackableStorageSafe(IItem item, StashPlan plan)
         private bool StartBackpackProbe(IItem item, RectangleF aim, bool useGrid, int now)
         {
             var offset = Hud.Window.Offset;
-            if (item.AcdId == 0 || !s7o_InventoryModInput.MoveToBackpackRect(aim, offset)) return false;
+            if (item.AcdId == 0 || !s7o_InventoryModInput.MoveToRect(aim, Hud)) return false;
             _backpackProbe = new BackpackProbe { Acd = item.AcdId, SlotX = item.InventoryX, SlotY = item.InventoryY,
                 Collect = _backpackCollect, StartedAt = now, Aim = aim, UseGrid = useGrid, WindowOffset = offset };
             return true;
-        }
-
-        private bool MoveToBackpackTooltip(RectangleF rect)
-        {
-            return _backpackLayout != null && _backpackLayout.UseGrid
-                ? s7o_InventoryModInput.MoveToBackpackRect(rect, Hud.Window.Offset)
-                : s7o_InventoryModInput.MoveToRect(rect);
         }
 
         private void TraceBackpackAlignment(string state, BackpackLayout layout)
@@ -3826,14 +3819,20 @@ private static bool IsSpecialStackableStorageSafe(IItem item, StashPlan plan)
             if (restore) SetCursorPos(origin.X, origin.Y); // No click and no deferred restore.
         }
 
-        private static bool MoveOperationCursor(int x, int y)
+        private static bool MoveOperationCursor(int x, int y, IController hud)
         {
-            if (_storeCursorActive)
-            {
-                IntPtr game = FindWindow("D3 Main Window Class", null);
-                ObserveStoreCursor(game != IntPtr.Zero && GetForegroundWindow() == game);
-            }
-            if (!SetCursorPos(x, y)) return false;
+            var window = hud?.Window;
+            if (window == null || !window.IsForeground) return false;
+            var size = window.Size;
+            if (x < 0 || y < 0 || x >= size.Width || y >= size.Height) return false;
+
+            var game = FindWindow("D3 Main Window Class", null);
+            bool foreground = game != IntPtr.Zero && GetForegroundWindow() == game;
+            ObserveStoreCursor(foreground);
+            if (game != IntPtr.Zero && !foreground) return false;
+
+            var offset = window.Offset;
+            if (!SetCursorPos(x + offset.X, y + offset.Y)) return false;
             if (_storeCursorActive && _storeCursorRestore)
             {
                 _storeCursorMoved = true;
@@ -3842,25 +3841,17 @@ private static bool IsSpecialStackableStorageSafe(IItem item, StashPlan plan)
             return true;
         }
 
-        public static bool LeftClickRect(RectangleF rect)
+        public static bool LeftClickRect(RectangleF rect, IController hud)
         {
-            return ClickRect(rect, MouseLeftDown, MouseLeftUp);
+            return ClickRect(rect, MouseLeftDown, MouseLeftUp, hud);
         }
 
-        public static bool MoveToRect(RectangleF rect)
+        public static bool MoveToRect(RectangleF rect, IController hud)
         {
             if (rect.Width <= 0 || rect.Height <= 0) return false;
             int x = (int)Math.Round(rect.X + rect.Width * 0.5f);
             int y = (int)Math.Round(rect.Y + rect.Height * 0.5f);
-            return MoveOperationCursor(x, y);
-        }
-
-        public static bool MoveToBackpackRect(RectangleF rect, Point offset)
-        {
-            IntPtr game = FindWindow("D3 Main Window Class", null);
-            if (game == IntPtr.Zero || GetForegroundWindow() != game) return false;
-            return MoveOperationCursor(offset.X + (int)Math.Round(rect.Left + rect.Width * 0.5f),
-                offset.Y + (int)Math.Round(rect.Top + rect.Height * 0.5f));
+            return MoveOperationCursor(x, y, hud);
         }
 
         public static bool BackpackCursorAt(RectangleF rect, Point offset)
@@ -3871,7 +3862,7 @@ private static bool IsSpecialStackableStorageSafe(IItem item, StashPlan plan)
                 && Math.Abs(cursor.Y - (offset.Y + (int)Math.Round(rect.Top + rect.Height * 0.5f))) <= 2;
         }
 
-        public static bool RightClickRect(RectangleF rect)
+        public static bool RightClickRect(RectangleF rect, IController hud)
         {
             if (rect.Width <= 0 || rect.Height <= 0) return false;
 
@@ -3887,10 +3878,10 @@ private static bool IsSpecialStackableStorageSafe(IItem item, StashPlan plan)
                 return true;
             }
 
-            return ClickRect(rect, MouseRightDown, MouseRightUp);
+            return ClickRect(rect, MouseRightDown, MouseRightUp, hud);
         }
 
-        public static bool DragRectToPoint(RectangleF rect, int targetX, int targetY)
+        public static bool DragRectToPoint(RectangleF rect, int targetX, int targetY, IController hud)
         {
             if (rect.Width <= 0 || rect.Height <= 0) return false;
 
@@ -3908,7 +3899,7 @@ private static bool IsSpecialStackableStorageSafe(IItem item, StashPlan plan)
                 return true;
             }
 
-            if (!SetCursorPos(x, y)) return false;
+            if (!MoveOperationCursor(x, y, hud)) return false;
 
             var down = new INPUT[1];
             down[0].Type = InputMouse;
@@ -3918,9 +3909,13 @@ private static bool IsSpecialStackableStorageSafe(IItem item, StashPlan plan)
             up[0].Type = InputMouse;
             up[0].U.Mouse.Flags = MouseLeftUp;
 
-            if (SendInput(1, down, Marshal.SizeOf(typeof(INPUT))) != 1) return false;
-            if (!SetCursorPos(targetX, targetY)) return false;
-            return SendInput(1, up, Marshal.SizeOf(typeof(INPUT))) == 1;
+            int packetSize = Marshal.SizeOf(typeof(INPUT));
+            if (SendInput(1, down, packetSize) != 1) return false;
+            bool released;
+            bool moved;
+            try { moved = MoveOperationCursor(targetX, targetY, hud); }
+            finally { released = SendInput(1, up, packetSize) == 1; }
+            return moved && released;
         }
 
         private static IntPtr MakeLParam(int x, int y)
@@ -3950,13 +3945,9 @@ private static bool IsSpecialStackableStorageSafe(IItem item, StashPlan plan)
             return SendInput(2, input, Marshal.SizeOf(typeof(INPUT))) == 2;
         }
 
-        private static bool ClickRect(RectangleF rect, uint downFlag, uint upFlag)
+        private static bool ClickRect(RectangleF rect, uint downFlag, uint upFlag, IController hud)
         {
-            if (rect.Width <= 0 || rect.Height <= 0) return false;
-
-            int x = (int)Math.Round(rect.X + rect.Width * 0.5f);
-            int y = (int)Math.Round(rect.Y + rect.Height * 0.5f);
-            if (!MoveOperationCursor(x, y)) return false;
+            if (!MoveToRect(rect, hud)) return false;
 
             var input = new INPUT[2];
             input[0].Type = InputMouse;
