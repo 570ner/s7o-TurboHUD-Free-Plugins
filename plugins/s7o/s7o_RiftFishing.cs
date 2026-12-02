@@ -1262,7 +1262,7 @@ namespace Turbo.Plugins.s7o
             if (!GlobalInputReady())
                 return false;
 
-            bool clicked = FreeHudInput.LeftClickUi(element);
+            bool clicked = FreeHudInput.LeftClickUi(Hud, element);
             if (clicked)
                 MarkGlobalInput();
 
@@ -1926,7 +1926,7 @@ namespace Turbo.Plugins.s7o
 
                 if (!sameActor)
                 {
-                    if (!GlobalInputReady())
+                    if (!GlobalInputReady() || !FreeHudInput.MoveMouse(Hud, x, y))
                         return false;
 
                     _hoverActorAcdId = actor.AcdId;
@@ -1935,9 +1935,7 @@ namespace Turbo.Plugins.s7o
                     if (_actorHoverWatch != null)
                         _actorHoverWatch.Restart();
 
-                    // Move once, then wait briefly before clicking.
-                    if (FreeHudInput.MoveMouse(x, y))
-                        MarkGlobalInput();
+                    MarkGlobalInput();
 
                     return false;
                 }
@@ -1964,7 +1962,7 @@ namespace Turbo.Plugins.s7o
                 if (!GlobalInputReady())
                     return false;
 
-                bool clicked = FreeHudInput.LeftClickCurrent();
+                bool clicked = FreeHudInput.LeftClickCurrent(Hud);
                 if (clicked)
                 {
                     MarkGlobalInput();
@@ -2008,7 +2006,7 @@ namespace Turbo.Plugins.s7o
                 if (!GlobalInputReady())
                     return false;
 
-                bool clicked = FreeHudInput.LeftClick(x, y);
+                bool clicked = FreeHudInput.LeftClick(Hud, x, y);
                 if (clicked)
                     MarkGlobalInput();
 
@@ -2674,7 +2672,7 @@ namespace Turbo.Plugins.s7o
                         if (!GlobalInputReady())
                             return false;
 
-                        bool clicked = FreeHudInput.LeftClickCurrent();
+                        bool clicked = FreeHudInput.LeftClickCurrent(Hud);
                         if (clicked)
                         {
                             MarkGlobalInput();
@@ -2735,7 +2733,7 @@ namespace Turbo.Plugins.s7o
                 if (!GlobalInputReady())
                     return false;
 
-                bool moved = FreeHudInput.MoveMouse(candidate.X, candidate.Y);
+                bool moved = FreeHudInput.MoveMouse(Hud, candidate.X, candidate.Y);
                 if (moved)
                 {
                     MarkGlobalInput();
@@ -2806,7 +2804,7 @@ namespace Turbo.Plugins.s7o
                             if (!GlobalInputReady())
                                 return false;
 
-                            bool clicked = FreeHudInput.LeftClick(x, y);
+                            bool clicked = FreeHudInput.LeftClick(Hud, x, y);
                             if (clicked)
                                 MarkGlobalInput();
 
@@ -3220,10 +3218,12 @@ namespace Turbo.Plugins.s7o
 
         private bool IsMouseInside(RectangleF rect)
         {
-            int x, y;
-            if (!TryGetCursorPos(out x, out y))
+            var window = Hud?.Window;
+            if (window == null || !window.IsForeground)
                 return false;
 
+            int x = window.CursorX;
+            int y = window.CursorY;
             return x >= rect.Left && x <= rect.Right &&
                    y >= rect.Top && y <= rect.Bottom;
         }
@@ -3237,21 +3237,6 @@ namespace Turbo.Plugins.s7o
 
         [DllImport("user32.dll")]
         private static extern bool GetCursorPos(out POINT point);
-
-        private static bool TryGetCursorPos(out int x, out int y)
-        {
-            POINT p;
-            if (GetCursorPos(out p))
-            {
-                x = p.X;
-                y = p.Y;
-                return true;
-            }
-
-            x = 0;
-            y = 0;
-            return false;
-        }
 
         // ── Map list ──────────────────────────────────────────────────────
 
@@ -3334,12 +3319,7 @@ namespace Turbo.Plugins.s7o
 
             private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
             private const uint MOUSEEVENTF_LEFTUP = 0x0004;
-            private const uint MOUSEEVENTF_MOVE = 0x0001;
-            private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
             private const uint KEYEVENTF_KEYUP = 0x0002;
-
-            private const int SM_CXSCREEN = 0;
-            private const int SM_CYSCREEN = 1;
 
             private const ushort VK_ESCAPE = 0x1B;
 
@@ -3379,38 +3359,38 @@ namespace Turbo.Plugins.s7o
             }
 
             [DllImport("user32.dll")]
-            private static extern int GetSystemMetrics(int nIndex);
+            private static extern bool SetCursorPos(int x, int y);
 
             [DllImport("user32.dll", SetLastError = true)]
             private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
-            public static bool MoveMouse(int x, int y)
+            public static bool MoveMouse(IController hud, int x, int y)
             {
-                int sw = GetSystemMetrics(SM_CXSCREEN);
-                int sh = GetSystemMetrics(SM_CYSCREEN);
-
-                if (sw <= 0 || sh <= 0)
+                var window = hud?.Window;
+                if (window == null || !window.IsForeground)
                     return false;
 
-                if (x < 0) x = 0;
-                if (y < 0) y = 0;
-                if (x > sw - 1) x = sw - 1;
-                if (y > sh - 1) y = sh - 1;
+                var size = window.Size;
+                if (x < 0 || y < 0 || x >= size.Width || y >= size.Height)
+                    return false;
 
-                int ax = (int)Math.Round(x * 65535.0 / Math.Max(1, sw - 1));
-                int ay = (int)Math.Round(y * 65535.0 / Math.Max(1, sh - 1));
-
-                var input = new INPUT[1];
-                input[0].type = INPUT_MOUSE;
-                input[0].U.mi.dx = ax;
-                input[0].U.mi.dy = ay;
-                input[0].U.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-
-                return SendInput((uint)input.Length, input, Marshal.SizeOf(typeof(INPUT))) == (uint)input.Length;
+                var offset = window.Offset;
+                return SetCursorPos(x + offset.X, y + offset.Y);
             }
 
-            public static bool LeftClickCurrent()
+            public static bool LeftClickCurrent(IController hud)
             {
+                var window = hud?.Window;
+                if (window == null || !window.IsForeground || !GetCursorPos(out POINT cursor))
+                    return false;
+
+                var offset = window.Offset;
+                var size = window.Size;
+                long x = (long)cursor.X - offset.X;
+                long y = (long)cursor.Y - offset.Y;
+                if (x < 0 || y < 0 || x >= size.Width || y >= size.Height)
+                    return false;
+
                 var input = new INPUT[2];
                 input[0].type = INPUT_MOUSE;
                 input[0].U.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
@@ -3420,15 +3400,15 @@ namespace Turbo.Plugins.s7o
                 return SendInput((uint)input.Length, input, Marshal.SizeOf(typeof(INPUT))) == (uint)input.Length;
             }
 
-            public static bool LeftClick(int x, int y)
+            public static bool LeftClick(IController hud, int x, int y)
             {
-                if (!MoveMouse(x, y))
+                if (!MoveMouse(hud, x, y))
                     return false;
 
-                return LeftClickCurrent();
+                return LeftClickCurrent(hud);
             }
 
-            public static bool LeftClickUi(IUiElement element)
+            public static bool LeftClickUi(IController hud, IUiElement element)
             {
                 if (element == null) return false;
 
@@ -3436,7 +3416,7 @@ namespace Turbo.Plugins.s7o
                 int x = (int)Math.Round(r.Left + r.Width * 0.5f);
                 int y = (int)Math.Round(r.Top + r.Height * 0.5f);
 
-                return LeftClick(x, y);
+                return LeftClick(hud, x, y);
             }
 
             public static bool PressEscape()
