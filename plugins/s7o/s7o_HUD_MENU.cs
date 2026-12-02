@@ -512,10 +512,9 @@ namespace Turbo.Plugins.s7o
         private const float AutoLootIndicatorBaseSize = 17f;
 
         private const int SettingsVersion = 22;
-        private const string DefaultS7oVersion = "1.6.1";
+        private const string DefaultS7oVersion = "1.6.2";
 
-        // Default menu-dot placement target:
-        // lower-right skill-bar area on 1920x1080, away from chat and other overlays.
+        // Legacy launcher coordinates retained for settings written before DOT_AUTO.
         private const float DefaultDotBaseX = 1452f;
         private const float DefaultDotBaseY = 1018f;
         private const float DefaultDotBaseW = 1920f;
@@ -529,6 +528,7 @@ namespace Turbo.Plugins.s7o
         // Default menu hotkey. Can be changed from the in-game header button.
         public Key MenuHotkey = Key.F8;
         private string _s7oInstalledVersion = DefaultS7oVersion;
+        private readonly object _settingsWriteGate = new object();
 
         public string S7oInstalledVersion
         {
@@ -537,17 +537,64 @@ namespace Turbo.Plugins.s7o
 
         public bool TrySetS7oInstalledVersion(string version)
         {
-            Version parsed;
-            if (!Version.TryParse(version, out parsed))
+            if (!Version.TryParse(version, out Version parsed))
                 return false;
 
-            string previous = _s7oInstalledVersion;
-            _s7oInstalledVersion = parsed.ToString();
-            if (SaveSettings())
-                return true;
+            lock (_settingsWriteGate)
+            {
+                try
+                {
+                    WriteInstalledVersion(SettingsPath(), parsed.ToString());
+                    _s7oInstalledVersion = parsed.ToString();
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    LogDebug("Version save failed: " + ex.Message);
+                    return false;
+                }
+            }
+        }
 
-            _s7oInstalledVersion = previous;
-            return false;
+        private static void WriteInstalledVersion(string path, string version)
+        {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0 ||
+                (File.GetAttributes(Path.GetDirectoryName(Path.GetFullPath(path))) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("Cannot save the installed version through a linked settings file or directory.");
+
+            string text;
+            Encoding encoding;
+            using (var reader = new StreamReader(path, new UTF8Encoding(false), true))
+            {
+                text = reader.ReadToEnd();
+                encoding = reader.CurrentEncoding;
+            }
+
+            const string versionKey = @"(?im)^[ \t]*S7O_VERSION[ \t]*=[^\r\n]*";
+            string line = "S7O_VERSION=" + version;
+            string updated = System.Text.RegularExpressions.Regex.Replace(text, versionKey, line);
+            if (updated == text)
+            {
+                if (System.Text.RegularExpressions.Regex.IsMatch(text, versionKey))
+                    return;
+
+                string newline = text.Contains("\r\n") ? "\r\n" :
+                    text.IndexOf('\n') >= 0 ? "\n" : Environment.NewLine;
+                updated = text + (text.Length == 0 || text.EndsWith("\n", StringComparison.Ordinal) ? "" : newline) +
+                    line + newline;
+            }
+
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary, updated, encoding);
+                File.Replace(temporary, path, null);
+            }
+            finally
+            {
+                try { File.Delete(temporary); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+            }
         }
 
         private enum MenuPageTab
@@ -765,6 +812,8 @@ namespace Turbo.Plugins.s7o
 
         private RectangleF _windowRect = new RectangleF(430f, 100f, 980f, 770f);
         private RectangleF _dotRect = new RectangleF(DefaultDotBaseX, DefaultDotBaseY, 60f, 60f);
+        private bool _dotAuto = true;
+        private IUiElement _menuResourceOrb;
 
         private ManagerTab _activeTab = ManagerTab.All;
         private MenuPageTab _activePage = MenuPageTab.Main;
@@ -1758,6 +1807,12 @@ namespace Turbo.Plugins.s7o
 
             try { _chatEditLine = Hud.Render.RegisterUiElement("Root.NormalLayer.chatentry_dialog_backgroundScreen.chatentry_content.chat_editline", null, null); }
             catch { _chatEditLine = null; }
+            try
+            {
+                _menuResourceOrb = Hud.Render.RegisterUiElement(
+                    "Root.NormalLayer.game_dialog_backgroundScreenPC.game_progressBar_manaBall", null, null);
+            }
+            catch { _menuResourceOrb = null; }
 
             _visible = false;
             _editMode = false;
@@ -1765,7 +1820,6 @@ namespace Turbo.Plugins.s7o
             _tipsPlayerMarkerHotkeyCapture = false;
             _playerCoeHotkeyCapture = false; _playerBuffsHotkeyCapture = false;
             _playerCoeElementHotkeyCapture = false;
-            RelocateLegacyRightCenterDotIfNeeded();
 
             _menuKeyEvent = Hud.Input.CreateKeyEvent(true, MenuHotkey, false, false, false);
             _debugLogPath = DebugLogPath();
@@ -1930,9 +1984,20 @@ namespace Turbo.Plugins.s7o
                     float cx = newLeft + size * 0.5f;
                     float cy = newTop + size * 0.5f;
 
+                    if (_dotAuto)
+                    {
+                        var current = CurrentMenuButtonRect();
+                        if (Math.Abs(cx - (current.Left + current.Width * 0.5f)) < 1f &&
+                            Math.Abs(cy - (current.Top + current.Height * 0.5f)) < 1f)
+                            return;
+                        _dotAuto = false;
+                    }
+
                     _dotRect.X = cx - _dotRect.Width * 0.5f;
                     _dotRect.Y = cy - _dotRect.Height * 0.5f;
-                    ClampDotOnly();
+                    var clamped = CurrentMenuButtonRect();
+                    _dotRect.X = clamped.Left + (clamped.Width - _dotRect.Width) * 0.5f;
+                    _dotRect.Y = clamped.Top + (clamped.Height - _dotRect.Height) * 0.5f;
                     MarkLayoutDirty();
                 }
                 catch { }
@@ -6118,6 +6183,8 @@ namespace Turbo.Plugins.s7o
             if (_layoutDirty)
                 return BuildLayout();
 
+            // Resizing and native HUD visibility can change between menu layout rebuilds.
+            _layout.Dot = CurrentMenuButtonRect();
             return _layout;
         }
 
@@ -6125,12 +6192,42 @@ namespace Turbo.Plugins.s7o
         {
             float closedSize = ViClampF(_menuButtonClosedSize, 18f, 60f);
             float openSize = ViClampF(_menuButtonOpenSize, 18f, 70f);
-            float size = _visible ? openSize : closedSize;
+            var viewport = Hud?.Window?.Size ?? new SizeF(DefaultDotBaseW, DefaultDotBaseH);
+            RectangleF orb = RectangleF.Empty;
+            if (_dotAuto && _menuResourceOrb != null)
+            {
+                try { if (_menuResourceOrb.Visible) orb = _menuResourceOrb.Rectangle; }
+                catch { }
+            }
 
-            float cx = _dotRect.Left + _dotRect.Width * 0.5f;
-            float cy = _dotRect.Top + _dotRect.Height * 0.5f;
+            return ResolveMenuButtonRect(viewport, orb, _dotRect, _dotAuto,
+                _visible ? openSize : closedSize, Math.Max(closedSize, openSize));
+        }
 
-            return new RectangleF(cx - size * 0.5f, cy - size * 0.5f, size, size);
+        private static RectangleF ResolveMenuButtonRect(SizeF viewport, RectangleF orb, RectangleF saved,
+            bool automatic, float size, float maxSize)
+        {
+            const float margin = 2f;
+            float viewportLimit = Math.Min(viewport.Width, viewport.Height) - margin * 2f;
+            if (viewportLimit <= 0f)
+                return RectangleF.Empty;
+
+            size = Math.Min(size, viewportLimit);
+            float radius = Math.Min(maxSize, viewportLimit) * 0.5f;
+            float x = saved.Left + saved.Width * 0.5f;
+            float y = saved.Top + saved.Height * 0.5f;
+            if (automatic)
+            {
+                bool validOrb = orb.Width > 0f && orb.Height > 0f && orb.Left >= viewport.Width * 0.5f &&
+                    orb.Right <= viewport.Width && orb.Bottom >= viewport.Height * 0.75f && orb.Top < viewport.Height;
+                x = validOrb ? orb.Right + Math.Max(4f, viewport.Height * 0.008f) + radius
+                    : viewport.Width * 0.5f + viewport.Height * 0.5f;
+                y = viewport.Height - radius - margin;
+            }
+
+            x = ViClampF(x, radius + margin, viewport.Width - radius - margin);
+            y = ViClampF(y, radius + margin, viewport.Height - radius - margin);
+            return new RectangleF(x - size * 0.5f, y - size * 0.5f, size, size);
         }
 
         private MenuLayout BuildLayout()
@@ -20109,7 +20206,8 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 var lines = new List<string>();
                 lines.Add("# s7o HUD Manager settings");
                 lines.Add("SETTINGS_VERSION=" + SettingsVersion.ToString(CultureInfo.InvariantCulture));
-                lines.Add("S7O_VERSION=" + _s7oInstalledVersion);
+                int versionIndex = lines.Count;
+                lines.Add(string.Empty);
                 lines.Add("VISIBLE=False"); // start closed after HUD restart
                 lines.Add("SHOW_DOT=" + _showDot);
                 lines.Add("XP_TRACKER_ENABLED=" + _xpTrackerEnabled);
@@ -20126,6 +20224,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 lines.Add("TAB=" + _activeTab);
                 lines.Add("WINDOW=" + RectToString(_windowRect));
                 lines.Add("DOT=" + RectToString(_dotRect));
+                lines.Add("DOT_AUTO=" + _dotAuto);
                 lines.Add("VIS_MENU_BUTTON=" +
                     _showDot.ToString(CultureInfo.InvariantCulture) + "|" +
                     _visMenuButtonExpanded.ToString(CultureInfo.InvariantCulture) + "|" +
@@ -20443,7 +20542,11 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                         lines.Add("PLUGIN_ENABLED=" + kv.Key + "|" + kv.Value.ToString(CultureInfo.InvariantCulture));
                 }
 
-                File.WriteAllLines(path, lines.ToArray());
+                lock (_settingsWriteGate)
+                {
+                    lines[versionIndex] = "S7O_VERSION=" + _s7oInstalledVersion;
+                    File.WriteAllLines(path, lines.ToArray());
+                }
                 return true;
             }
             catch (Exception ex)
@@ -20645,6 +20748,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
         {
             bool settingsMigrationApplied = false;
             bool s7oVersionSettingFound = false;
+            bool? savedDotAuto = null;
             _loadedSettingsVersion = 0;
             _collapsedMacroSections.Clear();
             _favorites.Clear();
@@ -20733,6 +20837,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                             _windowRect.Height = 770f;
                     }
                     else if (key == "DOT") _dotRect = ParseRect(val, _dotRect);
+                    else if (key == "DOT_AUTO" && bool.TryParse(val, out bool dotAuto)) savedDotAuto = dotAuto;
                     else if (key == "VIS_MENU_BUTTON") ParseMenuButtonVisualLine(val);
                     else if (key == "AUTOGEM_EXPANDED") _autoGemExpanded = ParseBool(val, _autoGemExpanded);
                     else if (key == "AUTOGEM_SPEC_EXPANDED") _autoGemSpecificExpanded = ParseBool(val, _autoGemSpecificExpanded);
@@ -21527,6 +21632,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                     }
                 }
 
+                _dotAuto = savedDotAuto ?? IsLegacyDefaultMenuButton();
                 _activePage = NormalizeMenuPage(_activePage);
                 NormalizePluginsTabForEmptyFavorites();
 
@@ -22012,7 +22118,6 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
         private void ClampRectsToScreen()
         {
             ClampWindowOnly();
-            ClampDotOnly();
         }
 
         private void ClampWindowOnly()
@@ -22030,62 +22135,27 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             catch { }
         }
 
-        private void ClampDotOnly()
+        private bool IsLegacyDefaultMenuButton()
         {
-            try
-            {
-                float sw = Hud != null && Hud.Window != null ? Hud.Window.Size.Width : DefaultDotBaseW;
-                float sh = Hud != null && Hud.Window != null ? Hud.Window.Size.Height : DefaultDotBaseH;
-
-                _dotRect.Width = Math.Max(24f, _dotRect.Width);
-                _dotRect.Height = Math.Max(24f, _dotRect.Height);
-
-                if (_dotRect.X < 0f || _dotRect.Y < 0f)
-                    _dotRect = DefaultDotRect(sw, sh);
-
-                _dotRect.X = Math.Max(2f, Math.Min(_dotRect.X, sw - _dotRect.Width - 2f));
-                _dotRect.Y = Math.Max(2f, Math.Min(_dotRect.Y, sh - _dotRect.Height - 2f));
-            }
-            catch { }
+            var viewport = Hud?.Window?.Size ?? new SizeF(DefaultDotBaseW, DefaultDotBaseH);
+            float maxX = viewport.Width - Math.Max(24f, _dotRect.Width) - 2f;
+            float maxY = viewport.Height - Math.Max(24f, _dotRect.Height) - 2f;
+            float scaledX = viewport.Width * (DefaultDotBaseX / DefaultDotBaseW);
+            float scaledY = viewport.Height * (DefaultDotBaseY / DefaultDotBaseH);
+            return _dotRect.X < 0f || _dotRect.Y < 0f ||
+                IsMenuButtonAt(DefaultDotBaseX, DefaultDotBaseY) ||
+                IsMenuButtonAt(1470f, 1014f) ||
+                IsMenuButtonAt(Math.Max(2f, Math.Min(DefaultDotBaseX, maxX)),
+                    Math.Max(2f, Math.Min(DefaultDotBaseY, maxY))) ||
+                IsMenuButtonAt(Math.Max(2f, Math.Min(scaledX, maxX)),
+                    Math.Max(2f, Math.Min(scaledY, maxY))) ||
+                (_loadedSettingsVersion < SettingsVersion && _dotRect.X >= viewport.Width - 130f &&
+                    _dotRect.Y >= viewport.Height * 0.35f && _dotRect.Y <= viewport.Height * 0.65f);
         }
 
-        private RectangleF DefaultDotRect(float sw, float sh)
+        private bool IsMenuButtonAt(float x, float y)
         {
-            float x = DefaultDotBaseX;
-            float y = DefaultDotBaseY;
-
-            if (sw > 100f && sh > 100f)
-            {
-                x = sw * (DefaultDotBaseX / DefaultDotBaseW);
-                y = sh * (DefaultDotBaseY / DefaultDotBaseH);
-            }
-
-            return new RectangleF(x, y, _menuButtonClosedSize, _menuButtonClosedSize);
+            return Math.Abs(_dotRect.X - x) < 0.5f && Math.Abs(_dotRect.Y - y) < 0.5f;
         }
-
-        private void RelocateLegacyRightCenterDotIfNeeded()
-        {
-            if (_loadedSettingsVersion >= SettingsVersion) return;
-
-            try
-            {
-                float sw = Hud != null && Hud.Window != null ? Hud.Window.Size.Width : DefaultDotBaseW;
-                float sh = Hud != null && Hud.Window != null ? Hud.Window.Size.Height : DefaultDotBaseH;
-
-                bool looksLikePriorRightCenterDefault =
-                    _dotRect.X >= sw - 130f &&
-                    _dotRect.Y >= sh * 0.35f &&
-                    _dotRect.Y <= sh * 0.65f;
-
-                if (looksLikePriorRightCenterDefault)
-                {
-                    _dotRect = DefaultDotRect(sw, sh);
-                    _status = "MENU BUTTON RESET TO DEFAULT POSITION";
-                    MarkLayoutDirty();
-                }
-            }
-            catch { }
-        }
-
     }
 }
