@@ -97,15 +97,17 @@ namespace Turbo.Plugins.s7o
             return false;
         }
 
-        public static bool ClickRect(RectangleF rect, MouseButtons button)
+        public static bool ClickRect(RectangleF rect, MouseButtons button, int offsetX, int offsetY)
         {
             if (rect.Width <= 0 || rect.Height <= 0)
                 return false;
 
-            int x = (int)Math.Round(rect.X + rect.Width * 0.5f);
-            int y = (int)Math.Round(rect.Y + rect.Height * 0.5f);
+            long x = (long)Math.Round(rect.X + rect.Width * 0.5f) + offsetX;
+            long y = (long)Math.Round(rect.Y + rect.Height * 0.5f) + offsetY;
+            if (x < int.MinValue || x > int.MaxValue || y < int.MinValue || y > int.MaxValue)
+                return false;
 
-            if (!MouseMove(x, y))
+            if (!MouseMove((int)x, (int)y))
                 return false;
 
             if (!MouseDown(button))
@@ -1794,7 +1796,8 @@ namespace Turbo.Plugins.s7o
                 return false;
 
             ReleaseMouseButtons();
-            bool ok = s7o_MysticEnchantInput.ClickRect(r, MouseButtons.Left);
+            bool ok = s7o_MysticEnchantInput.ClickRect(
+                r, MouseButtons.Left, Hud.Window.Offset.X, Hud.Window.Offset.Y);
             if (VerboseDebugLogging)
                 DebugLog("CLICK " + label + " ok=" + ok);
 
@@ -1821,7 +1824,8 @@ namespace Turbo.Plugins.s7o
                 r.Height + 8.0f);
 
             ReleaseMouseButtons();
-            bool ok = s7o_MysticEnchantInput.ClickRect(clickRect, MouseButtons.Left);
+            bool ok = s7o_MysticEnchantInput.ClickRect(
+                clickRect, MouseButtons.Left, Hud.Window.Offset.X, Hud.Window.Offset.Y);
 
             if (VerboseDebugLogging)
                 DebugLog("CLICK choice index=" + choice.Index + " ok=" + ok + " rect=" + clickRect);
