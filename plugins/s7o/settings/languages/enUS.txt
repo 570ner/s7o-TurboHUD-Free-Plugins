@@ -3758,6 +3758,42 @@ overlay.party.chd=CHD
 
 overlay.party.cdr=CDR
 
+updates.title=s7o Updates
+updates.button.check=CHECK
+updates.button.update=UPDATE
+updates.button.wait=WAIT
+updates.button.force=FORCE
+updates.button.changelog=CHANGELOG
+updates.button.yes=YES
+updates.button.no=NO
+updates.status.checking=Checking GitHub for updates...
+updates.status.checking_force=Checking latest release for forced reinstall...
+updates.status.install_prompt=Install version v{0}? Confirm below.
+updates.status.force_prompt=Reinstall version v{0}? Confirm below.
+updates.status.force_cancelled=Forced update cancelled. Choose FORCE to try again.
+updates.status.available=Update v{0} is available.
+updates.status.current=Already on the latest version (v{0}).
+updates.status.downloading=Downloading version v{0}...
+updates.status.download_start_failed=Could not start the update download.
+updates.status.check_start_failed=Could not start the release check.
+updates.status.check_failed=Update check failed: {0}
+updates.status.unavailable=Updater unavailable.
+updates.status.saving_version=Release v{0} installed; existing INI files were preserved. Saving version...
+updates.status.install_failed=Update installation failed: {0}
+updates.status.cleanup_failed=Temporary archive cleanup failed: {0}
+updates.status.updated=Updated to v{0}. Restart TurboHUD to load the new files.
+updates.status.save_failed=Files were installed, but S7O_VERSION could not be saved: {0}
+updates.changelog.title=Latest release notes
+updates.changelog.title_version=Release notes - v{0}
+updates.changelog.loading=Loading release notes...
+updates.changelog.unavailable=Release notes are unavailable. Check for updates and try again.
+updates.changelog.empty=This release has no changelog.
+updates.changelog.close=CLOSE
+updates.changelog.previous=PREVIOUS
+updates.changelog.next=NEXT
+updates.changelog.page=Page {0}/{1}
+updates.changelog.truncated=Release notes truncated.
+
 overlay.party.rcr=RCR
 
 overlay.party.ad=AD

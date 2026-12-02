@@ -3758,6 +3758,42 @@ overlay.party.chd=CHD
 
 overlay.party.cdr=RDC
 
+updates.title=Mises à jour s7o
+updates.button.check=VÉRIFIER
+updates.button.update=METTRE À JOUR
+updates.button.wait=ATTENDRE
+updates.button.force=FORCER
+updates.button.changelog=NOTES
+updates.button.yes=OUI
+updates.button.no=NON
+updates.status.checking=Recherche des mises à jour sur GitHub...
+updates.status.checking_force=Recherche de la dernière version pour réinstallation forcée...
+updates.status.install_prompt=Installer la version v{0} ? Confirmez ci-dessous.
+updates.status.force_prompt=Réinstaller la version v{0} ? Confirmez ci-dessous.
+updates.status.force_cancelled=Mise à jour forcée annulée. Choisissez FORCER pour réessayer.
+updates.status.available=La mise à jour v{0} est disponible.
+updates.status.current=Vous utilisez déjà la dernière version (v{0}).
+updates.status.downloading=Téléchargement de la version v{0}...
+updates.status.download_start_failed=Impossible de démarrer le téléchargement de la mise à jour.
+updates.status.check_start_failed=Impossible de démarrer la vérification des versions.
+updates.status.check_failed=Échec de la vérification des mises à jour : {0}
+updates.status.unavailable=Programme de mise à jour indisponible.
+updates.status.saving_version=Version v{0} installée ; les fichiers INI existants ont été conservés. Enregistrement de la version...
+updates.status.install_failed=Échec de l’installation de la mise à jour : {0}
+updates.status.cleanup_failed=Échec de la suppression de l’archive temporaire : {0}
+updates.status.updated=Version v{0} installée. Redémarrez TurboHUD pour charger les fichiers.
+updates.status.save_failed=Fichiers installés, mais impossible d’enregistrer S7O_VERSION : {0}
+updates.changelog.title=Notes de la dernière version
+updates.changelog.title_version=Notes de version - v{0}
+updates.changelog.loading=Chargement des notes...
+updates.changelog.unavailable=Notes indisponibles. Vérifiez les mises à jour et réessayez.
+updates.changelog.empty=Cette version ne comporte aucune note.
+updates.changelog.close=FERMER
+updates.changelog.previous=PRÉCÉDENT
+updates.changelog.next=SUIVANT
+updates.changelog.page=Page {0}/{1}
+updates.changelog.truncated=Notes tronquées.
+
 overlay.party.rcr=RCR
 
 overlay.party.ad=AD

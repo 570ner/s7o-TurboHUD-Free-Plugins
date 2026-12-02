@@ -3758,6 +3758,42 @@ overlay.party.chd=CHD
 
 overlay.party.cdr=재감
 
+updates.title=s7o 업데이트
+updates.button.check=확인
+updates.button.update=업데이트
+updates.button.wait=대기
+updates.button.force=강제
+updates.button.changelog=변경 사항
+updates.button.yes=예
+updates.button.no=아니요
+updates.status.checking=GitHub에서 업데이트를 확인하는 중...
+updates.status.checking_force=강제 재설치를 위해 최신 버전을 확인하는 중...
+updates.status.install_prompt=v{0} 버전을 설치할까요? 아래에서 확인하세요.
+updates.status.force_prompt=v{0} 버전을 다시 설치할까요? 아래에서 확인하세요.
+updates.status.force_cancelled=강제 업데이트가 취소되었습니다. 다시 시도하려면 강제를 선택하세요.
+updates.status.available=v{0} 업데이트를 사용할 수 있습니다.
+updates.status.current=이미 최신 버전(v{0})입니다.
+updates.status.downloading=v{0} 버전을 다운로드하는 중...
+updates.status.download_start_failed=업데이트 다운로드를 시작할 수 없습니다.
+updates.status.check_start_failed=릴리스 확인을 시작할 수 없습니다.
+updates.status.check_failed=업데이트 확인 실패: {0}
+updates.status.unavailable=업데이트 기능을 사용할 수 없습니다.
+updates.status.saving_version=v{0} 설치 완료; 기존 INI 파일은 유지했습니다. 버전 저장 중...
+updates.status.install_failed=업데이트 설치 실패: {0}
+updates.status.cleanup_failed=임시 압축 파일 정리 실패: {0}
+updates.status.updated=v{0} 업데이트 완료. 파일을 불러오려면 TurboHUD를 다시 시작하세요.
+updates.status.save_failed=파일은 설치했지만 S7O_VERSION 저장 실패: {0}
+updates.changelog.title=최신 릴리스 변경 사항
+updates.changelog.title_version=v{0} 릴리스 변경 사항
+updates.changelog.loading=변경 사항을 불러오는 중...
+updates.changelog.unavailable=변경 사항을 사용할 수 없습니다. 업데이트를 확인한 후 다시 시도하세요.
+updates.changelog.empty=이 릴리스에는 변경 사항이 없습니다.
+updates.changelog.close=닫기
+updates.changelog.previous=이전
+updates.changelog.next=다음
+updates.changelog.page={0}/{1} 페이지
+updates.changelog.truncated=변경 사항이 일부 생략되었습니다.
+
 overlay.party.rcr=자감
 
 overlay.party.ad=AD

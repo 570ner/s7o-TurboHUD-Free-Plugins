@@ -3758,6 +3758,42 @@ overlay.party.chd=CHD
 
 overlay.party.cdr=КД
 
+updates.title=Обновления s7o
+updates.button.check=ПРОВЕРИТЬ
+updates.button.update=ОБНОВИТЬ
+updates.button.wait=ОЖИДАНИЕ
+updates.button.force=ПРИНУДИТЬ
+updates.button.changelog=ИЗМЕНЕНИЯ
+updates.button.yes=ДА
+updates.button.no=НЕТ
+updates.status.checking=Проверка обновлений на GitHub...
+updates.status.checking_force=Поиск последней версии для принудительной переустановки...
+updates.status.install_prompt=Установить версию v{0}? Подтвердите ниже.
+updates.status.force_prompt=Переустановить версию v{0}? Подтвердите ниже.
+updates.status.force_cancelled=Принудительное обновление отменено. Нажмите ПРИНУДИТЬ, чтобы повторить.
+updates.status.available=Доступно обновление v{0}.
+updates.status.current=Установлена последняя версия (v{0}).
+updates.status.downloading=Загрузка версии v{0}...
+updates.status.download_start_failed=Не удалось начать загрузку обновления.
+updates.status.check_start_failed=Не удалось начать проверку релиза.
+updates.status.check_failed=Ошибка проверки обновления: {0}
+updates.status.unavailable=Модуль обновления недоступен.
+updates.status.saving_version=Версия v{0} установлена; существующие INI-файлы сохранены. Сохранение версии...
+updates.status.install_failed=Не удалось установить обновление: {0}
+updates.status.cleanup_failed=Не удалось удалить временный архив: {0}
+updates.status.updated=Обновлено до v{0}. Перезапустите TurboHUD для загрузки файлов.
+updates.status.save_failed=Файлы установлены, но не удалось сохранить S7O_VERSION: {0}
+updates.changelog.title=Примечания к последнему выпуску
+updates.changelog.title_version=Примечания к версии v{0}
+updates.changelog.loading=Загрузка примечаний...
+updates.changelog.unavailable=Примечания недоступны. Проверьте обновления и повторите попытку.
+updates.changelog.empty=В этом выпуске нет описания изменений.
+updates.changelog.close=ЗАКРЫТЬ
+updates.changelog.previous=НАЗАД
+updates.changelog.next=ДАЛЕЕ
+updates.changelog.page=Страница {0}/{1}
+updates.changelog.truncated=Текст примечаний сокращён.
+
 overlay.party.rcr=ЗАТ
 
 overlay.party.ad=AD

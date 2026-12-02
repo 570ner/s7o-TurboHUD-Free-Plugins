@@ -3758,6 +3758,42 @@ overlay.party.chd=CHD
 
 overlay.party.cdr=RCO
 
+updates.title=Aktualizacje s7o
+updates.button.check=SPRAWDŹ
+updates.button.update=AKTUALIZUJ
+updates.button.wait=PROSZĘ CZEKAĆ
+updates.button.force=WYMUSZAJ
+updates.button.changelog=ZMIANY
+updates.button.yes=TAK
+updates.button.no=NIE
+updates.status.checking=Sprawdzanie aktualizacji w GitHub...
+updates.status.checking_force=Sprawdzanie najnowszej wersji do wymuszonej reinstalacji...
+updates.status.install_prompt=Zainstalować wersję v{0}? Potwierdź poniżej.
+updates.status.force_prompt=Zainstalować ponownie wersję v{0}? Potwierdź poniżej.
+updates.status.force_cancelled=Wymuszona aktualizacja anulowana. Wybierz WYMUSZAJ, aby spróbować ponownie.
+updates.status.available=Dostępna jest aktualizacja v{0}.
+updates.status.current=Masz już najnowszą wersję (v{0}).
+updates.status.downloading=Pobieranie wersji v{0}...
+updates.status.download_start_failed=Nie można rozpocząć pobierania aktualizacji.
+updates.status.check_start_failed=Nie można rozpocząć sprawdzania wersji.
+updates.status.check_failed=Nie udało się sprawdzić aktualizacji: {0}
+updates.status.unavailable=Aktualizator jest niedostępny.
+updates.status.saving_version=Zainstalowano v{0}; istniejące pliki INI zachowano. Zapisywanie wersji...
+updates.status.install_failed=Nie udało się zainstalować aktualizacji: {0}
+updates.status.cleanup_failed=Nie udało się usunąć archiwum tymczasowego: {0}
+updates.status.updated=Zaktualizowano do v{0}. Uruchom ponownie TurboHUD, aby wczytać pliki.
+updates.status.save_failed=Pliki zainstalowano, ale nie można zapisać S7O_VERSION: {0}
+updates.changelog.title=Informacje o najnowszym wydaniu
+updates.changelog.title_version=Informacje o wersji v{0}
+updates.changelog.loading=Wczytywanie informacji...
+updates.changelog.unavailable=Informacje niedostępne. Sprawdź aktualizacje i spróbuj ponownie.
+updates.changelog.empty=To wydanie nie zawiera informacji o zmianach.
+updates.changelog.close=ZAMKNIJ
+updates.changelog.previous=POPRZEDNIA
+updates.changelog.next=NASTĘPNA
+updates.changelog.page=Strona {0}/{1}
+updates.changelog.truncated=Informacje skrócono.
+
 overlay.party.rcr=RKO
 
 overlay.party.ad=AD

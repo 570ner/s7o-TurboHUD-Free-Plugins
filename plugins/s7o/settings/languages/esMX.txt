@@ -3758,6 +3758,42 @@ overlay.party.chd=CHD
 
 overlay.party.cdr=RCD
 
+updates.title=Actualizaciones de s7o
+updates.button.check=BUSCAR
+updates.button.update=ACTUALIZAR
+updates.button.wait=ESPERA
+updates.button.force=FORZAR
+updates.button.changelog=CAMBIOS
+updates.button.yes=SÍ
+updates.button.no=NO
+updates.status.checking=Buscando actualizaciones en GitHub...
+updates.status.checking_force=Buscando la versión más reciente para reinstalarla...
+updates.status.install_prompt=¿Instalar la versión v{0}? Confirma abajo.
+updates.status.force_prompt=¿Reinstalar la versión v{0}? Confirma abajo.
+updates.status.force_cancelled=Actualización forzada cancelada. Elige FORZAR para intentarlo de nuevo.
+updates.status.available=La actualización v{0} está disponible.
+updates.status.current=Ya tienes la versión más reciente (v{0}).
+updates.status.downloading=Descargando la versión v{0}...
+updates.status.download_start_failed=No se pudo iniciar la descarga de la actualización.
+updates.status.check_start_failed=No se pudo iniciar la búsqueda de versiones.
+updates.status.check_failed=Error al buscar actualizaciones: {0}
+updates.status.unavailable=Actualizador no disponible.
+updates.status.saving_version=Versión v{0} instalada; se conservaron los archivos INI existentes. Guardando versión...
+updates.status.install_failed=Error al instalar la actualización: {0}
+updates.status.cleanup_failed=Error al eliminar el archivo temporal: {0}
+updates.status.updated=Actualizado a v{0}. Reinicia TurboHUD para cargar los archivos.
+updates.status.save_failed=Archivos instalados, pero no se pudo guardar S7O_VERSION: {0}
+updates.changelog.title=Últimos cambios
+updates.changelog.title_version=Cambios de la versión v{0}
+updates.changelog.loading=Cargando cambios...
+updates.changelog.unavailable=Los cambios no están disponibles. Busca actualizaciones e inténtalo de nuevo.
+updates.changelog.empty=Esta versión no tiene cambios.
+updates.changelog.close=CERRAR
+updates.changelog.previous=ANTERIOR
+updates.changelog.next=SIGUIENTE
+updates.changelog.page=Página {0}/{1}
+updates.changelog.truncated=Notas abreviadas.
+
 overlay.party.rcr=RCR
 
 overlay.party.ad=AD

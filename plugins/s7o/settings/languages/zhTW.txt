@@ -3758,6 +3758,42 @@ overlay.party.chd=CHD
 
 overlay.party.cdr=冷卻
 
+updates.title=s7o 更新
+updates.button.check=檢查
+updates.button.update=更新
+updates.button.wait=請稍候
+updates.button.force=強制
+updates.button.changelog=更新記錄
+updates.button.yes=是
+updates.button.no=否
+updates.status.checking=正在 GitHub 檢查更新...
+updates.status.checking_force=正在檢查最新版本以強制重新安裝...
+updates.status.install_prompt=安裝版本 v{0}？請在下方確認。
+updates.status.force_prompt=重新安裝版本 v{0}？請在下方確認。
+updates.status.force_cancelled=已取消強制更新。選擇「強制」以重試。
+updates.status.available=有可用更新：v{0}。
+updates.status.current=目前已是最新版本 (v{0})。
+updates.status.downloading=正在下載版本 v{0}...
+updates.status.download_start_failed=無法開始下載更新。
+updates.status.check_start_failed=無法開始檢查發行版本。
+updates.status.check_failed=檢查更新失敗：{0}
+updates.status.unavailable=更新程式無法使用。
+updates.status.saving_version=已安裝版本 v{0}；現有 INI 檔案已保留。正在儲存版本...
+updates.status.install_failed=安裝更新失敗：{0}
+updates.status.cleanup_failed=清理暫存壓縮檔失敗：{0}
+updates.status.updated=已更新至 v{0}。請重新啟動 TurboHUD 以載入新檔案。
+updates.status.save_failed=檔案已安裝，但無法儲存 S7O_VERSION：{0}
+updates.changelog.title=最新版本更新記錄
+updates.changelog.title_version=v{0} 版本更新記錄
+updates.changelog.loading=正在載入更新記錄...
+updates.changelog.unavailable=更新記錄無法使用。請檢查更新後重試。
+updates.changelog.empty=此版本沒有更新記錄。
+updates.changelog.close=關閉
+updates.changelog.previous=上一頁
+updates.changelog.next=下一頁
+updates.changelog.page=第 {0}/{1} 頁
+updates.changelog.truncated=更新記錄已截斷。
+
 overlay.party.rcr=減耗
 
 overlay.party.ad=AD
