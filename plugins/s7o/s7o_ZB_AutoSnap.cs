@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 using SharpDX.DirectInput;
 using Turbo.Plugins.Default;
@@ -15,7 +16,7 @@ namespace Turbo.Plugins.s7o
         - Revalidates course-correction targets against the current cone and stacked-pack suppression before casting
         - Solves one native RadiusBottom ray across elite leaders first, then density after leaders are stacked
         - Uses native validity filters: illusion, knockback immunity, elite affixes, obstacles / elite walls
-        - Restores cursor after each spear; never synthesizes held Whirlwind input
+        - Restores the cursor before restoring any paused Whirlwind input
         - Consumes SPACE while Urshi conversation/gem UI is visible so synthetic handoff input cannot cast Spear
         - One physical Space edge triggers one spear; no retry queue or repeat casting
     */
@@ -31,12 +32,7 @@ namespace Turbo.Plugins.s7o
         private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 
         private const byte VK_SHIFT = 0x10;
-        private const uint KEYEVENTF_KEYUP_SIMPLE = 0x0002;
 
-        private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
-        private const uint MOUSEEVENTF_LEFTUP = 0x0004;
-        private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
-        private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
 
         // =========================
         // USER SETTINGS
@@ -77,6 +73,7 @@ namespace Turbo.Plugins.s7o
 
         // Keep held movement/channel input intact across the temporary spear cursor takeover.
         public bool RestoreCursorAfterSpear { get; set; } = true;
+        public bool PauseWhirlwindForSpear { get; set; } = true;
         public bool PreferNativeHitboxPullPlan { get; set; } = true;
 
         // Rare minions are never standalone priority by default, but may contribute to a local yellow-pack overlap.
@@ -92,11 +89,12 @@ namespace Turbo.Plugins.s7o
 
         public void SetHotkey(Key key)
         {
-            if (key == Key.Unknown)
+            // HUD Menu reapplies the saved binding during its startup refresh.
+            if (key == Key.Unknown || key == Hotkey)
                 return;
 
             Hotkey = key;
-            ResetTransientState(false);
+            ResetTransientState(false, "hotkey-change");
         }
 
         public Key GetHotkey()
@@ -123,7 +121,7 @@ namespace Turbo.Plugins.s7o
 
         public void ForceStopForDisable()
         {
-            ResetTransientState(false);
+            ResetTransientState(false, "disabled");
         }
 
         private static string FormatHotkeyLabel(Key key)
@@ -159,7 +157,7 @@ namespace Turbo.Plugins.s7o
         private bool _mapPullSelecting;
         private readonly Dictionary<uint,bool> _mapPullBlockedTargets=new Dictionary<uint,bool>();
         private IWorldCoordinate _pendingMapRayEnd;
-        private bool _pendingManualBlockedRay;
+        private bool _pendingManualAim;
 
         // Elite course correction is a small aim assist for near-miss spear casts.
         // It only corrects within the player's current spear direction, so it should not snap sideways.
@@ -256,6 +254,24 @@ namespace Turbo.Plugins.s7o
         private int _hotkeyReleasedEvent;
         private bool _castingNow;
 
+        private const int SpearRepeatStartMs = 180, SpearRepeatIntervalMs = 160;
+        private const int SpearRepeatRecheckMs = 45, WhirlwindStartupHandoffMs = 75;
+        private long _spearHeldSinceMs = -1, _nextSpearRepeatMs;
+        private int _lastSpearInputTick = -1, _lastSpearRepeatTick = -1;
+        private bool _pendingSpearRepeat, _waitingOnWhirlwindStart;
+        private IMonster _repeatPlanMarker;
+        private float _repeatPlanSafetyDistance;
+        private readonly Dictionary<uint, HeldSpearElite> _heldSpearElites = new Dictionary<uint, HeldSpearElite>();
+        private readonly List<IMonster> _spearRayElites = new List<IMonster>(8);
+
+        private sealed class HeldSpearElite
+        {
+            public int Attempts, Tick;
+            public long ReviewAtMs;
+            public float StartX, StartY, DirectionX, DirectionY, StartedDistance;
+            public bool Protected;
+        }
+
         private enum CastPhase
         {
             Idle,
@@ -274,9 +290,17 @@ namespace Turbo.Plugins.s7o
         private float _savedCursorX;
         private float _savedCursorY;
         private bool _cursorRestorePending;
-        private byte _syntheticKeyDown;
-        private uint _syntheticMouseUpFlag;
-        private bool _syntheticShiftOwned;
+        private const string SpearInputOwner = "s7o_ZB_AutoSnap";
+        private int _spearInputCode, _syntheticSpearCode, _syntheticStandstillCode;
+        private float _spearClickX, _spearClickY;
+        private int _spearRetryAimTick = -1;
+        private bool _whirlwindResumePending, _checkAreaWhirlwindResume;
+        private uint _pausedWhirlwindWorldId;
+        private readonly List<IUiElement> _spearClickUi = new List<IUiElement>();
+        private s7o_HUD_MENU _spearHudMenu;
+        private WhirlwindInputHook _whirlwindHook, _pausedWhirlwind;
+        private int _nextWhirlwindBindingCheck;
+        private bool _whirlwindResumeHoverSafe;
 
         private ActionKey _spearKey = ActionKey.Unknown;
         private int _lastObservedGameTick = -1;
@@ -360,6 +384,7 @@ namespace Turbo.Plugins.s7o
             public int Tier;
             public int PackGroup;
             public float Progression;
+            public bool Fresh;
         }
 
         private struct PullPlan
@@ -370,6 +395,7 @@ namespace Turbo.Plugins.s7o
             public float SafetyDistance;
             public int PackHits;
             public int LeaderHits;
+            public int FreshLeaderHits;
             public int MinionHits;
             public int HighTrashHits;
             public int TrashHits;
@@ -417,7 +443,9 @@ namespace Turbo.Plugins.s7o
             RegisterTextInputBlocker("Root.NormalLayer.equipmentManager_mainPage");
             RegisterTextInputBlocker("Root.TopLayer.confirmation.subdlg");
             RegisterTextInputBlocker("Root.TopLayer.BattleNetSocialDialogs_main.LayoutRoot.DialogWriteNote.DialogWriteNoteTitle");
-            ResolveSpearKey();
+            RegisterSpearClickUi();
+            _spearHudMenu = Hud.GetPlugin<s7o_HUD_MENU>();
+            AppDomain.CurrentDomain.ProcessExit += (_, __) => StopWhirlwindHook();
 
             _circleGreen = new GroundCircleDecorator(Hud)
             {
@@ -457,7 +485,7 @@ namespace Turbo.Plugins.s7o
         public void OnKeyEvent(IKeyEvent keyEvent)
         {
             if (!Enabled || keyEvent == null || keyEvent.Key != Hotkey) return;
-            if (_syntheticKeyDown != 0 && (int)KeyToWinKeys(Hotkey) == _syntheticKeyDown) return;
+            if (_syntheticSpearCode != 0 && (int)KeyToWinKeys(Hotkey) == _syntheticSpearCode) return;
             if (keyEvent.IsPressed)
                 System.Threading.Interlocked.Exchange(ref _hotkeyPressedEvent, 1);
             else
@@ -467,12 +495,21 @@ namespace Turbo.Plugins.s7o
 
         public void OnNewArea(bool newGame, ISnoArea area)
         {
-            ResetTransientState(true);
+            // Release owned inputs now. Recheck the existing Whirlwind hold on the next scene snapshot.
+            bool checkResume = !newGame && _pausedWhirlwind != null && _pausedWhirlwindWorldId != 0;
+            ResetTransientState(true, newGame ? "new-game" : "area-change", checkResume);
         }
 
         public void AfterCollect()
         {
-            if (!Enabled || Hud == null) return;
+            if (Hud == null) return;
+            if (!Enabled)
+            {
+                StopSpearHold("disabled");
+                ClearPendingCastOnly(false);
+                StopWhirlwindHook();
+                return;
+            }
 
             int tick = 0;
             try
@@ -481,27 +518,44 @@ namespace Turbo.Plugins.s7o
                 long nowMs = Hud.Game.CurrentRealTimeMilliseconds;
 
                 if (_lastObservedGameTick >= 0 && tick < _lastObservedGameTick)
-                    ResetTransientState(false);
+                    ResetTransientState(false, "tick-reset");
                 _lastObservedGameTick = tick;
 
                 bool hotkeyDown = IsHotkeyPhysicallyDownNative();
                 bool eventPress = System.Threading.Interlocked.Exchange(ref _hotkeyPressedEvent, 0) != 0;
                 bool eventRelease = System.Threading.Interlocked.Exchange(ref _hotkeyReleasedEvent, 0) != 0;
 
-                if (!CanRun())
+                string runBlock = GetSpearRunBlock();
+                if (runBlock != null)
                 {
                     // If the key is held while the plugin cannot run, consume that hold.
                     // It must not fire later when CanRun() becomes true.
                     _hotkeyDownLatched = hotkeyDown;
-                    ClearPendingCastOnly();
+                    StopSpearHold(runBlock);
+                    ClearPendingCastOnly(false);
+                    if (!Hud.Window.IsForeground || !Hud.Game.IsInGame) StopWhirlwindHook();
                     ClearEliteCourseCorrectionCache();
                     return;
                 }
 
+                if (s7o_InputReleaseArbiter.HasPendingRelease) s7o_InputReleaseArbiter.RetryPending(Environment.TickCount);
+                UpdateWhirlwindHook();
+                if (_spearHeldSinceMs >= 0 && (!hotkeyDown || eventRelease))
+                    StopSpearHold("released");
+                if (_spearHeldSinceMs >= 0 && _pausedWhirlwind != null && !_pausedWhirlwind.RefreshPause())
+                    StopSpearHold("ww-watchdog");
+                if (_pendingSpearRepeat && _castPhase != CastPhase.InputHold && _spearHeldSinceMs < 0)
+                    ClearPendingCastOnly();
+
                 if (_castPhase != CastPhase.Idle && _castStartedMs > 0
                     && nowMs - _castStartedMs > 750)
+                {
+                    StopSpearHold("cast-watchdog");
                     ClearPendingCastOnly();
+                }
                 ProcessPendingCast(tick, nowMs);
+                if (_castPhase == CastPhase.Idle && _spearHeldSinceMs < 0)
+                    FinishWhirlwindPause(true);
                 if (PreferNativeHitboxPullPlan)
                     ClearEliteCourseCorrectionCache();
                 else
@@ -510,13 +564,35 @@ namespace Turbo.Plugins.s7o
                 PruneUnsafeImpactSamples(tick);
 
                 // Consume fast down/up events on the next collect, but never defer a press
-                // while another cast is active. There is no retry or pending-press queue.
+                // while another cast is active. A repeat requires a continuing physical hold.
                 if (!hotkeyDown || (eventRelease && eventPress)) _hotkeyDownLatched = false;
                 if ((eventPress || hotkeyDown) && !_hotkeyDownLatched)
                 {
                     _hotkeyDownLatched = hotkeyDown;
                     if (_castPhase == CastPhase.Idle && !_castingNow)
-                        StartOneCast(tick, nowMs);
+                    {
+                        if (hotkeyDown)
+                        {
+                            _spearHeldSinceMs = nowMs;
+                            _nextSpearRepeatMs = nowMs + SpearRepeatStartMs;
+                        }
+                        StartOneCast(tick, nowMs, false);
+                    }
+                    return;
+                }
+
+                if (_spearHeldSinceMs >= 0 && _castPhase == CastPhase.Idle
+                    && !Hud.Game.IsPaused && !s7o_InputReleaseArbiter.HasPendingRelease
+                    && RepeatSpearReady(tick, nowMs, _lastSpearInputTick, _lastSpearRepeatTick, _nextSpearRepeatMs))
+                {
+                    _lastSpearRepeatTick = tick;
+                    // A veto earns a short recheck. Only an actual input earns the full interval.
+                    _nextSpearRepeatMs = nowMs + SpearRepeatRecheckMs;
+                    if (_pausedWhirlwind == null && _spearKey != ActionKey.Unknown
+                        && WhirlwindInputHook.IsUsableBinding(_spearInputCode))
+                        TryPauseWhirlwind();
+                    UpdateHeldSpearElites(tick);
+                    StartOneCast(tick, nowMs, true);
                 }
             }
             catch
@@ -526,7 +602,19 @@ namespace Turbo.Plugins.s7o
         }
 
 
-        private void StartOneCast(int tick, long nowMs)
+        private static bool RepeatSpearReady(int tick, long nowMs, int inputTick, int repeatTick, long dueMs)
+        {
+            return tick != inputTick && tick != repeatTick && nowMs >= dueMs;
+        }
+
+        private void StopSpearHold(string reason)
+        {
+            _spearHeldSinceMs = -1;
+            _lastSpearRepeatTick = -1;
+            _heldSpearElites.Clear();
+        }
+
+        private void StartOneCast(int tick, long nowMs, bool repeat)
         {
             if (_castingNow || _castPhase != CastPhase.Idle)
                 return;
@@ -535,17 +623,23 @@ namespace Turbo.Plugins.s7o
 
             try
             {
-                ResolveSpearKey();
+                var skill = FindSpearSkill();
+                _spearKey = skill?.Key ?? ActionKey.Unknown;
 
-                if (_spearKey == ActionKey.Unknown)
+                _spearInputCode = ResolveActionBinding(_spearKey);
+                if (!WhirlwindInputHook.IsUsableBinding(_spearInputCode)
+                    || _spearInputCode == (int)KeyToWinKeys(Hotkey))
+                {
                     return;
+                }
 
                 var me = Hud.Game.Me;
-                if (me == null)
+                if (me == null || !CheckSpearReadiness(skill, nowMs))
                     return;
 
                 _mapPullBlockedTargets.Clear();
                 _mapPullSelecting = true;
+                _pendingSpearRepeat = repeat;
                 float aimX;
                 float aimY;
                 IWorldCoordinate markerWorld;
@@ -553,18 +647,43 @@ namespace Turbo.Plugins.s7o
 
                 float cursorX = Hud.Window.CursorX;
                 float cursorY = Hud.Window.CursorY;
+                bool unsafeSource = SpearUsesMouse
+                    && (!IsSafeSpearClick(cursorX, cursorY, false) || !IsSpearWorldHoverSafe());
 
-                ComputeAimNearCursor(
-                    me.FloorCoordinate,
-                    cursorX,
-                    cursorY,
-                    out aimX,
-                    out aimY,
-                    out markerWorld,
-                    out failed);
+                if (unsafeSource)
+                {
+                    // Keep the user's direction when their pointer is over an interactive element.
+                    aimX = cursorX;
+                    aimY = cursorY;
+                    markerWorld = GetScreenWorld(cursorX, cursorY);
+                    if (markerWorld == null) return;
+                    _nativePullPlanUsed = false;
+                    _repeatPlanMarker = null;
+                    failed = true;
+                }
+                else if (repeat)
+                {
+                    var cursorWorld = GetScreenWorld(cursorX, cursorY);
+                    _repeatPlanSafetyDistance = 0f;
+                    _nativePullPlanUsed = TryNativeHitboxPullPlan(me.FloorCoordinate, cursorWorld,
+                        cursorX, cursorY, out aimX, out aimY, out markerWorld, true);
+                    failed = !_nativePullPlanUsed;
+                    if (failed)
+                    {
+                        // Continue with the actual cursor ray when no automatic lane qualifies.
+                        _repeatPlanMarker = null;
+                        if (cursorWorld == null) return;
+                        aimX = cursorX;
+                        aimY = cursorY;
+                        markerWorld = cursorWorld;
+                    }
+                }
+                else
+                    ComputeAimNearCursor(me.FloorCoordinate, cursorX, cursorY,
+                        out aimX, out aimY, out markerWorld, out failed);
 
                 uint courseCorrectTargetAcdId = 0;
-                if (!_nativePullPlanUsed)
+                if (!unsafeSource && !repeat && !_nativePullPlanUsed)
                 {
                     TryApplyEliteCourseCorrection(
                         me.FloorCoordinate,
@@ -579,15 +698,16 @@ namespace Turbo.Plugins.s7o
                 }
 
                 IWorldCoordinate finalMarkerWorld = markerWorld ?? GetScreenWorld(aimX, aimY) ?? me.FloorCoordinate;
-                uint finalMarkerTargetAcdId = courseCorrectTargetAcdId != 0
-                    ? courseCorrectTargetAcdId
+                uint finalMarkerTargetAcdId = unsafeSource ? 0 : repeat ? (_repeatPlanMarker?.AcdId ?? 0)
+                    : courseCorrectTargetAcdId != 0 ? courseCorrectTargetAcdId
                     : FindMarkerTargetAcdId(finalMarkerWorld, aimX, aimY, failed);
 
                 // A farther known elite may determine the direction, not the actual hit range.
                 float farAimX, farAimY;
                 IWorldCoordinate farEliteWorld;
                 uint farEliteId;
-                if (TryFarEliteAim(me.FloorCoordinate, cursorX, cursorY,
+                if (!unsafeSource && !repeat && !_nativePullPlanUsed && finalMarkerTargetAcdId == 0
+                    && TryFarEliteAim(me.FloorCoordinate, cursorX, cursorY,
                     out farAimX, out farAimY, out farEliteWorld, out farEliteId))
                 {
                     aimX = farAimX;
@@ -609,31 +729,42 @@ namespace Turbo.Plugins.s7o
                     failed = true;
                 }
                 var mapRayEnd = MapPullRayEnd(me.FloorCoordinate, aimX, aimY, finalMarkerWorld);
-                _pendingManualBlockedRay = false;
-                if (SpearPullRayBlocked(me.FloorCoordinate, mapRayEnd))
+                _pendingManualAim = unsafeSource || (finalMarkerTargetAcdId == 0
+                    && MatchesSpearPoint(aimX, aimY, cursorX, cursorY));
+                if (!_pendingManualAim && SpearPullRayBlocked(me.FloorCoordinate, mapRayEnd))
                 {
-                    uint blockedTarget = finalMarkerTargetAcdId;
-                    if (TryMapReachablePullFallback(me.FloorCoordinate, cursorX, cursorY,
+                    if (!repeat && TryMapReachablePullFallback(me.FloorCoordinate, cursorX, cursorY,
                         out aimX, out aimY, out finalMarkerWorld, out finalMarkerTargetAcdId))
                     {
                         mapRayEnd = MapPullRayEnd(me.FloorCoordinate, aimX, aimY, finalMarkerWorld);
                         failed = false;
                     }
-                    else if (blockedTarget != 0)
-                        return; // Never intentionally fire toward a known blocked actor.
                     else
                     {
-                        // No selected target: preserve the player's manual spear direction.
-                        _pendingManualBlockedRay = true;
+                        // A wall vetoes the automatic lane. The held hotkey can still aim manually.
+                        var cursorWorld = GetScreenWorld(cursorX, cursorY);
+                        if (cursorWorld == null) return;
+                        _pendingManualAim = true;
                         aimX = cursorX;
                         aimY = cursorY;
-                        finalMarkerWorld = GetScreenWorld(cursorX, cursorY) ?? me.FloorCoordinate;
+                        finalMarkerWorld = cursorWorld;
                         finalMarkerTargetAcdId = 0;
-                        mapRayEnd = MapPullRayEnd(me.FloorCoordinate, aimX, aimY, finalMarkerWorld);
+                        mapRayEnd = MapPullRayEnd(me.FloorCoordinate, aimX, aimY, cursorWorld);
                         failed = true;
                     }
                 }
+                if (_pendingManualAim)
+                {
+                    _repeatPlanMarker = null;
+                    _nativePullPlanUsed = false;
+                }
                 if (!IsSpearAimInWindow(aimX, aimY)) return;
+                if (SpearUsesMouse && !TryMoveSpearClickInward(me.FloorCoordinate, ref mapRayEnd, ref aimX, ref aimY, unsafeSource))
+                {
+                    return;
+                }
+                _spearClickX = aimX;
+                _spearClickY = aimY;
                 _pendingMapRayEnd=mapRayEnd;
                 _castStartedMs = nowMs;
                 _savedCursorX = cursorX;
@@ -644,8 +775,14 @@ namespace Turbo.Plugins.s7o
                 // A manual shot never moves the cursor. A snapped shot owns only its
                 // brief reposition, then restores immediately after releasing Spear.
                 bool needsSnap = Dist(aimX, aimY, cursorX, cursorY) > 0.5f;
-                if (needsSnap && !SafeMouseMove(aimX, aimY)) return;
+                TryPauseWhirlwind();
+                if (needsSnap && !SafeMouseMove(aimX, aimY))
+                {
+                    ClearPendingCastOnly();
+                    return;
+                }
                 _cursorRestorePending = needsSnap;
+                if (unsafeSource) _spearRetryAimTick = tick;
 
                 _castPhase = CastPhase.CursorSettle;
                 _castPhaseDeadlineMs = nowMs + (needsSnap ? ClampInt(SpearPreCastSettleMs, 0, 35) : 0);
@@ -659,7 +796,11 @@ namespace Turbo.Plugins.s7o
             {
                 _mapPullSelecting = false;
                 if (_castPhase == CastPhase.Idle)
+                {
                     _castingNow = false;
+                    _pendingSpearRepeat = false;
+                    _repeatPlanMarker = null;
+                }
             }
         }
 
@@ -673,12 +814,8 @@ namespace Turbo.Plugins.s7o
 
             if (_castPhase == CastPhase.CursorSettle)
             {
-                if ((_spearKey == ActionKey.LeftSkill || _spearKey == ActionKey.RightSkill)
-                    && AllowAutoShiftFallback
-                    && !IsVirtualKeyDown(VK_SHIFT))
+                if (SpearUsesMouse && AllowAutoShiftFallback && TryOwnSpearStandstill())
                 {
-                    keybd_event(VK_SHIFT, 0, 0, UIntPtr.Zero);
-                    _syntheticShiftOwned = true;
                     _castPhase = CastPhase.ShiftSettle;
                     _castPhaseDeadlineMs = nowMs + ClampInt(ShiftPreHoldMs, 0, 25);
                     if (nowMs < _castPhaseDeadlineMs)
@@ -701,43 +838,73 @@ namespace Turbo.Plugins.s7o
 
         private void BeginPendingSpearInput(int tick, long nowMs)
         {
+            if (!Hud.Window.IsForeground)
+            {
+                ClearPendingCastOnly();
+                return;
+            }
+            SpearClickCheck check = CheckSpearClick(tick, out float cursorX, out float cursorY);
+            if (check == SpearClickCheck.Wait) return;
+            if (check == SpearClickCheck.Veto)
+            {
+                ClearPendingCastOnly();
+                return;
+            }
+            var skill = FindSpearSkill();
+            if (skill?.Key != _spearKey || !CheckSpearReadiness(skill, nowMs))
+            {
+                ClearPendingCastOnly();
+                return;
+            }
+            if (WaitForWhirlwindStartupExit(nowMs, Hud.Game.Me.Animation)) return;
+            // Check the actual rounded cursor ray, including actors beyond the click point.
+            bool observeHold = _spearHeldSinceMs >= 0 && IsHotkeyPhysicallyDownNative();
+            if (_pendingSpearRepeat && (!observeHold || Hud.Game.IsPaused
+                || s7o_InputReleaseArbiter.HasPendingRelease))
+            {
+                ClearPendingCastOnly();
+                return;
+            }
+            if (observeHold && !CheckHeldSpearRay(nowMs, GetScreenWorld(cursorX, cursorY)))
+            {
+                if (_pendingSpearRepeat)
+                {
+                    ClearPendingCastOnly();
+                    return;
+                }
+
+                // Keep the single cast when its ray cannot be sampled, then require a fresh press.
+                StopSpearHold("first-ray-unavailable");
+                observeHold = false;
+            }
             // Recheck immediately before synthetic DOWN; release only our owned transaction.
-            string mapState = _pendingManualBlockedRay ? null
+            string mapState = _pendingManualAim ? null
                 : MapPullCorridorState(Hud.Game.Me.FloorCoordinate, _pendingMapRayEnd, MapPullClearance);
             if (mapState == "BlockedCandidate") {
                 MapPullFeedback("blocked-before-cast",_pendingMarkerTargetAcdId,_pendingMapRayEnd);
-                CompletePendingCast(tick,nowMs);return;
+                ClearPendingCastOnly();
+                return;
             }
             MapPullFeedback("pull-"+(mapState??"native"),_pendingMarkerTargetAcdId,_pendingMapRayEnd);
-            bool inputStarted = false;
-
-            switch (_spearKey)
+            if (!Hud.Window.IsForeground || (_pendingSpearRepeat
+                && (Volatile.Read(ref _hotkeyReleasedEvent) != 0 || !IsHotkeyPhysicallyDownNative())))
             {
-                case ActionKey.Skill1:
-                    inputStarted = PressSyntheticKeyboardKey((byte)Keys.D1);
-                    break;
-                case ActionKey.Skill2:
-                    inputStarted = PressSyntheticKeyboardKey((byte)Keys.D2);
-                    break;
-                case ActionKey.Skill3:
-                    inputStarted = PressSyntheticKeyboardKey((byte)Keys.D3);
-                    break;
-                case ActionKey.Skill4:
-                    inputStarted = PressSyntheticKeyboardKey((byte)Keys.D4);
-                    break;
-                case ActionKey.LeftSkill:
-                    inputStarted = PressSyntheticMouse(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP);
-                    break;
-                case ActionKey.RightSkill:
-                    inputStarted = PressSyntheticMouse(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP);
-                    break;
+                ClearPendingCastOnly();
+                return;
             }
+            bool inputStarted = !WhirlwindInputHook.IsBindingDown(_spearInputCode)
+                && SendOwnedSpearInput(_spearInputCode, true);
+            if (inputStarted) _syntheticSpearCode = _spearInputCode;
 
             if (!inputStarted)
             {
                 ClearPendingCastOnly();
                 return;
             }
+            _lastSpearInputTick = tick;
+            if (_spearHeldSinceMs >= 0) _nextSpearRepeatMs = Math.Max(
+                _nextSpearRepeatMs, nowMs + SpearRepeatIntervalMs);
+            if (observeHold) RememberHeldSpearElites(tick, nowMs);
 
             BeginSpearImpactProbe(tick, Hud.Game.Me.FloorCoordinate, _pendingMarkerWorld, _pendingMarkerTargetAcdId);
 
@@ -754,62 +921,43 @@ namespace Turbo.Plugins.s7o
             _castPhaseDeadlineMs = nowMs + ClampInt(SpearInputHoldMs, 20, 90);
         }
 
-        private bool PressSyntheticKeyboardKey(byte virtualKey)
+        private bool TryOwnSpearStandstill()
         {
-            try
-            {
-                keybd_event(virtualKey, 0, 0, UIntPtr.Zero);
-                _syntheticKeyDown = virtualKey;
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
+            int code = Hud.GetPlugin<s7o_AutoSkill>()?.ForceStandstillVirtualKey ?? VK_SHIFT;
+            if (code == _spearInputCode || WhirlwindInputHook.IsMouseBinding(code)
+                || !WhirlwindInputHook.IsUsableBinding(code) || WhirlwindInputHook.IsBindingDown(code)
+                || !SendOwnedSpearInput(code, true)) return false;
+            _syntheticStandstillCode = code;
+            return true;
         }
 
-        private bool PressSyntheticMouse(uint downFlag, uint upFlag)
+        private static bool SendOwnedSpearInput(int code, bool down)
         {
-            try
-            {
-                mouse_event(downFlag, 0, 0, 0, UIntPtr.Zero);
-                _syntheticMouseUpFlag = upFlag;
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
+            int identity = WhirlwindInputHook.IsMouseBinding(code) ? 0x10000 + code : code;
+            Func<bool> emit = () => WhirlwindInputHook.SendGameInput(code, down);
+            return down ? s7o_InputReleaseArbiter.Down(SpearInputOwner, identity, emit)
+                : s7o_InputReleaseArbiter.Up(SpearInputOwner, identity, emit);
         }
 
         private void CompletePendingCast(int tick, long nowMs)
         {
             ReleaseSyntheticInput();
             RestoreOwnedCursor();
+            FinishWhirlwindPause(true);
             ClearPendingCastState();
         }
 
         private void ReleaseSyntheticInput()
         {
-            if (_syntheticKeyDown != 0)
+            if (_syntheticSpearCode != 0)
             {
-                try { keybd_event(_syntheticKeyDown, 0, KEYEVENTF_KEYUP_SIMPLE, UIntPtr.Zero); }
-                catch { }
-                _syntheticKeyDown = 0;
+                SendOwnedSpearInput(_syntheticSpearCode, false);
+                _syntheticSpearCode = 0;
             }
-
-            if (_syntheticMouseUpFlag != 0)
+            if (_syntheticStandstillCode != 0)
             {
-                try { mouse_event(_syntheticMouseUpFlag, 0, 0, 0, UIntPtr.Zero); }
-                catch { }
-                _syntheticMouseUpFlag = 0;
-            }
-
-            if (_syntheticShiftOwned)
-            {
-                try { keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP_SIMPLE, UIntPtr.Zero); }
-                catch { }
-                _syntheticShiftOwned = false;
+                SendOwnedSpearInput(_syntheticStandstillCode, false);
+                _syntheticStandstillCode = 0;
             }
         }
 
@@ -899,6 +1047,13 @@ namespace Turbo.Plugins.s7o
             }
         }
 
+        private float GetSpearPlanReach()
+        {
+            float range = ClampFloat(Math.Max(ForwardEliteScanMaxYards,
+                Math.Max(ForwardEliteCommittedMaxYards, LinearTrashMaxYards)), 30f, PullPlanMaximumReachYards);
+            return MaxPlayerDistanceYards > 0f ? Math.Min(range, MaxPlayerDistanceYards) : range;
+        }
+
         private bool TryNativeHitboxPullPlan(
             IWorldCoordinate mePos,
             IWorldCoordinate cursorWorld,
@@ -906,11 +1061,12 @@ namespace Turbo.Plugins.s7o
             float cursorY,
             out float aimX,
             out float aimY,
-            out IWorldCoordinate markerWorld)
+            out IWorldCoordinate markerWorld, bool repeat = false)
         {
             aimX = cursorX;
             aimY = cursorY;
             markerWorld = cursorWorld;
+            if (repeat) _repeatPlanMarker = null;
 
             if (mePos == null || cursorWorld == null || Hud?.Game?.AliveMonsters == null)
                 return false;
@@ -924,11 +1080,9 @@ namespace Turbo.Plugins.s7o
 
             float manualAngle = (float)Math.Atan2(manualY, manualX);
             float maximumAngle = ClampFloat(MaxSnapAngleDegrees, 8f, 45f) * (float)Math.PI / 180f;
-            float maximumReach = Math.Max(ForwardEliteScanMaxYards, LinearTrashMaxYards);
-            maximumReach = Math.Max(maximumReach, ForwardEliteCommittedMaxYards);
-            maximumReach = ClampFloat(maximumReach, 30f, PullPlanMaximumReachYards);
-            if (MaxPlayerDistanceYards > 0f)
-                maximumReach = Math.Min(maximumReach, MaxPlayerDistanceYards);
+            float maximumReach = GetSpearPlanReach();
+            long repeatNowMs = repeat ? Hud.Game.CurrentRealTimeMilliseconds : 0;
+            bool pendingEliteInCone = false;
 
             bool aimingPastStack = manualDistance > StackedLeaderSuppressYards + 3f;
             List<PullBody> bodies = _pullBodies;
@@ -947,13 +1101,28 @@ namespace Turbo.Plugins.s7o
                 float relX = monster.FloorCoordinate.X - mePos.X;
                 float relY = monster.FloorCoordinate.Y - mePos.Y;
                 float distance = (float)Math.Sqrt((relX * relX) + (relY * relY));
-                if (distance <= 1.5f || distance > maximumReach)
+                if (!(distance > 1.5f) || (MaxPlayerDistanceYards > 0f && distance > MaxPlayerDistanceYards))
                     continue;
                 if (MinPlayerDistanceYards > 0f && distance < MinPlayerDistanceYards)
                     continue;
 
+                float radius = Math.Max(0.35f, GetMonsterRadiusBottom(monster));
+                if (distance > maximumReach + radius + PullRayExtraRadiusYards) continue;
+                float angle = (float)Math.Atan2(relY, relX);
+                float relativeAngle = NormalizeAngle(angle - manualAngle);
+                float halfWidth = (float)Math.Asin(Math.Min(0.95f, (radius + PullRayExtraRadiusYards) / distance));
+                if (relativeAngle + halfWidth < -maximumAngle || relativeAngle - halfWidth > maximumAngle)
+                    continue;
+
+                bool tracked = repeat && _heldSpearElites.ContainsKey(monster.AcdId);
                 int tier;
-                if (IsLeaderElite(monster))
+                if (tracked && IsHeldEliteProtected(monster.AcdId, repeatNowMs))
+                {
+                    var state = _heldSpearElites[monster.AcdId];
+                    pendingEliteInCone |= !state.Protected && state.Attempts < 2;
+                    tier = -1;
+                }
+                else if (IsLeaderElite(monster))
                 {
                     if (IsEliteBlocked(monster) || !IsEliteAllowed(monster))
                         continue;
@@ -973,13 +1142,6 @@ namespace Turbo.Plugins.s7o
                         continue;
                     tier = IsHighValueTrash(monster) ? 1 : 0;
                 }
-
-                float radius = Math.Max(0.35f, GetMonsterRadiusBottom(monster));
-                float angle = (float)Math.Atan2(relY, relX);
-                float relativeAngle = NormalizeAngle(angle - manualAngle);
-                float halfWidth = (float)Math.Asin(Math.Min(0.95f, (radius + PullRayExtraRadiusYards) / distance));
-                if (relativeAngle + halfWidth < -maximumAngle || relativeAngle - halfWidth > maximumAngle)
-                    continue;
 
                 float progression = 0f;
                 try
@@ -1023,12 +1185,14 @@ namespace Turbo.Plugins.s7o
                     Tier = tier,
                     PackGroup = packGroup,
                     Progression = progression,
+                    Fresh = repeat && !tracked,
                 });
                 if (tier == 3) { leaderCount++; singleLeader = monster; }
             }
 
             if (!hasLeader)
             {
+                if (repeat && (pendingEliteInCone || !EnableLinearTrashDensityPull)) return false;
                 for (int i = bodies.Count - 1; i >= 0; i--)
                     if (bodies[i].Tier == 2)
                         bodies.RemoveAt(i);
@@ -1036,7 +1200,7 @@ namespace Turbo.Plugins.s7o
             if (bodies.Count == 0)
                 return false;
 
-            if (EnableSingleEliteCoreBias && leaderCount == 1 && singleLeader?.FloorCoordinate != null)
+            if (!repeat && EnableSingleEliteCoreBias && leaderCount == 1 && singleLeader?.FloorCoordinate != null)
             {
                 var center = singleLeader.FloorCoordinate;
                 float angle = (float)Math.Atan2(center.Y - mePos.Y, center.X - mePos.X);
@@ -1131,6 +1295,8 @@ namespace Turbo.Plugins.s7o
             if (hasLeader)
             {
                 if (manualPlan.Valid
+                    && manualPlan.FreshLeaderHits == bestPlan.FreshLeaderHits
+                    && (manualPlan.FreshLeaderHits == 0 || manualPlan.LeaderHits == bestPlan.LeaderHits)
                     && manualPlan.PackHits >= bestPlan.PackHits
                     && manualPlan.LeaderHits >= bestPlan.LeaderHits
                     && manualPlan.MinionHits >= bestPlan.MinionHits
@@ -1151,6 +1317,13 @@ namespace Turbo.Plugins.s7o
                     bestPlan = manualPlan;
             }
 
+            if (repeat)
+            {
+                _repeatPlanMarker = bestPlan.Marker;
+                _repeatPlanSafetyDistance = bestPlan.SafetyDistance;
+                if (_repeatPlanMarker == null) return false;
+            }
+
             if (bestPlan.ManualDeviation <= 0.00025f)
             {
                 markerWorld = bestPlan.Marker != null ? bestPlan.Marker.FloorCoordinate : cursorWorld;
@@ -1162,6 +1335,709 @@ namespace Turbo.Plugins.s7o
             markerWorld = bestPlan.Marker != null ? bestPlan.Marker.FloorCoordinate : cursorWorld;
             return true;
         }
+
+        private static bool SpearRayHits(float x, float y, float radius, float dx, float dy,
+            float reach, out float projection)
+        {
+            projection = x * dx + y * dy;
+            float hitRadius = radius + PullRayExtraRadiusYards;
+            if (projection < 1.5f || projection > reach + hitRadius) return false;
+            float lateral = Math.Abs(x * dy - y * dx);
+            return lateral <= hitRadius && projection - (float)Math.Sqrt(
+                Math.Max(0f, hitRadius * hitRadius - lateral * lateral)) <= reach;
+        }
+
+        private bool IsHeldEliteProtected(uint id, long nowMs)
+        {
+            return _heldSpearElites.TryGetValue(id, out var state)
+                && (state.Protected || state.Attempts >= 2 || nowMs < state.ReviewAtMs);
+        }
+
+        private bool CheckHeldSpearRay(long nowMs, IWorldCoordinate aim)
+        {
+            _spearRayElites.Clear();
+            var origin = Hud.Game.Me.FloorCoordinate;
+            var monsters = Hud.Game.AliveMonsters;
+            if (origin == null || aim == null || monsters == null) return false;
+            float dx = aim.X - origin.X, dy = aim.Y - origin.Y;
+            float length = (float)Math.Sqrt(dx * dx + dy * dy);
+            if (length < 0.1f) return false;
+            dx /= length;
+            dy /= length;
+            float reach = GetSpearPlanReach();
+            uint intendedTarget = _pendingSpearRepeat ? _pendingMarkerTargetAcdId : 0;
+            float distanceToCheck = intendedTarget == 0
+                ? Math.Min(reach, origin.XYDistanceTo(_pendingMapRayEnd ?? aim))
+                : _repeatPlanSafetyDistance;
+            bool intendedHit = intendedTarget == 0;
+            foreach (var monster in monsters)
+            {
+                if (monster == null || !monster.IsAlive || monster.FloorCoordinate == null) continue;
+                bool intended = intendedTarget != 0 && monster.AcdId == intendedTarget;
+                if (!intended && !IsLeaderElite(monster)) continue;
+                var point = monster.FloorCoordinate;
+                float radius = Math.Max(0.35f, GetMonsterRadiusBottom(monster));
+                if (!SpearRayHits(point.X - origin.X, point.Y - origin.Y, radius, dx, dy, reach,
+                    out float projection)) continue;
+                if (_pendingSpearRepeat && IsHeldEliteProtected(monster.AcdId, nowMs))
+                {
+                    return false;
+                }
+                if (IsLeaderElite(monster))
+                {
+                    if (!IsEliteAllowed(monster) || IsEliteBlocked(monster)
+                        || SpearPullRayBlocked(origin, point)) continue;
+                    _spearRayElites.Add(monster);
+                }
+                else if (intended && !IsPullableTrashAllowed(monster)) continue;
+                intendedHit |= intended;
+                distanceToCheck = Math.Max(distanceToCheck, Math.Min(reach, projection + 4f));
+            }
+            if (!_pendingSpearRepeat) return true;
+            if (!intendedHit)
+            {
+                return false;
+            }
+
+            _pendingMapRayEnd = Hud.Window.CreateWorldCoordinate(origin.X + dx * distanceToCheck,
+                origin.Y + dy * distanceToCheck, origin.Z);
+            if (_pendingMapRayEnd == null || (!_pendingManualAim && SpearPullRayBlocked(origin, _pendingMapRayEnd)))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private void RememberHeldSpearElites(int tick, long nowMs)
+        {
+            var origin = Hud.Game.Me.FloorCoordinate;
+            foreach (var monster in _spearRayElites)
+            {
+                var point = monster.FloorCoordinate;
+                if (origin == null || point == null) continue;
+                float dx = origin.X - point.X, dy = origin.Y - point.Y;
+                float distance = (float)Math.Sqrt(dx * dx + dy * dy);
+                if (distance < 1.5f) continue;
+                if (!_heldSpearElites.TryGetValue(monster.AcdId, out var state))
+                {
+                    state = new HeldSpearElite();
+                    _heldSpearElites.Add(monster.AcdId, state);
+                }
+                state.Attempts++;
+                state.Tick = tick;
+                state.StartX = point.X;
+                state.StartY = point.Y;
+                state.StartedDistance = distance;
+                state.DirectionX = dx / distance;
+                state.DirectionY = dy / distance;
+                state.ReviewAtMs = nowMs + (distance > 55f ? 500 : 380);
+                state.Protected = distance <= StackedLeaderSuppressYards;
+            }
+        }
+
+        private static bool HasObservedSpearPull(float startDistance, float toward, float across)
+        {
+            return toward >= ClampFloat(startDistance * 0.24f, 4f, 12f)
+                && Math.Abs(across) <= Math.Max(4f, toward * 0.55f);
+        }
+
+        private void UpdateHeldSpearElites(int tick)
+        {
+            if (_heldSpearElites.Count == 0) return;
+            foreach (var monster in Hud.Game.AliveMonsters)
+            {
+                if (monster?.FloorCoordinate == null
+                    || !_heldSpearElites.TryGetValue(monster.AcdId, out var state)
+                    || state.Protected || tick <= state.Tick) continue;
+                var point = monster.FloorCoordinate;
+                float dx = point.X - state.StartX, dy = point.Y - state.StartY;
+                float toward = dx * state.DirectionX + dy * state.DirectionY;
+                float across = dx * state.DirectionY - dy * state.DirectionX;
+                if (!HasObservedSpearPull(state.StartedDistance, toward, across)) continue;
+                state.Protected = true;
+            }
+        }
+
+        private bool SpearUsesMouse => WhirlwindInputHook.IsMouseBinding(_spearInputCode);
+
+        private void RegisterSpearClickUi()
+        {
+            foreach (var slot in new[] { ActionKey.LeftSkill, ActionKey.RightSkill, ActionKey.Skill1, ActionKey.Skill2,
+                ActionKey.Skill3, ActionKey.Skill4, ActionKey.Heal })
+            {
+                try { AddSpearClickUi(Hud.Render.GetPlayerSkillUiElement(slot)); }
+                catch { }
+            }
+            AddSpearClickUi(Hud.Render.MinimapUiElement);
+            AddSpearClickUi(Hud.Render.ParagonLevelUpSplashTextUiElement);
+            foreach (string path in new[] {
+                "Root.NormalLayer.game_notify_dialog_backgroundScreen.dialog_new_paragon_button",
+                "Root.NormalLayer.Paragon_main.LayoutRoot.ParagonPointSelect",
+                "Root.NormalLayer.SkillPane_main.LayoutRoot.SkillsList",
+                "Root.NormalLayer.gamemenu_dialog.gamemenu_bkgrnd",
+                "Root.NormalLayer.BattleNetProfile_main.LayoutRoot.OverlayContainer",
+                "Root.NormalLayer.BattleNetLeaderboard_main.LayoutRoot.OverlayContainer",
+                "Root.NormalLayer.BattleNetAchievements_main.LayoutRoot.OverlayContainer",
+                "Root.NormalLayer.BattleNetStore_main.LayoutRoot.OverlayContainer",
+                "Root.NormalLayer.Guild_main.LayoutRoot.OverlayContainer",
+                "Root.TopLayer.follower_swap" })
+            {
+                try { AddSpearClickUi(Hud.Render.RegisterUiElement(path, null, null)); }
+                catch { }
+            }
+        }
+
+        private void AddSpearClickUi(IUiElement element)
+        {
+            if (element != null && !_spearClickUi.Contains(element)) _spearClickUi.Add(element);
+        }
+
+        private static bool InsideSpearUi(System.Drawing.RectangleF rect, float x, float y)
+        {
+            return rect.Width > 0 && rect.Height > 0 && x >= rect.Left - 2 && x <= rect.Right + 2
+                && y >= rect.Top - 2 && y <= rect.Bottom + 2;
+        }
+
+        private bool IsSafeSpearClick(float x, float y, bool keepEdgeMargin)
+        {
+            if (!IsSpearAimInWindow(x, y)) return false;
+            try
+            {
+                float w = Hud.Window.Size.Width, h = Hud.Window.Size.Height, scale = h / 1080f;
+                if (keepEdgeMargin && (x < 28 * scale || x > w - 28 * scale
+                    || y < 28 * scale || y > h - 45 * scale)) return false;
+
+                if (_spearHudMenu != null && _spearHudMenu.IsAutomationLeftClickBlocked(x, y))
+                    return false;
+                if (Hud.Render.UiHidden) return true;
+                foreach (var element in _spearClickUi)
+                    if (element.Visible && InsideSpearUi(element.Rectangle, x, y)) return false;
+                foreach (var player in Hud.Game.Players)
+                {
+                    var portrait = player?.PortraitUiElement;
+                    if (portrait != null && portrait.Visible && InsideSpearUi(portrait.Rectangle, x, y))
+                        return false;
+                }
+                // Native party portraits are handled above. The follower portrait has no equivalent API.
+                return !InsideSpearUi(new System.Drawing.RectangleF(34f * scale, 57f * scale, 58f * scale, 61f * scale), x, y)
+                    && !InsideSpearUi(new System.Drawing.RectangleF(w / 2f - 350f * scale, h - 205f * scale, 715f * scale, 205f * scale), x, y)
+                    && !InsideSpearUi(new System.Drawing.RectangleF(0, h - 107f * scale, 93f * scale, 107f * scale), x, y)
+                    && !InsideSpearUi(new System.Drawing.RectangleF(w - 166f * scale, h - 130f * scale, 166f * scale, 130f * scale), x, y);
+            }
+            catch { return false; }
+        }
+
+        private static readonly float[] SpearClickFractions = { 0.72f, 0.5f, 0.32f, 0.2f, 0.12f };
+
+        private static bool TryKeepSpearRay(float originalX, float originalY, float cursorX, float cursorY,
+            out float rayX, out float rayY)
+        {
+            rayX = rayY = 0;
+            float cursorLength = (float)Math.Sqrt(cursorX * cursorX + cursorY * cursorY);
+            float originalLength = (float)Math.Sqrt(originalX * originalX + originalY * originalY);
+            if (!(cursorLength >= 3f) || !(originalLength >= 3f)
+                || originalX * cursorX + originalY * cursorY <= 0
+                || Math.Abs(originalX * cursorY - originalY * cursorX) / cursorLength > 0.65f)
+                return false;
+            rayX = cursorX / cursorLength * originalLength;
+            rayY = cursorY / cursorLength * originalLength;
+            return true;
+        }
+
+        private bool TryMoveSpearClickInward(IWorldCoordinate origin, ref IWorldCoordinate rayEnd,
+            ref float x, ref float y, bool requireRelocation = false)
+        {
+            if (!requireRelocation && IsSafeSpearClick(x, y, !_pendingManualAim)) return true;
+            if (origin == null || rayEnd == null) return false;
+            float dx = rayEnd.X - origin.X, dy = rayEnd.Y - origin.Y;
+            foreach (float distance in SpearClickFractions)
+            {
+                var candidate = Hud.Window.CreateWorldCoordinate(origin.X + dx * distance, origin.Y + dy * distance, origin.Z);
+                var screen = candidate?.ToScreenCoordinate();
+                if (screen == null) continue;
+                float px = (float)Math.Round(screen.X), py = (float)Math.Round(screen.Y);
+                if (!IsSafeSpearClick(px, py, true) || (requireRelocation && MatchesSpearPoint(px, py, x, y)))
+                    continue;
+                var check = GetScreenWorld(px, py);
+                if (check == null || !TryKeepSpearRay(dx, dy, check.X - origin.X, check.Y - origin.Y,
+                    out float rayX, out float rayY)) continue;
+                var fullRay = Hud.Window.CreateWorldCoordinate(origin.X + rayX, origin.Y + rayY, rayEnd.Z);
+                if (!_pendingManualAim && SpearPullRayBlocked(origin, fullRay)) continue;
+                x = px;
+                y = py;
+                rayEnd = fullRay;
+                return true;
+            }
+            // The margin is a preference. Actual UI bounds still veto edge clicks.
+            bool safeEdge = !requireRelocation && IsSafeSpearClick(x, y, false);
+            return safeEdge;
+        }
+
+        private enum SpearClickCheck { Veto, Wait, Ready }
+
+        private static bool MatchesSpearPoint(float x, float y, float expectedX, float expectedY)
+        { return Math.Abs(x - expectedX) <= 2f && Math.Abs(y - expectedY) <= 2f; }
+
+        private SpearClickCheck CheckSpearClick(int tick, out float x, out float y)
+        {
+            x = y = 0f;
+            if (_spearRetryAimTick == tick) return SpearClickCheck.Wait;
+            if (!GetCursorPos(out var cursor)) return SpearClickCheck.Veto;
+            x = cursor.X - Hud.Window.Offset.X;
+            y = cursor.Y - Hud.Window.Offset.Y;
+            return CheckSpearClickAt(tick, ref x, ref y);
+        }
+
+        private SpearClickCheck CheckSpearClickAt(int tick, ref float x, ref float y)
+        {
+            if (!IsSpearAimInWindow(x, y))
+            {
+                _cursorRestorePending = false;
+                return SpearClickCheck.Veto;
+            }
+
+            if (!MatchesSpearPoint(x, y, _spearClickX, _spearClickY))
+            {
+                var origin = Hud.Game.Me.FloorCoordinate;
+                var actual = GetScreenWorld(x, y);
+                if (origin == null || actual == null) return SpearClickCheck.Veto;
+                if (_cursorRestorePending && _pendingMapRayEnd != null
+                    && (!SpearUsesMouse || IsSafeSpearClick(x, y, false))
+                    && TryKeepSpearRay(_pendingMapRayEnd.X - origin.X, _pendingMapRayEnd.Y - origin.Y,
+                        actual.X - origin.X, actual.Y - origin.Y, out float rayX, out float rayY))
+                {
+                    _pendingMapRayEnd = Hud.Window.CreateWorldCoordinate(origin.X + rayX, origin.Y + rayY, _pendingMapRayEnd.Z);
+                }
+                else
+                {
+                    // The player has taken the cursor back. Follow the new aim without re-snapping.
+                    _cursorRestorePending = false;
+                    _pendingManualAim = true;
+                    _nativePullPlanUsed = false;
+                    _repeatPlanMarker = null;
+                    _pendingMarkerWorld = actual;
+                    _pendingMarkerTargetAcdId = 0;
+                    _pendingMapRayEnd = MapPullRayEnd(origin, x, y, actual);
+                    _spearClickX = x;
+                    _spearClickY = y;
+                }
+            }
+
+            if (!SpearUsesMouse || (IsSafeSpearClick(x, y, false) && IsSpearWorldHoverSafe()))
+                return SpearClickCheck.Ready;
+            if (_spearRetryAimTick >= 0) return SpearClickCheck.Veto;
+
+            // A follower or UI hover can become visible in the snapshot after preparation.
+            // Move once along the same ray and wait for a fresh hover before sending input.
+            if (!_cursorRestorePending)
+            {
+                _savedCursorX = x;
+                _savedCursorY = y;
+                _whirlwindResumeHoverSafe = false;
+            }
+            if (TryMoveSpearClickInward(Hud.Game.Me.FloorCoordinate, ref _pendingMapRayEnd, ref x, ref y, true)
+                && TrySettleSpearAimOnce(x, y, tick))
+                return SpearClickCheck.Wait;
+            return SpearClickCheck.Veto;
+        }
+
+        private bool TrySettleSpearAimOnce(float x, float y, int tick)
+        {
+            if (_spearRetryAimTick >= 0 || !SafeMouseMove(x, y)) return false;
+            _spearRetryAimTick = tick;
+            _spearClickX = x;
+            _spearClickY = y;
+            _cursorRestorePending = true;
+            return true;
+        }
+
+        private bool IsSpearWorldHoverSafe() => IsSpearWorldHoverTargetSafe(Hud.Game.SelectedActor);
+
+        private static bool IsSpearWorldHoverTargetSafe(IActor hovered)
+        {
+            if (hovered == null) return true;
+
+            var kind = hovered.SnoActor?.Kind ?? ActorKind.None;
+            if (hovered is IPlayer || kind == ActorKind.Player || kind == ActorKind.Follower) return false;
+            if (hovered is IMonster) return true;
+
+            return !hovered.IsClickable && hovered.GizmoType != GizmoType.Portal
+                && hovered.GizmoType != GizmoType.BossPortal && kind != ActorKind.Shrine && kind != ActorKind.Portal;
+        }
+
+        private int ReadWhirlwindBinding()
+        {
+            var powers = Hud.Game.Me?.Powers;
+            if (powers?.CurrentSkills == null) return 0;
+            uint sno = Hud.Sno.SnoPowers.Barbarian_Whirlwind.Sno;
+            foreach (var skill in powers.CurrentSkills)
+            {
+                if (skill?.SnoPower?.Sno != sno) continue;
+                return ResolveActionBinding(skill.Key);
+            }
+            return 0;
+        }
+
+        private int ResolveActionBinding(ActionKey slot)
+        {
+            switch (slot)
+            {
+                case ActionKey.LeftSkill: return (int)Keys.LButton;
+                case ActionKey.RightSkill: return (int)Keys.RButton;
+                case ActionKey.Skill1:
+                case ActionKey.Skill2:
+                case ActionKey.Skill3:
+                case ActionKey.Skill4:
+                    return Hud.GetPlugin<s7o_AutoSkill>()?.GetCastVirtualKey(slot) ?? 0;
+                default: return 0;
+            }
+        }
+
+        private void UpdateWhirlwindHook()
+        {
+            if (!PauseWhirlwindForSpear)
+            {
+                StopWhirlwindHook();
+                return;
+            }
+            int now = Environment.TickCount;
+            if (_nextWhirlwindBindingCheck != 0 && unchecked(now - _nextWhirlwindBindingCheck) < 0) return;
+            _nextWhirlwindBindingCheck = unchecked(now + 250);
+            int key = ReadWhirlwindBinding();
+            if (_whirlwindHook != null && _whirlwindHook.Key == key && !_whirlwindHook.Stopped) return;
+            if (_pausedWhirlwind != null) return;
+            StopWhirlwindHook();
+            if (!WhirlwindInputHook.IsUsableBinding(key) || !Hud.Window.IsForeground) return;
+            IntPtr gameWindow = WhirlwindInputHook.GetDiabloWindow();
+            if (gameWindow != IntPtr.Zero) _whirlwindHook = new WhirlwindInputHook(key, gameWindow);
+        }
+
+        private void TryPauseWhirlwind()
+        {
+            if (_pausedWhirlwind != null)
+            {
+                // A previous cast can be waiting for a safe resume over UI.
+                _whirlwindResumePending = false;
+                _whirlwindResumeHoverSafe = IsSpearWorldHoverSafe();
+                return;
+            }
+            var hook = _whirlwindHook;
+            // During a fast resume the buff can lag behind the physical channel.
+            if (!PauseWhirlwindForSpear || !Hud.Window.IsForeground || hook == null || !hook.PhysicalDown
+                || hook.Key == _spearInputCode || hook.Key == (int)KeyToWinKeys(Hotkey)
+                || hook.Key != ReadWhirlwindBinding())
+                return;
+            _whirlwindResumeHoverSafe = !hook.UsesMouse || IsSpearWorldHoverSafe();
+            if (hook.TryPause())
+            {
+                _pausedWhirlwind = hook;
+                _pausedWhirlwindWorldId = Hud.Game.Me.WorldId;
+            }
+        }
+
+        private static bool IsSameWhirlwindWorld(uint pausedWorldId, uint currentWorldId)
+        {
+            return pausedWorldId != 0 && pausedWorldId == currentWorldId;
+        }
+
+        private void FinishWhirlwindPause(bool mayResume)
+        {
+            var hook = _pausedWhirlwind;
+            if (hook == null) return;
+            if (mayResume && _spearHeldSinceMs >= 0 && IsHotkeyPhysicallyDownNative()) return;
+            bool allowed = mayResume && PauseWhirlwindForSpear && Enabled && CanRun() && hook.CanResumeHeld()
+                && (!_checkAreaWhirlwindResume || (IsSameWhirlwindWorld(_pausedWhirlwindWorldId, Hud.Game.Me.WorldId)
+                    && ReadWhirlwindBinding() == hook.Key));
+            if (allowed && (s7o_InputReleaseArbiter.HasPendingRelease
+                || (hook.UsesMouse && !CanResumeWhirlwindAtPointer())))
+            {
+                _whirlwindResumePending = true;
+                return;
+            }
+
+            _pausedWhirlwind = null;
+            _pausedWhirlwindWorldId = 0;
+            _checkAreaWhirlwindResume = false;
+            _whirlwindResumePending = false;
+            hook.Resume(allowed);
+        }
+
+        private bool CanResumeWhirlwindAtPointer()
+        {
+            if (!GetCursorPos(out var cursor)) return false;
+            float x = cursor.X - Hud.Window.Offset.X, y = cursor.Y - Hud.Window.Offset.Y;
+            if (!IsSafeSpearClick(x, y, false)) return false;
+            // Immediately after a restore, the native hover can still describe the spear point.
+            if (!_whirlwindResumePending && MatchesSpearPoint(x, y, _savedCursorX, _savedCursorY))
+                return _whirlwindResumeHoverSafe;
+            return IsSpearWorldHoverSafe();
+        }
+
+        private void StopWhirlwindHook()
+        {
+            FinishWhirlwindPause(false);
+            var hook = _whirlwindHook;
+            _whirlwindHook = null;
+            hook?.Dispose();
+        }
+
+        private sealed class WhirlwindInputHook : IDisposable
+        {
+            private const int KeyboardHook = 13, MouseHook = 14, PauseExpiryMs = 750;
+            private readonly HookCallback _callback;
+            private readonly bool _mouse;
+            private readonly IntPtr _gameWindow;
+            private volatile bool _running, _stopping, _stopped;
+            private int _threadId, _physicalDown, _pauseTick;
+            private IntPtr _pausedWindow;
+
+            public int Key { get; }
+            public bool Running => _running;
+            public bool Stopped => _stopped;
+            public bool UsesMouse => _mouse;
+            public bool PhysicalDown => Volatile.Read(ref _physicalDown) != 0;
+
+            public WhirlwindInputHook(int key, IntPtr gameWindow)
+            {
+                Key = key;
+                _gameWindow = gameWindow;
+                _mouse = IsMouseBinding(key);
+                _callback = OnInput;
+                var thread = new Thread(Run) { IsBackground = true, Name = "s7o AutoSnap Whirlwind handoff" };
+                thread.Start();
+            }
+
+            public static bool IsMouseBinding(int key)
+            { return key == 1 || key == 2 || key == 4 || key == 5 || key == 6; }
+
+            public static bool IsUsableBinding(int key) { return key > 0 && key < 255 && key != 3; }
+
+            public static bool IsBindingDown(int key)
+            { return key != 0 && (GetAsyncKeyState(key) & 0x8000) != 0; }
+
+            public static IntPtr GetDiabloWindow()
+            {
+                IntPtr window = GetForegroundWindow();
+                if (window == IntPtr.Zero) return IntPtr.Zero;
+                GetWindowThreadProcessId(window, out uint pid);
+                if (pid == 0) return IntPtr.Zero;
+                try
+                {
+                    using (var process = System.Diagnostics.Process.GetProcessById((int)pid))
+                    {
+                        string name = process.ProcessName;
+                        return name == "Diablo III64" || name == "Diablo III" ? window : IntPtr.Zero;
+                    }
+                }
+                catch { return IntPtr.Zero; }
+            }
+
+            public bool TryPause()
+            {
+                if (!_running || _stopping || !PhysicalDown) return false;
+                IntPtr gameWindow = _gameWindow;
+                if (GetForegroundWindow() != gameWindow) return false;
+                Volatile.Write(ref _pauseTick, Environment.TickCount);
+                if (Interlocked.CompareExchange(ref _pausedWindow, gameWindow, IntPtr.Zero) != IntPtr.Zero)
+                    return false;
+                if (GetForegroundWindow() == gameWindow && SendGameInput(Key, false)) return true;
+                Interlocked.Exchange(ref _pausedWindow, IntPtr.Zero);
+                return false;
+            }
+
+            public bool RefreshPause()
+            {
+                int now = Environment.TickCount;
+                if (!_running || _stopping || !IsPauseActive(Volatile.Read(ref _pausedWindow), GetForegroundWindow(),
+                    unchecked(now - Volatile.Read(ref _pauseTick)))) return false;
+                Volatile.Write(ref _pauseTick, now);
+                return true;
+            }
+
+            public bool CanResumeHeld()
+            {
+                return _running && !_stopping && CanResume(Volatile.Read(ref _pausedWindow), GetForegroundWindow(),
+                    Volatile.Read(ref _physicalDown) != 0, unchecked(Environment.TickCount - Volatile.Read(ref _pauseTick)));
+            }
+
+            public bool Resume(bool allowed)
+            {
+                IntPtr window = Interlocked.Exchange(ref _pausedWindow, IntPtr.Zero);
+                if (!allowed || !_running || !CanResume(window, GetForegroundWindow(),
+                    Volatile.Read(ref _physicalDown) != 0, unchecked(Environment.TickCount - Volatile.Read(ref _pauseTick))))
+                    return false;
+                if (!SendGameInput(Key, true)) return false;
+                // An up or focus change can race the synthetic down. Pair that down immediately.
+                if (Volatile.Read(ref _physicalDown) != 0 && GetForegroundWindow() == window) return true;
+                if (!SendGameInput(Key, false)) SendGameInput(Key, false);
+                return false;
+            }
+
+            private static bool CanResume(IntPtr pausedWindow, IntPtr foreground, bool held, int elapsed)
+            { return IsPauseActive(pausedWindow, foreground, elapsed) && held; }
+
+            private static bool IsPauseActive(IntPtr pausedWindow, IntPtr foreground, int elapsed)
+            { return pausedWindow != IntPtr.Zero && foreground == pausedWindow && elapsed >= 0 && elapsed <= PauseExpiryMs; }
+
+            private bool ObservePhysicalInput(int key, bool down, IntPtr foreground, int now)
+            {
+                if (key != Key) return false;
+                Volatile.Write(ref _physicalDown, down ? 1 : 0);
+                return !_stopping && IsPauseActive(Volatile.Read(ref _pausedWindow), foreground,
+                    unchecked(now - Volatile.Read(ref _pauseTick)));
+            }
+
+            public void Dispose()
+            {
+                _stopping = true;
+                Interlocked.Exchange(ref _pausedWindow, IntPtr.Zero);
+                int id = Volatile.Read(ref _threadId);
+                if (id != 0) PostThreadMessage(unchecked((uint)id), 0x0012, UIntPtr.Zero, IntPtr.Zero);
+            }
+
+            private void Run()
+            {
+                IntPtr hook = IntPtr.Zero;
+                try
+                {
+                    PeekMessage(out NativeMessage message, IntPtr.Zero, 0, 0, 0);
+                    Volatile.Write(ref _threadId, unchecked((int)GetCurrentThreadId()));
+                    if (_stopping) return;
+                    hook = SetWindowsHookEx(_mouse ? MouseHook : KeyboardHook, _callback, GetModuleHandle(null), 0);
+                    if (hook == IntPtr.Zero) return;
+                    Volatile.Write(ref _physicalDown, (GetAsyncKeyState(Key) & 0x8000) != 0 ? 1 : 0);
+                    _running = true;
+                    while (!_stopping && GetMessage(out message, IntPtr.Zero, 0, 0) > 0) { }
+                }
+                catch { }
+                finally
+                {
+                    _running = false;
+                    Interlocked.Exchange(ref _pausedWindow, IntPtr.Zero);
+                    if (hook != IntPtr.Zero) UnhookWindowsHookEx(hook);
+                    Volatile.Write(ref _threadId, 0);
+                    _stopped = true;
+                }
+            }
+
+            private IntPtr OnInput(int code, IntPtr message, IntPtr data)
+            {
+                if (code == 0 && !_stopping)
+                {
+                    try
+                    {
+                        int msg = message.ToInt32(), key;
+                        bool down;
+                        if (_mouse && ((msg >= 0x201 && msg <= 0x208) || msg == 0x20B || msg == 0x20C))
+                        {
+                            var input = Marshal.PtrToStructure<MouseHookData>(data);
+                            if ((input.Flags & 1) == 0 && DecodeMouseButton(msg, input.MouseData, out key, out down)
+                                && key == Key && ObservePhysicalInput(key, down, GetForegroundWindow(), Environment.TickCount))
+                                return (IntPtr)1;
+                        }
+                        else if (!_mouse && (msg == 0x100 || msg == 0x101 || msg == 0x104 || msg == 0x105))
+                        {
+                            var input = Marshal.PtrToStructure<KeyboardHookData>(data);
+                            key = unchecked((int)input.VirtualKey);
+                            if ((input.Flags & 0x10) == 0 && key == Key && ObservePhysicalInput(key,
+                                msg == 0x100 || msg == 0x104, GetForegroundWindow(), Environment.TickCount))
+                                return (IntPtr)1;
+                        }
+                    }
+                    catch { }
+                }
+                return CallNextHookEx(IntPtr.Zero, code, message, data);
+            }
+
+            private static bool DecodeMouseButton(int message, uint data, out int key, out bool down)
+            {
+                down = message == 0x201 || message == 0x204 || message == 0x207 || message == 0x20B;
+                switch (message)
+                {
+                    case 0x201: case 0x202: key = 1; return true;
+                    case 0x204: case 0x205: key = 2; return true;
+                    case 0x207: case 0x208: key = 4; return true;
+                    case 0x20B: case 0x20C: key = (data >> 16) == 1 ? 5 : 6; return true;
+                    default: key = 0; return false;
+                }
+            }
+
+            public static bool SendGameInput(int key, bool down)
+            {
+                if (!IsUsableBinding(key)) return false;
+                bool mouse = IsMouseBinding(key);
+                var input = new NativeInput { Type = mouse ? 0u : 1u };
+                if (mouse)
+                {
+                    switch (key)
+                    {
+                        case 1: input.Data.Mouse.Flags = down ? 0x0002u : 0x0004u; break;
+                        case 2: input.Data.Mouse.Flags = down ? 0x0008u : 0x0010u; break;
+                        case 4: input.Data.Mouse.Flags = down ? 0x0020u : 0x0040u; break;
+                        default:
+                            input.Data.Mouse.Flags = down ? 0x0080u : 0x0100u;
+                            input.Data.Mouse.MouseData = key == 5 ? 1u : 2u;
+                            break;
+                    }
+                }
+                else
+                {
+                    input.Data.Keyboard.VirtualKey = (ushort)key;
+                    uint scan = MapVirtualKey((uint)key, 4);
+                    input.Data.Keyboard.Flags = ((scan & 0xFF00u) == 0xE000u ? 1u : 0u) | (down ? 0u : 2u);
+                }
+                return SendInput(1, ref input, NativeInputSize) == 1;
+            }
+
+            private static readonly int NativeInputSize = Marshal.SizeOf(typeof(NativeInput));
+            private delegate IntPtr HookCallback(int code, IntPtr message, IntPtr data);
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct NativeMessage
+            { public IntPtr Window; public uint Message; public UIntPtr WParam; public IntPtr LParam; public uint Time; public SpearCursorPoint Point; public uint Private; }
+            [StructLayout(LayoutKind.Sequential)]
+            private struct MouseHookData
+            { public SpearCursorPoint Point; public uint MouseData, Flags, Time; public UIntPtr ExtraInfo; }
+            [StructLayout(LayoutKind.Sequential)]
+            private struct KeyboardHookData
+            { public uint VirtualKey, ScanCode, Flags, Time; public UIntPtr ExtraInfo; }
+            [StructLayout(LayoutKind.Sequential)]
+            private struct NativeInput
+            { public uint Type; public NativeInputData Data; }
+            [StructLayout(LayoutKind.Explicit)]
+            private struct NativeInputData
+            {
+                [FieldOffset(0)] public MouseInput Mouse;
+                [FieldOffset(0)] public KeyboardInput Keyboard;
+            }
+            [StructLayout(LayoutKind.Sequential)]
+            private struct MouseInput
+            { public int X, Y; public uint MouseData, Flags, Time; public UIntPtr ExtraInfo; }
+            [StructLayout(LayoutKind.Sequential)]
+            private struct KeyboardInput
+            { public ushort VirtualKey, ScanCode; public uint Flags, Time; public UIntPtr ExtraInfo; }
+
+            [DllImport("user32.dll", EntryPoint = "SetWindowsHookExW", SetLastError = true)]
+            private static extern IntPtr SetWindowsHookEx(int id, HookCallback callback, IntPtr module, uint thread);
+            [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(IntPtr hook);
+            [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
+            [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+            [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+            [DllImport("user32.dll", EntryPoint = "MapVirtualKeyW")] private static extern uint MapVirtualKey(uint key, uint mode);
+            [DllImport("user32.dll")] private static extern uint SendInput(uint count, ref NativeInput input, int size);
+            [DllImport("user32.dll")] private static extern bool PostThreadMessage(uint thread, uint message, UIntPtr wParam, IntPtr lParam);
+            [DllImport("user32.dll")] private static extern bool PeekMessage(out NativeMessage message, IntPtr window, uint min, uint max, uint remove);
+            [DllImport("user32.dll")] private static extern int GetMessage(out NativeMessage message, IntPtr window, uint min, uint max);
+            [DllImport("kernel32.dll")] private static extern IntPtr GetModuleHandle(string name);
+            [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SpearCursorPoint { public int X, Y; }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out SpearCursorPoint point);
 
         private bool IsSpearAimInWindow(float x, float y)
         {
@@ -1273,15 +2149,10 @@ namespace Turbo.Plugins.s7o
             for (int i = 0; i < bodies.Count; i++)
             {
                 PullBody body = bodies[i];
-                float projection = (body.RelX * directionX) + (body.RelY * directionY);
-                if (projection < 1.5f || projection > maximumReach + body.Radius + PullRayExtraRadiusYards)
+                if (!SpearRayHits(body.RelX, body.RelY, body.Radius, directionX, directionY,
+                    maximumReach, out float projection))
                     continue;
-
-                float lateral = Math.Abs((body.RelX * directionY) - (body.RelY * directionX));
-                float hitRadius = body.Radius + PullRayExtraRadiusYards;
-                if (lateral > hitRadius || projection - (float)Math.Sqrt(
-                    Math.Max(0f, hitRadius * hitRadius - lateral * lateral)) > maximumReach)
-                    continue;
+                if (body.Tier < 0) return new PullPlan();
 
                 if (projection > farthestProjection)
                     farthestProjection = projection;
@@ -1290,6 +2161,7 @@ namespace Turbo.Plugins.s7o
                 if (body.Tier == 3)
                 {
                     plan.LeaderHits++;
+                    if (body.Fresh) plan.FreshLeaderHits++;
                     if (body.PackGroup >= 0 && body.PackGroup < _pullPackHitMarks.Length
                         && _pullPackHitMarks[body.PackGroup] != packHitStamp)
                     {
@@ -1366,6 +2238,10 @@ namespace Turbo.Plugins.s7o
         {
             if (leadersPresent)
             {
+                if (candidate.FreshLeaderHits != current.FreshLeaderHits)
+                    return candidate.FreshLeaderHits > current.FreshLeaderHits;
+                if (candidate.FreshLeaderHits > 0 && candidate.LeaderHits != current.LeaderHits)
+                    return candidate.LeaderHits < current.LeaderHits;
                 if (candidate.LeaderHits <= 0)
                     return false;
             }
@@ -1435,6 +2311,10 @@ namespace Turbo.Plugins.s7o
 
             if (leadersPresent)
             {
+                if (candidate.FreshLeaderHits != current.FreshLeaderHits)
+                    return candidate.FreshLeaderHits > current.FreshLeaderHits;
+                if (candidate.FreshLeaderHits > 0 && candidate.LeaderHits != current.LeaderHits)
+                    return candidate.LeaderHits < current.LeaderHits;
                 if (candidate.PackHits != current.PackHits)
                     return candidate.PackHits > current.PackHits;
                 if (candidate.LeaderHits != current.LeaderHits)
@@ -4196,8 +5076,8 @@ namespace Turbo.Plugins.s7o
                 if (distance <= 1f || distance > reach) continue;
                 float projection = dx * dirX + dy * dirY;
                 if (projection / distance < maxAngleCos) continue;
-                // Any closer unstacked elite wins the regular 90-yard pull solver.
-                if (distance <= PullPlanMaximumReachYards)
+                // A leader with a reachable hitbox edge belongs in the regular solver.
+                if (distance <= PullPlanMaximumReachYards + Math.Max(0.35f, GetMonsterRadiusBottom(monster)) + PullRayExtraRadiusYards)
                 {
                     if (!IsStackedLeaderElite(monster, from)) return false;
                     continue;
@@ -4219,31 +5099,74 @@ namespace Turbo.Plugins.s7o
             return true;
         }
 
-        private void ResolveSpearKey()
+        private IPlayerSkill FindSpearSkill()
         {
-            _spearKey = ActionKey.Unknown;
+            var skills = Hud.Game.Me?.Powers?.CurrentSkills;
+            if (skills == null) return null;
 
-            try
+            uint spearSno = Hud.Sno.SnoPowers.Barbarian_AncientSpear.Sno;
+            foreach (var skill in skills)
+                if (skill?.SnoPower?.Sno == spearSno) return skill;
+            return null;
+        }
+
+        private bool WaitForWhirlwindStartupExit(long nowMs, AnimSnoEnum nativeAnimation)
+        {
+            if (_pausedWhirlwind == null || nowMs - _castStartedMs >= WhirlwindStartupHandoffMs)
+                return false;
+
+            string animation = nativeAnimation.ToString();
+            if (animation.IndexOf("whirlwind_start", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                var skills = Hud?.Game?.Me?.Powers?.CurrentSkills;
-                if (skills == null)
-                    return;
-
-                var spearSno = Hud.Sno.SnoPowers.Barbarian_AncientSpear.Sno;
-
-                foreach (var s in skills)
-                {
-                    if (s?.SnoPower != null && s.SnoPower.Sno == spearSno)
-                    {
-                        _spearKey = s.Key;
-                        return;
-                    }
-                }
+                _waitingOnWhirlwindStart = true;
             }
-            catch
+            return _waitingOnWhirlwindStart && animation.IndexOf("whirlwind", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool HasSpearFury(float available, float required)
+        {
+            return float.IsNaN(required) || float.IsInfinity(required)
+                || required <= 0f || available + 0.01f >= required;
+        }
+
+        private static bool IsFuriousChargeMoving(AnimSnoEnum animation)
+        {
+            switch (animation)
             {
-                _spearKey = ActionKey.Unknown;
+                case AnimSnoEnum._barbarian_male_1hs_furious_charge_loop:
+                case AnimSnoEnum._barbarian_male_stf_furious_charge_loop:
+                case AnimSnoEnum._barbarian_male_2ht_furious_charge_loop:
+                case AnimSnoEnum._barbarian_male_1ht_furious_charge_loop:
+                case AnimSnoEnum._barbarian_female_1hs_furious_charge_loop:
+                case AnimSnoEnum._barbarian_female_1ht_furious_charge_loop:
+                case AnimSnoEnum._barbarian_female_2ht_furious_charge_loop:
+                case AnimSnoEnum._barbarian_female_1hs_furious_charge_loop_cannibal:
+                    return true;
+                default:
+                    return false;
             }
+        }
+
+        private bool CheckSpearReadiness(IPlayerSkill skill, long nowMs)
+        {
+            var me = Hud.Game.Me;
+            float fury = me.Stats.ResourceCurFury;
+            float required = GetSpearFuryCost(skill);
+            string reason = IsFuriousChargeMoving(me.Animation) ? "charge"
+                : skill.IsOnCooldown ? "cooldown"
+                : HasSpearFury(fury, required) ? null : "fury";
+            if (reason == null) return true;
+
+            // No input was sent. Recheck shortly while the same physical hold continues.
+            if (_spearHeldSinceMs >= 0)
+                _nextSpearRepeatMs = Math.Min(_nextSpearRepeatMs, nowMs + SpearRepeatRecheckMs);
+            return false;
+        }
+
+        private static float GetSpearFuryCost(IPlayerSkill skill)
+        {
+            try { return skill.GetResourceRequirement(); }
+            catch { return skill.ResourceCost; }
         }
 
         private static bool IsUiVisible(IUiElement element)
@@ -4275,39 +5198,46 @@ namespace Turbo.Plugins.s7o
             return false;
         }
 
-        private bool CanRun()
+        private bool CanRun() => GetSpearRunBlock() == null;
+
+        private string GetSpearRunBlock()
         {
-            if (!Hud.Window.IsForeground) return false;
-            if (!Hud.Game.IsInGame || Hud.Game.IsLoading) return false;
-            if (Hud.Game.Me == null || Hud.Game.Me.IsDead) return false;
-            if (IsTextInputContextOpen()) return false;
-            if (IsUiVisible(_urshiConversationMain) || IsUiVisible(_urshiGemPane)) return false;
-            if (Hud.Inventory != null && Hud.Inventory.InventoryMainUiElement != null && Hud.Inventory.InventoryMainUiElement.Visible) return false;
-            if (Hud.Render.WorldMapUiElement != null && IsUiVisible(Hud.Render.WorldMapUiElement)) return false;
-            if (Hud.Render.ActMapUiElement != null && IsUiVisible(Hud.Render.ActMapUiElement)) return false;
-            return true;
+            if (!Hud.Window.IsForeground) return "foreground";
+            if (!Hud.Game.IsInGame || Hud.Game.IsLoading) return "loading-or-out-of-game";
+            if (Hud.Game.Me == null || Hud.Game.Me.IsDead) return "no-player-or-dead";
+            if (IsTextInputContextOpen()) return "text-input";
+            if (IsUiVisible(_urshiConversationMain) || IsUiVisible(_urshiGemPane)) return "urshi";
+            if (Hud.Inventory?.InventoryMainUiElement?.Visible == true) return "inventory";
+            if (IsUiVisible(Hud.Render.WorldMapUiElement) || IsUiVisible(Hud.Render.ActMapUiElement)) return "map";
+            return null;
         }
 
         private void HardCleanup()
         {
-            ResetTransientState(false);
+            ResetTransientState(false, "exception");
         }
 
-        private void ClearPendingCastOnly()
+        private void ClearPendingCastOnly(bool resume = true, bool deferWhirlwind = false)
         {
             ReleaseSyntheticInput();
             RestoreOwnedCursor();
+            if (!deferWhirlwind) FinishWhirlwindPause(resume);
             ClearPendingCastState();
         }
 
         private void ClearPendingCastState()
         {
             _castPhase = CastPhase.Idle;
+            _spearRetryAimTick = -1;
+            _pendingSpearRepeat = false;
+            _waitingOnWhirlwindStart = false;
+            _repeatPlanMarker = null;
+            _repeatPlanSafetyDistance = 0f;
             _castPhaseDeadlineMs = 0;
             _castStartedMs = 0;
             _pendingMarkerWorld = null;
             _pendingMapRayEnd = null;
-            _pendingManualBlockedRay = false;
+            _pendingManualAim = false;
             _pendingMarkerTargetAcdId = 0;
             _pendingMarkerFailed = false;
             _nativePullPlanUsed = false;
@@ -4317,7 +5247,7 @@ namespace Turbo.Plugins.s7o
             _castingNow = false;
         }
 
-        private void ResetTransientState(bool resetHotkeyState)
+        private void ResetTransientState(bool resetHotkeyState, string reason, bool deferWhirlwind = false)
         {
             if (resetHotkeyState)
                 _hotkeyDownLatched = IsHotkeyPhysicallyDownNative();
@@ -4327,7 +5257,10 @@ namespace Turbo.Plugins.s7o
             _lastObservedGameTick = -1;
             ClearGeometryBlockerSnapshot();
 
-            ClearPendingCastOnly();
+            StopSpearHold(reason);
+            _lastSpearInputTick = -1;
+            _checkAreaWhirlwindResume = deferWhirlwind;
+            ClearPendingCastOnly(false, deferWhirlwind);
 
             _markerWorld = null;
             _markerTargetAcdId = 0;
