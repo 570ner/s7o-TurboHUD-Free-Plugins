@@ -108,6 +108,9 @@ namespace Turbo.Plugins.s7o
         private const int GoblinPackClearMs = 2000;
         private const int UrshiRiskYards = 16;
         private const int CleanupMonsterBlockYards = 45;
+        private const double PostRiftDamagePauseHealthPct = 75.0;
+        private const double PostRiftDamageResumeHealthPct = 80.0;
+        private const int PostRiftDamageQuietMs = 750;
         private const int UrshiPanelRecoveryWindowMs = 2200;
         private const int UrshiPanelConfirmDelayMs = 60;
         private const int UrshiRiskClickDelayMs = 70;
@@ -130,9 +133,8 @@ namespace Turbo.Plugins.s7o
         private const int UrshiFallbackMaxTries = 8;
         private const int AutoUrshiHandoffFallbackMs = 4000;
         private const int AutoUrshiLegendaryRewardMinObserved = 10;
-        private const int AutoUrshiLegendaryRewardMinRank = 90;
         private const int AutoUrshiTalkClickDelayMs = 700;
-        private const int AutoUrshiTalkMaxAttempts = 12;
+        private const int AutoUrshiTalkMaxAttempts = 16;
         private const int AutoUrshiTalkRetryCooldownMs = 8000;
         private const int AutoUrshiTalkHoverSettleMs = 70;
         private const int AutoUrshiTalkProbeRetryMs = 20;
@@ -268,6 +270,7 @@ namespace Turbo.Plugins.s7o
         private long _nextAutoUrshiTalkMs;
         private long _autoUrshiTalkCooldownUntilMs;
         private long _autoUrshiHoverClickAtMs;
+        private int _autoUrshiHoverTick;
         private int _autoUrshiTalkAttempts;
         private int _autoUrshiHoverX;
         private int _autoUrshiHoverY;
@@ -286,7 +289,6 @@ namespace Turbo.Plugins.s7o
         private readonly HashSet<int> _autoUrshiObservedLegendarySeeds = new HashSet<int>();
         private int _autoUrshiObservedLegendaryRewardCount;
         private bool _autoUrshiBloodShardRewardObserved;
-        private int _autoUrshiGreaterRiftRank;
 
         private uint _autoUrshiNavigationWorldId;
         private int _autoUrshiReturnProbeTick;
@@ -300,8 +302,10 @@ namespace Turbo.Plugins.s7o
         private long _autoUrshiLastSeenMs;
         private long _nextAutoUrshiReturnMs;
         private int _autoUrshiReturnClicks;
+        private int _autoUrshiRejectedReturnProbes;
         private bool _autoUrshiReturning;
         private bool _autoUrshiActorPathActive;
+        private bool _autoUrshiMapHoverBlocked;
         private bool _autoUrshiApproachAborted;
         private long _autoUrshiApproachSampleMs;
         private bool _autoUrshiStallFallbackUsed;
@@ -310,6 +314,9 @@ namespace Turbo.Plugins.s7o
         private float _autoUrshiApproachBestGoalDistance;
         private bool _autoUrshiApproachHasGoalDistance;
         private bool _cleanupLatched;
+        private uint _confirmedPostRiftWorld;
+        private double _postRiftPreviousHealthPct = double.NaN;
+        private long _postRiftDamagePauseUntilMs;
         private bool _nephalemRiftRewardPending;
         private bool _nephalemRiftRewardObserved;
         private bool _nephalemRiftRewardLootSeen;
@@ -589,6 +596,7 @@ namespace Turbo.Plugins.s7o
             _lastCleanupClickFar = false;
             _wideCleanupCommittedSeed = 0;
             _cleanupLatched = false;
+            ResetConfirmedPostRift();
             _nephalemRiftRewardPending = false;
             _nephalemRiftRewardObserved = false;
             _nephalemRiftRewardLootSeen = false;
@@ -643,7 +651,6 @@ namespace Turbo.Plugins.s7o
             _autoUrshiHasRestorePoint = false;
             _autoUrshiRestorePoint = new NativePoint();
             _postRiftCleanupStartedMs = 0;
-            _autoUrshiGreaterRiftRank = 0;
             ResetAutoUrshiRewardBatch();
             ResetAutoUrshiReturnState();
         }
@@ -771,8 +778,6 @@ namespace Turbo.Plugins.s7o
 
                 if (Hud.Game.SpecialArea == SpecialArea.GreaterRift)
                 {
-                    TrackAutoUrshiGreaterRiftRank(Hud.Game.Me);
-
                     // A native kill notification may precede the final death
                     // animation. Arm confirmation; do not consume the reward window.
                     ArmGuardianRewardTimer(monster,Math.Max(1L,Hud.Game.CurrentRealTimeMilliseconds));
@@ -809,8 +814,6 @@ namespace Turbo.Plugins.s7o
                 ClearItemRecoveryState(false);
                 return;
             }
-
-            TrackAutoUrshiGreaterRiftRank(me);
 
             bool deathOrGhostSuspended = me.IsDead || me.IsDeadSafeCheck || IsLocalGhosted();
             if (deathOrGhostSuspended)
@@ -854,7 +857,7 @@ namespace Turbo.Plugins.s7o
 
             _townSuspended = false;
             // Observe actual reward release even while another owner retains input.
-            if(_enabled && !_paused && _talkToUrshiAfterLoot && _guardianRewardPending)
+            if (_enabled && !_paused && _guardianRewardPending)
                 UpdateGuardianRewardTimer(Hud.Game.CurrentRealTimeMilliseconds);
             // Ask before any restore/recovery/new pickup can seize an owner's in-flight cursor.
             if (!CanOptionalInputOwnersYieldForPickup())
@@ -878,6 +881,12 @@ namespace Turbo.Plugins.s7o
                 ClearMaterialHoverState(true);
                 return;
             }
+
+            IActor urshi;
+            bool searchedForUrshi;
+            bool confirmedPostRift = IsConfirmedPostRift(me, out urshi, out searchedForUrshi);
+            if (confirmedPostRift && PausePostRiftForDamage(me, now))
+                return;
 
             if (HandleActiveStuckPickupResync(now))
             {
@@ -906,7 +915,7 @@ namespace Turbo.Plugins.s7o
                 return;
             }
 
-            if (ShouldPauseForGoblinPack(now))
+            if (!confirmedPostRift && ShouldPauseForGoblinPack(now))
             {
                 _lootBurstCleanupUntilMs = 0;
                 ClearMaterialHoverState(true);
@@ -969,7 +978,9 @@ namespace Turbo.Plugins.s7o
 
             IActor protectedChest = GetUnopenedProtectedChest();
             bool protectedChestBlocked = protectedChest != null;
-            bool postRiftCleanup = !protectedChestBlocked && IsPostRiftCleanup();
+            if (!searchedForUrshi)
+                urshi = GetUrshiActor();
+            bool postRiftCleanup = !protectedChestBlocked && IsPostRiftCleanup(confirmedPostRift, urshi);
             TrackPostRiftCleanupWindow(postRiftCleanup, now);
             bool lootBurstCleanup = !protectedChestBlocked && IsLootBurstCleanup(now);
             bool nephalemRiftRewardCleanup = !protectedChestBlocked && _nephalemRiftRewardObserved &&
@@ -984,9 +995,11 @@ namespace Turbo.Plugins.s7o
                 ? PostRiftLootRangeYards()
                 : (lootBurstCleanup ? _eventPickupRangeYards : normalRange);
             int freeSlots = SafeFreeSlots();
-            IActor urshi = GetUrshiActor();
             TrackAutoUrshiReturnState(postRiftCleanup, now, urshi);
             BeginAutoUrshiRewardBatch(postRiftCleanup, now, urshi != null);
+            if (postRiftCleanup)
+                ResumeRewardPickupBeforeUrshiTalk(now);
+
             var visibleCandidates = Hud.Game.Items
                 .Where(i => i != null && i.Location == ItemLocation.Floor && IsProjectedFloorItemVisible(i) && !IsExcludedPickup(i) && !IsSuppressedDroppedItem(i, now) && !IsCleanupStuckIgnored(i, now) && !IsProtectedChestRisk(i, protectedChest) && i.CentralXyDistanceToMe <= range)
                 .Select(i => new LootCandidate(i, WantedPriority(i), IsUrshiRisk(i, urshi)))
@@ -1044,7 +1057,14 @@ namespace Turbo.Plugins.s7o
                     if (!TryCommitAutoUrshiHandoff(now))
                         return;
 
-                    if(TryMapNavigateUrshi(now))return;
+                    if ((_autoUrshiHoverClickAtMs != 0 || ShouldProbeNearbyUrshi(urshi, now, playerMoving)) &&
+                        TryTalkToUrshiAfterLoot(now, urshi, preferMapFallback: _autoUrshiMapHoverBlocked))
+                    {
+                        if (_autoUrshiActorPathActive) ClearLootNavigation();
+                        return;
+                    }
+
+                    if (!_autoUrshiActorPathActive && TryMapNavigateUrshi(now)) return;
 
                     if ((_autoUrshiActorPathActive || _autoUrshiReturning) &&
                         !UpdateAutoUrshiApproachProgress(now))
@@ -1207,6 +1227,8 @@ namespace Turbo.Plugins.s7o
                     _postRiftCleanupStartedMs = now;
                     _autoUrshiHandoffCommitted = false;
                     ResetAutoUrshiRewardBatch();
+                    if (_guardianRewardCompletedAt != 0 && _guardianRewardWorld == Hud.Game.Me.WorldId)
+                        _autoUrshiRewardGateStartedMs = _guardianRewardCompletedAt;
                 }
                 return;
             }
@@ -1358,44 +1380,6 @@ namespace Turbo.Plugins.s7o
                 }
             }
             catch { }
-        }
-
-        private void TrackAutoUrshiGreaterRiftRank(IPlayer me)
-        {
-            try
-            {
-                if (me == null) return;
-                uint rank = me.InGreaterRiftRank;
-                if (rank > 0)
-                    _autoUrshiGreaterRiftRank = rank > (uint)int.MaxValue ? int.MaxValue : (int)rank;
-            }
-            catch { }
-        }
-
-        private int AutoUrshiGreaterRiftRank()
-        {
-            if (_autoUrshiGreaterRiftRank > 0)
-                return _autoUrshiGreaterRiftRank;
-
-            try
-            {
-                IPlayer me = Hud != null && Hud.Game != null ? Hud.Game.Me : null;
-                if (me != null)
-                {
-                    uint rank = me.InGreaterRiftRank;
-                    if (rank > 0)
-                        return rank > (uint)int.MaxValue ? int.MaxValue : (int)rank;
-                }
-            }
-            catch { }
-
-            return 0;
-        }
-
-        private bool IsBelowLegendaryRewardMinimumRank()
-        {
-            int rank = AutoUrshiGreaterRiftRank();
-            return rank > 0 && rank < AutoUrshiLegendaryRewardMinRank;
         }
 
         private void ObserveAutoUrshiLegendaryRewards(long now)
@@ -4292,13 +4276,11 @@ private void TrackAutoUrshiNavigationWorld()
                     Hud == null || Hud.Window == null)
                     return false;
 
-                // Do not treat an actor whose own projected center is masked by HUD UI
-                // as clickable merely because an offset probe happens to fall outside it.
-                // Approach first; once Urshi is safely inside the world viewport, the
-                // normal offset probes can select the actor without UI-edge jitter.
+                // Prefer approach when the center is under UI. Once ground approach
+                // has rejected a point, let the guarded NPC probes try safe offsets.
                 int centerX = (int)Math.Round((double)urshi.ScreenCoordinate.X + Hud.Window.Offset.X);
                 int centerY = (int)Math.Round((double)urshi.ScreenCoordinate.Y + Hud.Window.Offset.Y);
-                if (!IsAutoUrshiTalkPointClear(centerX, centerY))
+                if (!IsAutoUrshiTalkPointClear(centerX, centerY) && _autoUrshiRejectedReturnProbes == 0)
                     return false;
 
                 int x, y;
@@ -4323,6 +4305,7 @@ private void TrackAutoUrshiNavigationWorld()
         private long _lootNavNextAlternateCheck;
         private int _lootNavCastTimeoutMs;
         private IWorldCoordinate _autoUrshiMobilityAim;
+        private bool _autoUrshiDashRetargeted;
         private uint _autoUrshiMobilitySkill;
         private long _autoUrshiMobilityAimAt, _autoUrshiMobilityBlockedUntil;
         private enum LootMobilityKind { GroundDash, CorridorDash, SpeedBoost }
@@ -4430,7 +4413,8 @@ private void TrackAutoUrshiNavigationWorld()
             _lootNavKind=null;_lootNavGoal=_lootNavWaypoint=_lootNavProgressPoint=null;_lootNavEpoch=null;
             _lootNavWorld=_lootNavAcd=_lootNavDoor=0;_lootNavProbeTick=0;_lootNavCasting=false;
             _lootNavProgressAt=_lootNavNextClick=_lootNavNextAlternateCheck=0;_lootNavReplans=0;
-            _autoUrshiMobilityAim=null; _autoUrshiMobilitySkill=0;
+            ClearAutoUrshiMobilityAim();
+            _autoUrshiMapHoverBlocked = false;
         }
         private Dictionary<string,object> LootMapStatus()
         {
@@ -4869,6 +4853,52 @@ private void TrackAutoUrshiNavigationWorld()
         {
             if(_autoUrshiMobilityAim==null)return;
             _autoUrshiMobilityAim=null; _autoUrshiMobilitySkill=0; _lootNavProbeTick=0;
+            _autoUrshiDashRetargeted = false;
+        }
+
+        private static bool IsMobilityHoverBlocked(bool urshiDash, ActionKey key, uint world,
+            IActor hoveredActor, bool monsterHovered)
+        {
+            if (monsterHovered) return true;
+            if (hoveredActor == null) return false;
+            // LMB can interact with the NPC. Keyboard and right-skill Dash keep
+            // the validated aim and use the normal skill input.
+            return !urshiDash || key == ActionKey.LeftSkill ||
+                hoveredActor.WorldId != world || !IsUrshiActor(hoveredActor);
+        }
+
+        private bool TryRetargetUrshiDash(IPlayerSkill skill, IWorldCoordinate blockedPoint, int blockedX, int blockedY, long now)
+        {
+            if (_autoUrshiDashRetargeted || _autoUrshiMobilityAim == null || _lootNavGoal == null)
+                return false;
+
+            LootMobilityKind kind;
+            float reach;
+            if (!TryGetAutoUrshiMobility(skill, out kind, out reach)) return false;
+            var from = Hud.Game.Me.FloorCoordinate;
+            double length = from.XYDistanceTo(blockedPoint);
+            if (length < 6) return false;
+
+            double distance = from.XYDistanceTo(_lootNavGoal);
+            float shiftX = (float)(-(blockedPoint.Y - from.Y) * 4 / length);
+            float shiftY = (float)((blockedPoint.X - from.X) * 4 / length);
+            for (int side = -1; side <= 1; side += 2)
+            {
+                var shifted = blockedPoint.Offset(side * shiftX, side * shiftY, 0);
+                var landing = CheckAutoUrshiMobilityPoint(from, shifted, _lootNavGoal, distance, kind, reach);
+                int x, y;
+                if (landing == null || !TryProjectAutoUrshiGroundPoint(landing.X, landing.Y, landing.Z, out x, out y) ||
+                    (Math.Abs(x - blockedX) <= 6 && Math.Abs(y - blockedY) <= 6))
+                    continue;
+
+                _autoUrshiDashRetargeted = true;
+                _autoUrshiMobilityAim = landing;
+                _autoUrshiMobilityAimAt = now;
+                _lootNavProbeTick = 0;
+                return true;
+            }
+
+            return false;
         }
 
         private bool TryAdvanceAutoUrshiMobility(IWorldCoordinate from,IWorldCoordinate goal,
@@ -4936,7 +4966,8 @@ private void TrackAutoUrshiNavigationWorld()
         }
 
         [System.Diagnostics.Conditional("S7O_AUTOLOOT_URSHI_DIAGNOSTICS")]
-        private void TraceAutoUrshiMobility(string reason,double distance,IPlayerSkill skill,long now)
+        private void TraceAutoUrshiMobility(string reason,double distance,IPlayerSkill skill,long now,
+            IActor hoveredActor = null,bool monsterHovered = false)
         {
 #if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
             if(reason==_autoUrshiLastMobilityTrace && now-_autoUrshiLastMobilityTraceAt<1000)return;
@@ -4944,6 +4975,8 @@ private void TrackAutoUrshiNavigationWorld()
             try {
                 Hud.TextLog.Log("s7o_AutoLoot_Urshi", "URSHI_MOBILITY reason="+reason+" yards="+distance.ToString("0.0")
                     +" skill="+(skill==null?"none":skill.SnoPower.Sno.ToString())
+                    +(hoveredActor!=null && hoveredActor.SnoActor!=null ? " hoverActor="+hoveredActor.SnoActor.Sno : "")
+                    +(monsterHovered ? " hoverMonster=true" : "")
                     +" world="+Hud.Game.Me.WorldId+" tick="+Hud.Game.CurrentGameTick,false,true);
             } catch { }
 #endif
@@ -4976,6 +5009,9 @@ private void TrackAutoUrshiNavigationWorld()
                     }
                     return true;
                 }
+                // A staged mobility aim now owns the cursor. Discard any
+                // earlier NPC probe left over from a map-unavailable frame.
+                if (skill != null && _lootNavKind == "urshi") ClearAutoUrshiTalkHover();
                 _lootNavProbeX=x;_lootNavProbeY=y;_lootNavProbeTick=Hud.Game.CurrentGameTick;DiagNavigationWait("cursor-staged",point,x,y,now);return true;
             }
             if(Hud.Game.CurrentGameTick==_lootNavProbeTick)return true;
@@ -4993,20 +5029,37 @@ private void TrackAutoUrshiNavigationWorld()
             }
             if(skill==null) {
                 if(door!=null?!door.IsSelected:GetSelectedActorSafe()!=null||Hud.Game.SelectedMonster2!=null){
+                    if (door == null && _lootNavKind == "urshi")
+                        _autoUrshiMapHoverBlocked = true;
                     DiagNavigationWait("hover-blocked",point,x,y,now);
                     if(door==null)RejectLootWalkPoint(point,"hover-blocked");
                     return true;
                 }
+                if (_lootNavKind == "urshi") _autoUrshiMapHoverBlocked = false;
                 MouseLeftClick();
                 if(_lootNavKind=="loot" && _lootWalkPoint!=null && point.XYDistanceTo(_lootWalkPoint)<0.25f)
                 { _lootWalkSentAt=now;_lootWalkSentFrom=Hud.Game.Me.FloorCoordinate.Offset(0,0,0); }
             } else {
-                bool urshi=_lootNavKind=="urshi";
-                if(GetSelectedActorSafe()!=null||Hud.Game.SelectedMonster2!=null) {
-                    if(urshi) {
-                        ClearAutoUrshiMobilityAim(); _autoUrshiMobilityBlockedUntil=now+1500;
-                        TraceAutoUrshiMobility("landing-hover-blocked",Hud.Game.Me.FloorCoordinate.XYDistanceTo(_lootNavGoal),skill,now);
-                    } else _lootNavMobilityBlockedUntil=now+1500;
+                bool urshi = _lootNavKind == "urshi";
+                bool urshiDash = urshi && skill.SnoPower.Sno == Hud.Sno.SnoPowers.Monk_DashingStrike.Sno;
+                var hoveredActor = GetSelectedActorSafe();
+                bool monsterHovered = Hud.Game.SelectedMonster2 != null;
+                if (IsMobilityHoverBlocked(urshiDash, skill.Key, Hud.Game.Me.WorldId, hoveredActor, monsterHovered))
+                {
+                    if (urshi)
+                    {
+                        TraceAutoUrshiMobility("landing-hover-blocked", Hud.Game.Me.FloorCoordinate.XYDistanceTo(_lootNavGoal),
+                            skill, now, hoveredActor, monsterHovered);
+                        if (urshiDash && TryRetargetUrshiDash(skill, point, x, y, now))
+                        {
+                            TraceAutoUrshiMobility("landing-retargeted", Hud.Game.Me.FloorCoordinate.XYDistanceTo(_lootNavGoal),
+                                skill, now, hoveredActor, monsterHovered);
+                            return true;
+                        }
+                        ClearAutoUrshiMobilityAim();
+                        _autoUrshiMobilityBlockedUntil = now + 1500;
+                    }
+                    else _lootNavMobilityBlockedUntil = now + 1500;
                     return false;
                 }
                 if(!PulseLootNavigationSkill(skill)) {
@@ -5024,7 +5077,8 @@ private void TrackAutoUrshiNavigationWorld()
                     || sno==Hud.Sno.SnoPowers.Crusader_FallingSword.Sno?900:AutoUrshiFastCastTimeoutMs;
                 _lootNavCastX=from.X;_lootNavCastY=from.Y;
                 if(speedBoost)_autoUrshiMobilityBlockedUntil=now+1200;
-                if(urshi)TraceAutoUrshiMobility(speedBoost?"speed-boost-sent":"cast-sent",from.XYDistanceTo(_lootNavGoal),skill,now);
+                if(urshi)TraceAutoUrshiMobility(speedBoost?"speed-boost-sent":"cast-sent",
+                    from.XYDistanceTo(_lootNavGoal),skill,now,hoveredActor);
             }
             _lootNavNextClick=now+AutoUrshiReturnClickDelayMs;
             _lastClickMs=now;_lastCleanupClickFar=true;
@@ -5072,9 +5126,16 @@ private void TrackAutoUrshiNavigationWorld()
 
             _autoUrshiReturning = true;
 
-            if (_autoUrshiReturnClicks >= AutoUrshiReturnMaxClicks)
+            if (_autoUrshiReturnClicks + _autoUrshiRejectedReturnProbes >= AutoUrshiReturnMaxClicks)
             {
                 AbortAutoUrshiApproach(now);
+                return false;
+            }
+
+            if (s7o_InputReleaseArbiter.HasPendingRelease ||
+                (LootNavigationKeyState(1) & 0x8000) != 0 || (LootNavigationKeyState(2) & 0x8000) != 0)
+            {
+                _autoUrshiReturnProbeTick = 0;
                 return false;
             }
 
@@ -5086,7 +5147,7 @@ private void TrackAutoUrshiNavigationWorld()
             {
                 if (!TryGetAutoUrshiReturnPoint(out x, out y) || !TrySetCursorForWorldClick(x, y))
                 {
-                    AbortAutoUrshiApproach(now);
+                    RejectAutoUrshiReturnProbe(now);
                     return false;
                 }
                 _autoUrshiReturnProbeX = x;
@@ -5102,13 +5163,20 @@ private void TrackAutoUrshiNavigationWorld()
             x = _autoUrshiReturnProbeX;
             y = _autoUrshiReturnProbeY;
             _autoUrshiReturnProbeTick = 0;
-            // Ground is only an approach fallback, never an item/portal/monster click.
+            // Ground is only an approach fallback. A changed cursor or physical
+            // input yields without treating the underlying waypoint as blocked.
             if (now - _autoUrshiReturnProbeMs > CursorRestoreExpireMs || !GetCursorPos(out cursor) ||
                 Math.Abs(cursor.X - x) > 4 || Math.Abs(cursor.Y - y) > 4 ||
-                GetSelectedActorSafe() != null || Hud.Game.SelectedMonster2 != null ||
+                (LootNavigationKeyState(1) & 0x8000) != 0 || (LootNavigationKeyState(2) & 0x8000) != 0)
+            {
+                _nextAutoUrshiReturnMs = now + AutoUrshiReturnClickDelayMs;
+                return false;
+            }
+
+            if (GetSelectedActorSafe() != null || Hud.Game.SelectedMonster2 != null ||
                 !TrySetCursorForWorldClick(x, y))
             {
-                AbortAutoUrshiApproach(now);
+                RejectAutoUrshiReturnProbe(now);
                 return false;
             }
 
@@ -5120,6 +5188,13 @@ private void TrackAutoUrshiNavigationWorld()
             _lastClickMs = now;
             _lastCleanupClickFar = true;
             return true;
+        }
+
+        private void RejectAutoUrshiReturnProbe(long now)
+        {
+            BeginAutoUrshiApproach(now, false);
+            _autoUrshiRejectedReturnProbes++;
+            _nextAutoUrshiReturnMs = now + AutoUrshiReturnClickDelayMs;
         }
 
         private void BeginAutoUrshiApproach(long now, bool actorPath)
@@ -5240,6 +5315,7 @@ private void TrackAutoUrshiNavigationWorld()
         {
             _autoUrshiStallFallbackUsed = false;
             _autoUrshiReturnClicks = 0;
+            _autoUrshiRejectedReturnProbes = 0;
             _autoUrshiApproachSampleMs = now;
             _autoUrshiApproachSampleX = x;
             _autoUrshiApproachSampleY = y;
@@ -5257,6 +5333,7 @@ private void TrackAutoUrshiNavigationWorld()
 
         private void ResetAutoUrshiApproachSample()
         {
+            _autoUrshiRejectedReturnProbes = 0;
             _autoUrshiStallFallbackUsed = false;
             _autoUrshiApproachSampleMs = 0;
             _autoUrshiApproachSampleX = 0f;
@@ -5290,7 +5367,9 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
                 float distance=me.XYDistanceTo(_autoUrshiLastSeenX,_autoUrshiLastSeenY);
                 if(distance<AutoUrshiReturnMinClickYards||distance>AutoUrshiUnknownApproachMaxYards)return false;
                 // Map navigation owns known obstacles; missing coverage keeps the bounded native fallback.
-                for(float step=Math.Min(18f,distance);step>=AutoUrshiReturnMinClickYards;step-=6f) {
+                float firstStep = Math.Max(AutoUrshiReturnMinClickYards,
+                    Math.Min(18f, distance) - 6f * Math.Min(2, _autoUrshiRejectedReturnProbes));
+                for(float step=firstStep;step>=AutoUrshiReturnMinClickYards;step-=6f) {
                     float fraction=step/distance;
                     if(TryProjectAutoUrshiGroundPoint(me.X+(_autoUrshiLastSeenX-me.X)*fraction,
                         me.Y+(_autoUrshiLastSeenY-me.Y)*fraction,me.Z,out x,out y))return true;
@@ -5329,33 +5408,17 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
                 _autoUrshiRewardGateStartedMs == 0)
                 return false;
 
-            long gateAge = now - _autoUrshiRewardGateStartedMs;
-
-            // Sub-GR90 reward batches do not contain the ten legendary/set items used
-            // by the high-GR fast path. The Blood Shard wave arrives at the end of the
-            // native reward sequence, so once it is visible the handoff can commit and
-            // the existing post-commit filter will retain only protected late loot
-            // (ancient/primal and the established gem safeguards).
-            if (IsBelowLegendaryRewardMinimumRank() && _autoUrshiBloodShardRewardObserved)
-                return true;
-
+            // Reward cues describe the drop batch. Eligible items still on the floor
+            // must finish pickup before the handoff starts filtering ordinary loot.
             if (HasLiveAutoUrshiPrimaryReward())
                 return false;
 
-            // GR90+ keeps the proven ten-legendary fast path. Blood Shards are a
-            // second native completion cue when counting cannot establish the batch.
-            // Live primary rewards still block this path so late legendary/Ancient/Primal
-            // cleanup is never abandoned just because the shard wave appeared.
-            if (_autoUrshiObservedLegendaryRewardCount >= AutoUrshiLegendaryRewardMinObserved ||
-                _autoUrshiBloodShardRewardObserved)
-                return true;
-
-            // Preserve the proven bounded fallback for missed/late observations.
-            // Count/shard cues normally win first; this path prevents a stalled handoff.
-            return gateAge >= AutoUrshiHandoffFallbackMs;
+            return _autoUrshiObservedLegendaryRewardCount >= AutoUrshiLegendaryRewardMinObserved ||
+                _autoUrshiBloodShardRewardObserved ||
+                now - _autoUrshiRewardGateStartedMs >= AutoUrshiHandoffFallbackMs;
         }
 
-        private bool HasLiveAutoUrshiPrimaryReward()
+        private bool HasLiveAutoUrshiPrimaryReward(bool ignoredByHandoffOnly = false)
         {
             try
             {
@@ -5371,7 +5434,8 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
                 {
                     if (item == null || item.Location != ItemLocation.Floor || !IsProjectedFloorItemVisible(item))
                         continue;
-                    if (!IsAutoUrshiPrimaryReward(item) || IsExcludedPickup(item) ||
+                    if (!IsAutoUrshiPrimaryReward(item) || (ignoredByHandoffOnly && IsAutoUrshiHandoffLoot(item)) ||
+                        IsExcludedPickup(item) ||
                         IsSuppressedDroppedItem(item, now))
                         continue;
                     if (IsProtectedChestRisk(item, protectedChest) ||
@@ -5384,8 +5448,11 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
                         if (IsCleanupStuckIgnored(item, now))
                             continue;
 
+                        // Short hover/stack rotations should get another pickup attempt.
+                        // Longer backoffs still let an obstructed pickup yield to Urshi.
                         long retryAt;
-                        if (_retryAfterMs.TryGetValue(item.Seed, out retryAt) && now < retryAt)
+                        if (_retryAfterMs.TryGetValue(item.Seed, out retryAt) &&
+                            retryAt - now > UrshiRiskRotateItemMs)
                             continue;
                     }
 
@@ -5395,6 +5462,19 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
             catch { }
 
             return false;
+        }
+
+        private void ResumeRewardPickupBeforeUrshiTalk(long now)
+        {
+            // A reward can enter the viewport after we started toward Urshi.
+            // Once native interaction is acknowledged, the gem pane owns input.
+            if (!_autoUrshiHandoffCommitted || _autoUrshiTalkDone || !HasLiveAutoUrshiPrimaryReward(ignoredByHandoffOnly: true))
+                return;
+
+            _autoUrshiHandoffCommitted = false;
+            if (_lootNavKind == "urshi")
+                ClearLootNavigation();
+            AbortAutoUrshiTalkForVisibleLoot(now);
         }
 
         private int PostRiftLootRangeYards()
@@ -5465,11 +5545,23 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
         }
 
 
-        private bool TryTalkToUrshiAfterLoot(long now, IActor urshi)
+        private bool ShouldProbeNearbyUrshi(IActor urshi, long now, bool playerMoving)
+        {
+            // A verified actor click can use the game's pathfinder even when
+            // a nearby ground waypoint is masked by a pylon or another actor.
+            return _autoUrshiMapHoverBlocked && !_lootNavCasting && !_autoUrshiActorPathActive && !_autoUrshiReturning &&
+                (_autoUrshiHoverClickAtMs != 0 ||
+                    (!playerMoving && now >= _autoUrshiTalkCooldownUntilMs && now >= _nextAutoUrshiTalkMs &&
+                        urshi != null && urshi.CentralXyDistanceToMe < AutoUrshiMobilityMinYards &&
+                        IsAutoUrshiTalkActorClickable(urshi)));
+        }
+
+        private bool TryTalkToUrshiAfterLoot(long now, IActor urshi, bool preferMapFallback = false)
         {
             if (_autoUrshiReturning && _autoUrshiStallFallbackUsed) return false;
             if (_autoUrshiTalkDone || !_talkToUrshiAfterLoot || _autoUrshiApproachAborted ||
-                urshi == null || !IsAutoUrshiProjectedInViewport(urshi) || urshi.ScreenCoordinate == null)
+                urshi == null || urshi.WorldId != Hud.Game.Me.WorldId ||
+                !IsAutoUrshiProjectedInViewport(urshi) || urshi.ScreenCoordinate == null)
             {
                 ResetAutoUrshiTalkReadyState();
                 return false;
@@ -5495,16 +5587,33 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
                 return false;
             }
 
-            if (now < _autoUrshiTalkCooldownUntilMs || now < _nextAutoUrshiTalkMs)
+            if (_autoUrshiHoverClickAtMs == 0 && (now < _autoUrshiTalkCooldownUntilMs || now < _nextAutoUrshiTalkMs))
                 return false;
+
+            if (s7o_InputReleaseArbiter.HasPendingRelease || (LootNavigationKeyState(1) & 0x8000) != 0 ||
+                (LootNavigationKeyState(2) & 0x8000) != 0)
+            {
+                _autoUrshiHasRestorePoint = false;
+                ClearAutoUrshiTalkHover();
+                return true;
+            }
 
             if (_autoUrshiHoverClickAtMs != 0)
             {
-                if (now < _autoUrshiHoverClickAtMs)
+                if (now < _autoUrshiHoverClickAtMs || Hud.Game.CurrentGameTick == _autoUrshiHoverTick)
                     return true;
 
-                if (urshi.IsSelected && IsAutoUrshiTalkPointClear(_autoUrshiHoverX, _autoUrshiHoverY)
-                    && TrySetCursorForWorldClick(_autoUrshiHoverX, _autoUrshiHoverY))
+                NativePoint cursor;
+                if (!GetCursorPos(out cursor) || cursor.X != _autoUrshiHoverX || cursor.Y != _autoUrshiHoverY)
+                {
+                    _autoUrshiHasRestorePoint = false;
+                    ClearAutoUrshiTalkHover();
+                    _nextAutoUrshiTalkMs = now + AutoUrshiTalkProbeRetryMs;
+                    return true;
+                }
+
+                if (IsAutoUrshiHoverConfirmed(urshi, GetSelectedActorSafe(), Hud.Game.SelectedMonster2 != null)
+                    && IsAutoUrshiTalkPointClear(cursor.X, cursor.Y))
                 {
                     ResetAutoUrshiGemHandoffWatch();
                     CacheAccidentalUrshiClickPoint(urshi);
@@ -5515,7 +5624,11 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
                     _autoUrshiTalkLootCancelAttempts = 0;
                     _nextAutoUrshiTalkLootCancelMs = 0;
 
-                    RestoreAutoUrshiTalkCursor(now);
+                    if (_autoUrshiHasRestorePoint)
+                    {
+                        RestoreAutoUrshiTalkCursor(now);
+                        GuardPickupCursorRestore(cursor, urshi.WorldId);
+                    }
                     ClearAutoUrshiTalkHover();
                     _nextAutoUrshiTalkMs = now + AutoUrshiTalkClickDelayMs;
                     _lastClickMs = now;
@@ -5539,6 +5652,12 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
                     return false;
                 }
 
+                if (preferMapFallback)
+                {
+                    _autoUrshiTalkCooldownUntilMs = now + AutoUrshiTalkRetryCooldownMs;
+                    return false;
+                }
+
                 // Projection plus a UI-safe offset only proves that a probe point exists.
                 // If a full hover budget cannot select Urshi (for example because his
                 // projected actor is masked by the skill bar/portrait UI), approach until
@@ -5552,6 +5671,13 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
             }
 
             return BeginAutoUrshiTalkHoverProbe(now, urshi);
+        }
+
+        private static bool IsAutoUrshiHoverConfirmed(IActor urshi, IActor selectedActor, bool monsterSelected)
+        {
+            if (monsterSelected) return false;
+            return selectedActor == null ? urshi.IsSelected :
+                selectedActor.WorldId == urshi.WorldId && selectedActor.AcdId == urshi.AcdId && IsUrshiActor(selectedActor);
         }
 
         private bool BeginAutoUrshiTalkHoverProbe(long now, IActor urshi)
@@ -5576,6 +5702,7 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
             _autoUrshiHoverX = x;
             _autoUrshiHoverY = y;
             _autoUrshiHoverClickAtMs = now + AutoUrshiTalkHoverSettleMs;
+            _autoUrshiHoverTick = Hud.Game.CurrentGameTick;
             _autoUrshiTalkAttempts++;
             return true;
         }
@@ -5588,11 +5715,11 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
                 return false;
 
             float scale = UiScale();
-            for (int probe = 0; probe < 12; probe++)
+            for (int probe = 0; probe < AutoUrshiTalkMaxAttempts; probe++)
             {
                 float ox = 0f;
                 float oy = 0f;
-                int phase = ((attempt < 0 ? 0 : attempt) + probe) % 12;
+                int phase = ((attempt < 0 ? 0 : attempt) + probe) % AutoUrshiTalkMaxAttempts;
 
                 switch (phase)
                 {
@@ -5607,7 +5734,11 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
                     case 8: ox = 28f; oy = 0f; break;
                     case 9: ox = 0f; oy = -8f; break;
                     case 10: ox = -14f; oy = -8f; break;
-                    default: ox = 14f; oy = -8f; break;
+                    case 11: ox = 14f; oy = -8f; break;
+                    case 12: ox = 0f; oy = -20f; break;
+                    case 13: ox = -18f; oy = -20f; break;
+                    case 14: ox = 18f; oy = -20f; break;
+                    default: ox = 0f; oy = -32f; break;
                 }
 
                 int candidateX = (int)Math.Round((double)urshi.ScreenCoordinate.X + (double)Hud.Window.Offset.X + (double)(ox * scale));
@@ -5819,11 +5950,84 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
             catch { return false; }
         }
 
-        private bool IsPostRiftCleanup()
+        private void ResetConfirmedPostRift()
         {
+            _confirmedPostRiftWorld = 0;
+            _postRiftPreviousHealthPct = double.NaN;
+            _postRiftDamagePauseUntilMs = 0;
+        }
+
+        private bool IsConfirmedPostRift(IPlayer me, out IActor urshi, out bool searchedForUrshi)
+        {
+            urshi = null;
+            searchedForUrshi = false;
+            uint world = me.WorldId;
+            var area = Hud.Game.SpecialArea;
+            if (world == 0 || (area != SpecialArea.GreaterRift && area != SpecialArea.None))
+            {
+                if (_confirmedPostRiftWorld != 0) ResetConfirmedPostRift();
+                return false;
+            }
+
+            if (_confirmedPostRiftWorld == world && !_guardianRewardPending) return true;
+            if (_confirmedPostRiftWorld != 0 && _confirmedPostRiftWorld != world) ResetConfirmedPostRift();
+
+            // FreeHUD can clear GreaterRift during the Guardian's death animation.
+            // Keep same-world kill evidence until the usual area or town reset.
+            bool sameGuardianWorld = _guardianRewardWorld == world;
+            if (_guardianRewardCompletedAt != 0 && sameGuardianWorld)
+            {
+                _confirmedPostRiftWorld = world;
+                return true;
+            }
+
+            // If the area flag already cleared, require a recorded Guardian kill
+            // here before accepting Urshi as the missing reward confirmation.
+            bool awaitingSameWorldReward = sameGuardianWorld && _guardianRewardPending;
+            if ((area != SpecialArea.GreaterRift && !awaitingSameWorldReward) || Hud.Game.RiftPercentage < 100.0d)
+                return _confirmedPostRiftWorld == world;
+            urshi = GetUrshiActor();
+            searchedForUrshi = true;
+            if (urshi == null || urshi.WorldId != world) return _confirmedPostRiftWorld == world;
+            if (awaitingSameWorldReward)
+                CompleteGuardianRewardTimer(Hud.Game.CurrentRealTimeMilliseconds, "native-urshi-present");
+            _confirmedPostRiftWorld = world;
+            return true;
+        }
+
+        private bool PausePostRiftForDamage(IPlayer me, long now)
+        {
+            bool paused = now < _postRiftDamagePauseUntilMs;
+            var defense = me.Defense;
+            if (defense == null) return paused;
+            double healthPct = defense.HealthPct;
+            if (double.IsNaN(healthPct) || healthPct < 0.0 || healthPct > 100.0) return paused;
+
+            if (healthPct <= PostRiftDamagePauseHealthPct && healthPct < _postRiftPreviousHealthPct)
+            {
+                _postRiftDamagePauseUntilMs = now + PostRiftDamageQuietMs;
+                if (!paused)
+                {
+                    // Drop pending input and restart approach sampling after combat.
+                    // Keep confirmed rewards, retry budgets and the Urshi handoff.
+                    CancelPendingPickupInput();
+                    _autoUrshiActorPathActive = false;
+                    _autoUrshiReturning = false;
+                    ResetAutoUrshiApproachSample();
+                }
+            }
+            else if (healthPct >= PostRiftDamageResumeHealthPct)
+                _postRiftDamagePauseUntilMs = 0;
+
+            _postRiftPreviousHealthPct = healthPct;
+            return now < _postRiftDamagePauseUntilMs;
+        }
+
+        private bool IsPostRiftCleanup(bool confirmedPostRift, IActor urshi)
+        {
+            if (confirmedPostRift) return true;
             try
             {
-                IActor urshi = GetUrshiActor();
                 bool greaterRift = Hud.Game.SpecialArea == SpecialArea.GreaterRift;
                 if (!greaterRift && urshi == null)
                 {
