@@ -22,6 +22,9 @@ namespace Turbo.Plugins.s7o
     // macros, visual helpers, hotkeys, and persistent global plugin states.
     public class s7o_HUD_MENU : BasePlugin, IKeyEventHandler, IAfterCollectHandler, IInGameWorldPainter, IInGameTopPainter, IMouseClickHandler, IMouseClickBlocker, INewAreaHandler
     {
+        // Update this to the new GitHub release version when packaging the plugin pack.
+        private const string DefaultS7oVersion = "1.6.3";
+
         public bool MouseWheelScrollingEnabled = true;
         // Consume vertical wheel input over the HUD window. Set false to use the DirectInput-only reader.
         public bool BlockGameWheelOverMenu = true;
@@ -512,7 +515,6 @@ namespace Turbo.Plugins.s7o
         private const float AutoLootIndicatorBaseSize = 17f;
 
         private const int SettingsVersion = 22;
-        private const string DefaultS7oVersion = "1.6.2";
 
         // Legacy launcher coordinates retained for settings written before DOT_AUTO.
         private const float DefaultDotBaseX = 1452f;
@@ -762,7 +764,7 @@ namespace Turbo.Plugins.s7o
                 || _draggingScrollThumb || _draggingMacrosThumb || _draggingVisualThumb
                 || _draggingMainThumb || _draggingTtsScrollThumb || _draggingGlobalTtsSlider
                 || _draggingAutoGemSpecificScrollThumb || _playerBuffsHotkeyCapture
-                || _genMonkMeleeHotkeyCapture || _genMonkTargetControlCapture || _zbarbAutoSnapHotkeyCapture || _waveOfLightAssistCapture
+                || _genMonkMeleeHotkeyCapture || _genMonkTargetControlCapture || _zbarbAutoSnapHotkeyCapture || _waveOfLightAssistCapture || _zoomAwareKeyCapture >= 0
                 || _playerCoeHotkeyCapture || _playerCoeElementHotkeyCapture || _minimapHotkeyCapture
                 || _partyInspectorHotkeyCapture || _tipsPlayerMarkerHotkeyCapture
                 || _autoLootPauseHotkeyCapture || _pestilenceRgkJuggerHotkeyCapture
@@ -839,6 +841,8 @@ namespace Turbo.Plugins.s7o
         private Key _waveOfLightAssistKey = Key.Unknown;
         private bool _waveOfLightAssistEnabled = true;
         private bool _waveOfLightAssistCapture;
+        private bool _zoomAwareExpanded;
+        private int _zoomAwareKeyCapture = -1;
         private const string WaveOfLightAssistToggle = "macro:wol:toggle";
         private const string WaveOfLightAssistHotkey = "macro:wol:hotkey";
         private Key _zbarbAutoSnapHotkey = Key.Space;
@@ -846,6 +850,9 @@ namespace Turbo.Plugins.s7o
         private bool _zbarbAutoSnapExpanded = false;
         private bool _zdhHelperExpanded = false;
         private bool _genMonkExpanded = false;
+        private const string MonkDashPluginType = "MonkDashingStrikeHoldPlugin";
+        private bool _monkDashExpanded;
+        private readonly Dictionary<string, bool> _monkDashOverrides = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         private bool _impaleExpanded = false;
         private bool _genMonkMeleeHotkeyCapture, _genMonkTargetControlCapture;
         private int _zbarbAutoSnapConeDegrees = 30;
@@ -1907,6 +1914,8 @@ namespace Turbo.Plugins.s7o
             bool active = CanBlockMenuClicks();
             if (_waveOfLightAssistCapture && (!active || IsChatEntryOpen()))
                 EndWaveOfLightAssistCapture();
+            if (_zoomAwareKeyCapture >= 0 && (!active || !_visible || IsChatEntryOpen() || _showUpdateChangelog))
+                EndZoomAwareKeyCapture();
             if (!active)
             {
                 _menuClickRegions = null;
@@ -2100,6 +2109,12 @@ namespace Turbo.Plugins.s7o
                     _showUpdateChangelog = false;
                     _updateChangelogScrollOffset = 0;
                 }
+                return;
+            }
+
+            if (_zoomAwareKeyCapture >= 0)
+            {
+                CaptureZoomAwareKey(keyEvent);
                 return;
             }
 
@@ -2909,6 +2924,7 @@ namespace Turbo.Plugins.s7o
 
         private void HandleMenuClick(MenuLayout layout, float x, float y)
         {
+            if (_zoomAwareKeyCapture >= 0) EndZoomAwareKeyCapture();
             if (_waveOfLightAssistCapture && !string.Equals(FindToggleHit(x, y), WaveOfLightAssistHotkey, StringComparison.Ordinal))
                 EndWaveOfLightAssistCapture();
 
@@ -3587,6 +3603,9 @@ namespace Turbo.Plugins.s7o
             if (action == "toggles:plugin:sanctifiedimpale")
                 return TogglePluginByTypeName("IMPALE", "s7o_Impale");
 
+            if (action == "toggles:plugin:raimentdash")
+                return TogglePluginByTypeName(T("help.macro.raiment_dash.title", "Raiment Monk Dash"), MonkDashPluginType);
+
             if (action == "toggles:plugin:sanctifiedmonk")
                 return TogglePluginByTypeName("GEN MONK", "s7o_GenMonk");
             if (action == "main:plugin:dhstrafe" || action == "toggles:plugin:dhstrafe")
@@ -4177,6 +4196,12 @@ namespace Turbo.Plugins.s7o
             {
                 _zbarbAutoSnapHotkeyCapture = true;
                 _status = "PRESS Z-BARB AUTOSNAP HOTKEY";
+                return;
+            }
+
+            if (action.StartsWith("raimentdash:", StringComparison.Ordinal))
+            {
+                HandleMonkDashOptionAction(action);
                 return;
             }
 
@@ -4917,6 +4942,7 @@ namespace Turbo.Plugins.s7o
                 ApplyPersistedPluginStates();
                 ApplyDefaultPluginPerformancePolicy();
                 ApplyBoundPluginStatesFromPrimary();
+                ApplyMonkDashMenuSettings();
                 ApplyGlobalTtsSettings();
                 ApplyZBarbAutoSnapSettingsToPlugin();
                 ApplyHudMenuRuntimeControlledSettings(force);
@@ -10931,6 +10957,7 @@ namespace Turbo.Plugins.s7o
         {
             string[] p = action.Split(':');
             if (p.Length < 3) return;
+            if (p[1] == "zoomaware") { HandleZoomAwareVisualAction(p); return; }
             if(p[1]=="minimap") {HandleMinimapAction(p);return;}
             if(p[1]=="mapviewer") {
                 if(p[2]=="expand") {_mapViewerExpanded=!_mapViewerExpanded;return;}
@@ -11801,6 +11828,176 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                     &&controls.ContainsKey("diagnostics")&&controls["diagnostics"] is bool?controls:null;
             }catch {_mapViewerGet=null;_mapViewerPlugin=null;return null;}
         }
+        private Tuple<bool, bool, bool, Key, Key, Key, int[], Tuple<bool>> ZoomAwareControls()
+        {
+            var plugin = FindPluginByTypeName("s7o_ZoomAware");
+            if (plugin == null) return null;
+            try
+            {
+                return plugin.GetType().GetMethod("GetZoomMenuSettings")?.Invoke(plugin, null)
+                    as Tuple<bool, bool, bool, Key, Key, Key, int[], Tuple<bool>>;
+            }
+            catch { return null; }
+        }
+
+        private bool ConfigureZoomAware(string action, int index = -1, Key key = Key.Unknown)
+        {
+            var plugin = FindPluginByTypeName("s7o_ZoomAware");
+            if (plugin == null) return false;
+            try
+            {
+                return true.Equals(plugin.GetType().GetMethod("ConfigureZoomMenu")?
+                    .Invoke(plugin, new object[] { action, index, key }));
+            }
+            catch { return false; }
+        }
+
+        private void HandleZoomAwareVisualAction(string[] parts)
+        {
+            string action = parts[2];
+            if (action == "expand") { _zoomAwareExpanded = !_zoomAwareExpanded; return; }
+            int index = -1;
+            if (parts.Length > 3 && !int.TryParse(parts[3], out index)) return;
+            if (action == "capture")
+            {
+                CancelMenuHotkeyCaptures();
+                if (index >= 0 && index <= 2 && ConfigureZoomAware("capture"))
+                {
+                    _zoomAwareKeyCapture = index;
+                    _status = T("zoomaware.key_prompt", "Press an unused key. Escape cancels.");
+                }
+                return;
+            }
+            if (!ConfigureZoomAware(action, index)) return;
+            if (action == "custom" || action == "add")
+            {
+                var settings = ZoomAwareControls();
+                if (settings != null && settings.Item3)
+                {
+                    int count = settings.Item7.Length;
+                    // Custom mode reveals Add and the first preset. Subsequent adds reveal the new row.
+                    int row = count == 0 ? 6 : action == "add" ? 6 + count - (settings.Rest.Item1 ? 1 : 0) : 7;
+                    _visualScroll = Math.Min(row, Math.Max(_visualScroll, row - Math.Max(1, _visualVisibleItems) + 1));
+                    return;
+                }
+            }
+            ClampVisualScroll();
+        }
+
+        private void CaptureZoomAwareKey(IKeyEvent e)
+        {
+            if (IsCaptureCancelKey(e.Key)) { EndZoomAwareKeyCapture(); return; }
+            Keys key = KeyToWinKeys(e.Key);
+            if (key == Keys.None || key == Keys.ShiftKey || key == Keys.ControlKey || key == Keys.Menu
+                || key == Keys.LWin || key == Keys.RWin || key == KeyToWinKeys(MenuHotkey)
+                || e.ControlPressed || e.AltPressed || e.ShiftPressed
+                || !ConfigureZoomAware("key", _zoomAwareKeyCapture, e.Key))
+            {
+                _status = T("zoomaware.key_prompt", "Press an unused key. Escape cancels.");
+                return;
+            }
+            _zoomAwareKeyCapture = -1;
+            _status = TF("status.hotkey_set_to", "Hotkey set to {0}.", CaptureKeyLabel(e.Key));
+        }
+
+        private void EndZoomAwareKeyCapture()
+        {
+            if (_zoomAwareKeyCapture < 0) return;
+            _zoomAwareKeyCapture = -1;
+            ConfigureZoomAware("cancel");
+        }
+
+        private void DrawZoomAwareRow(RectangleF row, int rowIndex,
+            Tuple<bool, bool, bool, Key, Key, Key, int[], Tuple<bool>> controls, int part)
+        {
+            (rowIndex % 2 == 0 ? _bRow : _bRowAlt).DrawRectangle(row.Left, row.Top, row.Width, row.Height);
+            const string prefix = "visual:zoomaware:";
+            var state = new RectangleF(row.Right - (part == 0 ? 202f : 164f),
+                row.Top + 6f, 156f, row.Height - 12f);
+            string title, description = null, label, action, help = "visual.zoomaware";
+            float textRight = state.Left;
+            bool active = false;
+            switch (part)
+            {
+                case 0:
+                    title = T("zoomaware.title", "Zoom Aware");
+                    description = T("zoomaware.description", "Keeps overlays aligned at extended zoom. Requires access to Diablo III memory.");
+                    active = controls.Item1; label = DisplayText(active ? "ON" : "OFF"); action = "toggle";
+                    break;
+                case 1:
+                    title = T("zoomaware.zoomout", "Zoom Out");
+                    description = T("zoomaware.zoomout_description", "Turn off these zoom controls if you use another zoom tool.");
+                    help += "_zoomout";
+                    active = controls.Item2; label = DisplayText(active ? "ON" : "OFF"); action = "zoomout";
+                    break;
+                case 2: case 3: case 4:
+                    int slot = part - 2;
+                    title = slot == 0 ? T("zoomaware.toggle_key", "Toggle Zoom Hotkey")
+                        : slot == 1 ? T("zoomaware.in_key", "Zoom In Hotkey") : T("zoomaware.out_key", "Zoom Out Hotkey");
+                    help += slot == 0 ? "_toggle_key" : slot == 1 ? "_in_key" : "_out_key";
+                    description = slot == 0 ? T("zoomaware.toggle_brief", "Switch between 0.00 and this character's saved zoom.")
+                        : slot == 1 ? T("zoomaware.in_brief", "Move one step closer.")
+                        : T("zoomaware.out_brief", "Move one step farther out.");
+                    active = _zoomAwareKeyCapture == slot;
+                    label = active ? T("hud.text.press", "PRESS") :
+                        CaptureKeyLabel(slot == 0 ? controls.Item4 : slot == 1 ? controls.Item5 : controls.Item6);
+                    action = "capture:" + slot;
+                    break;
+                case 5:
+                    title = T("zoomaware.intervals", "Zoom Intervals");
+                    description = T("zoomaware.interval_mode", "Choose the default steps or build a list of custom presets.");
+                    help += "_intervals";
+                    active = controls.Item3;
+                    label = active ? T("zoomaware.custom", "Custom") : T("zoomaware.default", "Default 0.25");
+                    action = "custom";
+                    break;
+                case 6:
+                    title = T("zoomaware.presets", "Custom Zoom Presets");
+                    description = T("zoomaware.add_brief", "Add a zoom stop. 0.00 is always included.");
+                    help += "_add";
+                    label = T("zoomaware.add", "Add"); action = "add";
+                    break;
+                default:
+                    int index = part - 7;
+                    title = T("zoomaware.interval", "Zoom Level");
+                    help += "_preset";
+                    description = T("zoomaware.preset_brief", "Adjust this zoom level or delete it.");
+                    label = T("zoomaware.delete", "Delete");
+                    action = "delete:" + index;
+                    var stepper = new RectangleF(state.Left - 158f, state.Top, 150f, state.Height);
+                    textRight = stepper.Left;
+                    SetHoverHelpContext("cat:" + help, title);
+                    if (index == controls.Item7.Length - 1)
+                    {
+                        var pulse = new RectangleF(stepper.Left - 122f, state.Top, 114f, state.Height);
+                        textRight = pulse.Left;
+                        DrawGlossButton(pulse, T("zoomaware.pulse_only", "Pulse Only"), controls.Rest.Item1, false, true);
+                        RegisterToggleHit(prefix + "pulse", pulse);
+                    }
+                    DrawToggleStepper(stepper, (controls.Item7[index] / 100f).ToString("+0.00;-0.00;0.00", CultureInfo.CurrentCulture),
+                        prefix + "minus:" + index, prefix + "plus:" + index, true, 28f, 4f, plusOnLeft: true);
+                    RegisterHoverHelp("row", new RectangleF(stepper.Left + 32f, stepper.Top, stepper.Width - 64f, stepper.Height));
+                    break;
+            }
+
+            SetHoverHelpContext("cat:" + help, title);
+            RegisterHoverHelp("row", row);
+            float x = row.Left + (part == 0 ? 12f : 28f);
+            DrawOutlinedTextAt(_fRowTitle, _fRowTitleShadow, title, x, row.Top + 8f);
+            if (description != null)
+            {
+                var lines = WrapToggleDescription(description, ApproxCharsForToggleDescription(textRight - x - 12f), 3);
+                for (int i = 0; i < lines.Length && i < 3; i++)
+                    DrawOutlinedTextAt(_fRowText, _fRowTextShadow, lines[i], x, row.Top + 29f + 15f * i);
+            }
+            DrawGlossButton(state, label, active, false, true);
+            RegisterToggleHit(prefix + action, state);
+            if (part != 0) return;
+            var expand = new RectangleF(row.Right - 38f, state.Top, 30f, state.Height);
+            DrawGlossButton(expand, _zoomAwareExpanded ? "-" : "+", _zoomAwareExpanded, false, true);
+            RegisterToggleHit(prefix + "expand", expand);
+        }
+
         private void DrawMapViewerRow(RectangleF r,int rowIdx,Dictionary<string,object> controls,bool debugRow)
         {
             (rowIdx%2==0?_bRow:_bRowAlt).DrawRectangle(r.Left,r.Top,r.Width,r.Height);
@@ -12068,11 +12265,13 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
         {
             DrawToggleStepper(r, s7o_Localization.DisplayButton(label) + " " + valueText, minusAction, plusAction, true, 24f, 4f);
         }
-        private void DrawToggleStepper(RectangleF r, string centerText, string minusAction, string plusAction, bool enabled, float buttonWidth, float gap)
+        private void DrawToggleStepper(RectangleF r, string centerText, string minusAction, string plusAction, bool enabled, float buttonWidth, float gap, bool plusOnLeft = false)
         {
-            RectangleF minus = new RectangleF(r.Left, r.Top, buttonWidth, r.Height);
-            RectangleF plus = new RectangleF(r.Right - buttonWidth, r.Top, buttonWidth, r.Height);
-            RectangleF center = new RectangleF(minus.Right + gap, r.Top, Math.Max(30f, r.Width - buttonWidth * 2f - gap * 2f), r.Height);
+            var left = new RectangleF(r.Left, r.Top, buttonWidth, r.Height);
+            var right = new RectangleF(r.Right - buttonWidth, r.Top, buttonWidth, r.Height);
+            var minus = plusOnLeft ? right : left;
+            var plus = plusOnLeft ? left : right;
+            var center = new RectangleF(left.Right + gap, r.Top, Math.Max(30f, r.Width - buttonWidth * 2f - gap * 2f), r.Height);
 
             DrawGlossButton(minus, "-", enabled && IsVisualButtonFlashActive(minusAction), false, enabled);
             DrawGlossButton(center, centerText, false, false, enabled);
@@ -13753,11 +13952,14 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             ordered.AddRange(favIdx);
             ordered.AddRange(mainIdx);
 
-            // Map Viewer is optional and fixed above language; neither enters favorites.
+            var zoomControls = ZoomAwareControls();
+            int zoomRows = zoomControls == null ? 0 : !_zoomAwareExpanded ? 1
+                : 6 + (zoomControls.Item3 ? 1 + zoomControls.Item7.Length : 0);
+            // Zoom Aware, Map Viewer, and HUD Language keep fixed positions above favorites.
             var mapControls=MapViewerControls();
             int mapRows=mapControls==null?0:(_mapViewerExpanded?2:1);
             // Count fixed rows, favorites, the favorites-end separator, and normal rows.
-            int totalItems = mapRows+(languageFeatureIndex >= 0 ? 1 : 0);
+            int totalItems = zoomRows+mapRows+(languageFeatureIndex >= 0 ? 1 : 0);
             if (languageFeatureIndex >= 0 && fexpanded[languageFeatureIndex])
                 totalItems += GetCustomVisualExpandedRowCount("hudlanguage");
             totalItems += (favIdx.Count > 0 ? 1 : 0);
@@ -13780,7 +13982,16 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             int itemIdx = 0;
             float drawY = listTop;
 
-            // Optional first feature, including its child, participates in the same scroll indices.
+            for (int part = 0; part < zoomRows; part++)
+            {
+                if (itemIdx >= _visualScroll)
+                {
+                    if (drawY >= clipTop && drawY + VisualListSlotH <= clipBot)
+                        DrawZoomAwareRow(new RectangleF(x, drawY, w, VisualListSlotH - 8f), ri, zoomControls, part);
+                    drawY += VisualListSlotH;
+                }
+                ri++; itemIdx++;
+            }
             for(int part=0;part<mapRows;part++) {
                 if(itemIdx>=_visualScroll) {
                     if(drawY>=clipTop&&drawY+VisualListSlotH<=clipBot)
@@ -13993,7 +14204,8 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             public int    ZBarbOptionKind;
             public bool   IsImpaleAimOption;
             public bool   IsImpaleSelector;
-            public bool   IsGenMonkSelector;
+            public bool   IsGenMonkSelector, IsMonkDashSelector;
+            public MonkDashMenuOption MonkDashOption;
             public bool   IsGenMonkChild;
             public int    GenMonkOptionKind;
             public bool   IsZdhHelperSelector;
@@ -14096,7 +14308,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
         {
             float extra=0;
             bool expand=entry.IsPestilenceSelector||entry.IsInariusSelector||entry.IsAutoLootSelector||entry.IsInventoryDropSelector
-                ||entry.IsZBarbSelector||entry.IsZdhHelperSelector||entry.IsGenMonkSelector||entry.IsImpaleSelector;
+                ||entry.IsZBarbSelector||entry.IsZdhHelperSelector||entry.IsGenMonkSelector||entry.IsImpaleSelector||entry.IsMonkDashSelector;
             if(expand)extra+=42;
             if(entry.HasHotkeyButton)extra+=expand?96:94;
             return Math.Max(40,width-205-extra);
@@ -14184,7 +14396,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             if (item.Entry.IsZBarbChild)
                 return ZBarbConeChildSlotH;
 
-            if (item.Entry.IsZdhHelperChild || item.Entry.IsGenMonkChild || item.Entry.IsImpaleAimOption)
+            if (item.Entry.IsZdhHelperChild || item.Entry.IsGenMonkChild || item.Entry.IsImpaleAimOption || item.Entry.MonkDashOption != null)
                 return ZdhHelperChildSlotH;
 
             if (item.Kind == MacroListItemKind.Section) return MacroHeaderH + 8f;
@@ -14239,6 +14451,12 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             if (entry.IsImpaleAimOption)
             {
                 DrawImpaleAimOptionRow(slot, entry);
+                return;
+            }
+
+            if (entry.MonkDashOption != null)
+            {
+                DrawMonkDashChildRow(slot, entry, rowIdx);
                 return;
             }
 
@@ -14353,7 +14571,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
 
             RectangleF stateR = new RectangleF(rr.Right - stateW - 8f, rr.Top + 6f, stateW, rr.Height - 12f);
             RectangleF expandR = RectangleF.Empty;
-            if (entry.IsPestilenceSelector || entry.IsInariusSelector || entry.IsAutoLootSelector || entry.IsInventoryDropSelector || entry.IsZBarbSelector || entry.IsZdhHelperSelector || entry.IsGenMonkSelector || entry.IsImpaleSelector)
+            if (entry.IsPestilenceSelector || entry.IsInariusSelector || entry.IsAutoLootSelector || entry.IsInventoryDropSelector || entry.IsZBarbSelector || entry.IsZdhHelperSelector || entry.IsGenMonkSelector || entry.IsImpaleSelector || entry.IsMonkDashSelector)
             {
                 expandR = new RectangleF(stateR.Left - 34f - buttonGap, rr.Top + 6f, 34f, rr.Height - 12f);
             }
@@ -14361,14 +14579,14 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             RectangleF hotkeyR = RectangleF.Empty;
             if (entry.HasHotkeyButton)
             {
-                float hotkeyLeft = ((entry.IsPestilenceSelector || entry.IsInariusSelector || entry.IsAutoLootSelector || entry.IsInventoryDropSelector || entry.IsZBarbSelector || entry.IsZdhHelperSelector || entry.IsGenMonkSelector || entry.IsImpaleSelector) && expandR != RectangleF.Empty)
+                float hotkeyLeft = ((entry.IsPestilenceSelector || entry.IsInariusSelector || entry.IsAutoLootSelector || entry.IsInventoryDropSelector || entry.IsZBarbSelector || entry.IsZdhHelperSelector || entry.IsGenMonkSelector || entry.IsImpaleSelector || entry.IsMonkDashSelector) && expandR != RectangleF.Empty)
                     ? (expandR.Left - hotkeyW - hotkeyExpandGap)
                     : (stateR.Left - hotkeyW - buttonGap);
                 hotkeyR = new RectangleF(hotkeyLeft, rr.Top + 6f, hotkeyW, rr.Height - 12f);
             }
 
             float textX = starR.Right + 10f;
-            float textRight = entry.HasHotkeyButton ? hotkeyR.Left - 10f : ((entry.IsPestilenceSelector || entry.IsInariusSelector || entry.IsAutoLootSelector || entry.IsInventoryDropSelector || entry.IsZdhHelperSelector || entry.IsGenMonkSelector || entry.IsImpaleSelector) ? expandR.Left - 10f : stateR.Left - 10f);
+            float textRight = entry.HasHotkeyButton ? hotkeyR.Left - 10f : ((entry.IsPestilenceSelector || entry.IsInariusSelector || entry.IsAutoLootSelector || entry.IsInventoryDropSelector || entry.IsZdhHelperSelector || entry.IsGenMonkSelector || entry.IsImpaleSelector || entry.IsMonkDashSelector) ? expandR.Left - 10f : stateR.Left - 10f);
             float textW = Math.Max(40f, textRight - textX);
 
             float textY=rr.Top+7f;
@@ -14442,6 +14660,12 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             {
                 DrawGlossButton(expandR, _impaleExpanded ? "-" : "+", _impaleExpanded, false, false);
                 RegisterToggleHit("sanctifiedimpale:expand", expandR);
+            }
+
+            if (entry.IsMonkDashSelector)
+            {
+                DrawGlossButton(expandR, _monkDashExpanded ? "-" : "+", _monkDashExpanded, false, false);
+                RegisterToggleHit("raimentdash:expand", expandR);
             }
 
             if (entry.IsGenMonkSelector)
@@ -14671,6 +14895,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                         AddGenMonkChildItems(items, true);
                     }
                     if (entry.IsImpaleSelector && _impaleExpanded)AddImpaleChildItems(items, true);
+                    if (entry.IsMonkDashSelector && _monkDashExpanded) AddMonkDashChildItems(items, true);
 
                     if (entry.IsAutoLootSelector && _autoLootExpanded)
                     {
@@ -14751,6 +14976,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                         AddGenMonkChildItems(items, false);
                     }
                     if (entry.IsImpaleSelector && _impaleExpanded)AddImpaleChildItems(items, false);
+                    if (entry.IsMonkDashSelector && _monkDashExpanded) AddMonkDashChildItems(items, false);
 
                     if (entry.IsPestilenceSelector && _pestilenceRgkExpanded)
                     {
@@ -14791,6 +15017,125 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
         {
             try { return Convert.ToInt32(plugin.GetType().GetField(field).GetValue(plugin),CultureInfo.InvariantCulture); }
             catch { return fallback; }
+        }
+
+
+        private sealed class MonkDashMenuOption
+        {
+            public readonly string Id, Property, Title, Description;
+
+            public MonkDashMenuOption(string id, string property, string title, string description)
+            {
+                Id = id;
+                Property = property;
+                Title = title;
+                Description = description;
+            }
+
+            public string HelpKey { get { return "help.macro.raiment_dash_" + Id; } }
+
+            public System.Reflection.PropertyInfo Find(IPlugin plugin)
+            {
+                var property = plugin == null ? null : plugin.GetType().GetProperty(Property);
+                var type = Id == "navigation" ? typeof(int) : typeof(bool);
+                return property != null && property.CanRead && property.CanWrite && property.PropertyType == type ? property : null;
+            }
+
+            public bool Read(IPlugin plugin, System.Reflection.PropertyInfo property)
+            {
+                object value = property.GetValue(plugin, null);
+                return Id == "navigation" ? (int)value == 2 : (bool)value;
+            }
+
+            public void Write(IPlugin plugin, System.Reflection.PropertyInfo property, bool value)
+            {
+                property.SetValue(plugin, Id == "navigation" ? (object)(value ? 2 : 0) : value, null);
+            }
+        }
+
+        private static readonly MonkDashMenuOption[] MonkDashMenuOptions =
+        {
+            new MonkDashMenuOption("doors", "OpenTravelDoors", "Break and Open Doors",
+                "Break doors with Dash when funded, or use the generator. Click doors and drawbridge controls that need interaction."),
+            new MonkDashMenuOption("portals", "UseAimedLevelPortals", "Enter Next Floor",
+                "Hold Dash toward a floor portal to approach and click it. Keep holding to resume on the next floor."),
+            new MonkDashMenuOption("navigation", "TravelAssistMode", "Navigation Assist",
+                "Steer around walls and corners along a verified route. Re-aim at any time.")
+        };
+
+        private void ApplyMonkDashMenuSettings()
+        {
+            if (_monkDashOverrides.Count == 0) return;
+            var plugin = FindPluginByTypeName(MonkDashPluginType);
+            foreach (var option in MonkDashMenuOptions)
+            {
+                bool value;
+                if (!_monkDashOverrides.TryGetValue(option.Id, out value)) continue;
+                var property = option.Find(plugin);
+                if (property != null) option.Write(plugin, property, value);
+            }
+        }
+
+        private void HandleMonkDashOptionAction(string action)
+        {
+            if (action == "raimentdash:expand")
+            {
+                _monkDashExpanded = !_monkDashExpanded;
+                SaveSettings();
+                return;
+            }
+
+            var option = MonkDashMenuOptions.FirstOrDefault(o => action == "raimentdash:option:" + o.Id);
+            if (option == null) return;
+            var plugin = FindPluginByTypeName(MonkDashPluginType);
+            var property = option.Find(plugin);
+            if (property == null) return;
+            bool next = !option.Read(plugin, property);
+            option.Write(plugin, property, next);
+            _monkDashOverrides[option.Id] = next;
+            _status = T(option.HelpKey + ".title", option.Title) + " " + DisplayText(next ? "ON" : "OFF");
+            SaveSettings();
+        }
+
+        private void AddMonkDashChildItems(List<MacroListItem> items, bool favoriteDisplay)
+        {
+            var plugin = FindPluginByTypeName(MonkDashPluginType);
+            foreach (var option in MonkDashMenuOptions)
+            {
+                if (option.Find(plugin) == null) continue;
+                items.Add(new MacroListItem
+                {
+                    Kind = MacroListItemKind.Entry,
+                    IsFavoriteDisplay = favoriteDisplay,
+                    Entry = new MacroEntry
+                    {
+                        Code = "raiment_dash_" + option.Id,
+                        Title = T(option.HelpKey + ".title", option.Title),
+                        Description = option.Description,
+                        MacroDescriptionKey = option.HelpKey + ".description",
+                        MonkDashOption = option
+                    }
+                });
+            }
+        }
+
+        private void DrawMonkDashChildRow(RectangleF r, MacroEntry entry, int rowIdx)
+        {
+            (rowIdx % 2 == 0 ? _bRowAlt : _bRow).DrawRectangle(r.Left, r.Top, r.Width, r.Height);
+            var option = entry.MonkDashOption;
+            var plugin = FindPluginByTypeName(MonkDashPluginType);
+            var property = option.Find(plugin);
+            bool on = property != null && option.Read(plugin, property);
+            var state = new RectangleF(r.Right - 128f, r.Top + 9f, 120f, r.Height - 18f);
+            float x = r.Left + 44f;
+            float width = Math.Max(40f, state.Left - x - 10f);
+            DrawOutlinedFittedText(_fRowText, _fRowTextShadow, _fSmall, _fSmallShadow,
+                "• " + entry.Title, x, r.Top + 7f, width);
+            string[] lines = WrapMeasuredDescription(_fSmall, GetMacroDescriptionDisplay(entry), width, 2);
+            for (int i = 0; i < lines.Length; i++)
+                DrawOutlinedTextAtRaw(_fSmall, _fSmallShadow, lines[i], x, r.Top + 28f + i * 16f);
+            DrawGlossButton(state, on ? "ON" : "OFF", on, false, false);
+            if (property != null) RegisterToggleHit("raimentdash:option:" + option.Id, state);
         }
 
         private void AddGenMonkChildItems(List<MacroListItem> items, bool favoriteDisplay)
@@ -15046,6 +15391,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
         private void CancelMenuHotkeyCaptures()
         {
             EndWaveOfLightAssistCapture();
+            EndZoomAwareKeyCapture();
             EndGenMonkHotkeyCapture();
             _capturingHotkey=false;_capturingHudHotkeyIdx=-1;
             _ttsCustomMessageHotkeyCaptureIndex=-1;_autoSkillKeybindCaptureSlot=-1;
@@ -15935,6 +16281,16 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                     Description=T("wol.assist.description", "Hold the assigned key to activate assist."),
                     Code="wave_of_light_assist", IsPlugin=true, HasHotkeyButton=true,
                     PluginAction=WaveOfLightAssistToggle, HotkeyAction=WaveOfLightAssistHotkey });
+            if (FindPluginByTypeName(MonkDashPluginType) != null)
+                allEntries.Add(new MacroEntry
+                {
+                    Title = T("help.macro.raiment_dash.title", "Raiment Monk Dash"),
+                    Description = "Hold Dashing Strike to preserve native charges. Requires the four-piece Raiment bonus and Shenlong’s set.",
+                    MacroDescriptionKey = "help.macro.raiment_dash.description",
+                    Code = "raiment_dash", IsPlugin = true, IsMonkDashSelector = true,
+                    PluginTypeNames = new[] { MonkDashPluginType },
+                    PluginAction = "toggles:plugin:raimentdash"
+                });
             AddAutoSkillEntries(allEntries,"Monk");
             int necromancerStart = allEntries.Count;
             allEntries.Add(new MacroEntry { Title="Pestilence RGK",     Description="AutoSiphon Power Shift + Pestilence target assist. Expand for options.",
@@ -17369,6 +17725,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
         private void HideMenuStateOnly()
         {
             EndWaveOfLightAssistCapture();
+            EndZoomAwareKeyCapture();
             EndGenMonkHotkeyCapture();
             DisposeMenuWheel();
             ReleaseLeftMouseForMenuBoundary();
@@ -20424,6 +20781,13 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 lines.Add("AUTO_LOOT_EXPANDED=" + _autoLootExpanded.ToString(CultureInfo.InvariantCulture));
                 lines.Add("ZDH_HELPER_EXPANDED=" + _zdhHelperExpanded.ToString(CultureInfo.InvariantCulture));
                 lines.Add("SANCTIFIED_MONK_EXPANDED=" + _genMonkExpanded.ToString(CultureInfo.InvariantCulture));
+                lines.Add("RAIMENT_DASH_EXPANDED=" + _monkDashExpanded.ToString(CultureInfo.InvariantCulture));
+                foreach (var option in MonkDashMenuOptions)
+                {
+                    bool value;
+                    if (_monkDashOverrides.TryGetValue(option.Id, out value))
+                        lines.Add("RAIMENT_DASH_OPTION_" + option.Id.ToUpperInvariant() + "=" + value.ToString(CultureInfo.InvariantCulture));
+                }
                 lines.Add("SANCTIFIED_IMPALE_EXPANDED=" + _impaleExpanded.ToString(CultureInfo.InvariantCulture));
                 lines.Add("AUTO_LOOT_ENABLED=" + _autoLootEnabled.ToString(CultureInfo.InvariantCulture));
                 lines.Add("AUTO_LOOT_PAUSE_HOTKEY=" + _autoLootPauseHotkey.ToString());
@@ -20748,8 +21112,13 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
         {
             bool settingsMigrationApplied = false;
             bool s7oVersionSettingFound = false;
+            bool updateSavedS7oVersion = false;
+            Version bundledVersion = Version.Parse(DefaultS7oVersion);
+            _s7oInstalledVersion = DefaultS7oVersion;
             bool? savedDotAuto = null;
             _loadedSettingsVersion = 0;
+            _monkDashExpanded = false;
+            _monkDashOverrides.Clear();
             _collapsedMacroSections.Clear();
             _favorites.Clear();
             _pluginEnabledOverrides.Clear();
@@ -20797,7 +21166,8 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                         Version parsed;
                         if (Version.TryParse(val, out parsed))
                         {
-                            _s7oInstalledVersion = parsed.ToString();
+                            updateSavedS7oVersion = parsed < bundledVersion;
+                            _s7oInstalledVersion = updateSavedS7oVersion ? DefaultS7oVersion : parsed.ToString();
                             s7oVersionSettingFound = true;
                         }
                     }
@@ -21167,6 +21537,18 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                     else if (string.Equals(key, "SANCTIFIED_IMPALE_EXPANDED", StringComparison.OrdinalIgnoreCase))
                     {
                         _impaleExpanded = ParseBool(val, _impaleExpanded);
+                    }
+                    else if (string.Equals(key, "RAIMENT_DASH_EXPANDED", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _monkDashExpanded = ParseBool(val, _monkDashExpanded);
+                    }
+                    else if (key.StartsWith("RAIMENT_DASH_OPTION_", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string id = key.Substring("RAIMENT_DASH_OPTION_".Length);
+                        bool value;
+                        if (bool.TryParse(val, out value) &&
+                            MonkDashMenuOptions.Any(o => string.Equals(o.Id, id, StringComparison.OrdinalIgnoreCase)))
+                            _monkDashOverrides[id] = value;
                     }
                     else if (string.Equals(key, "SANCTIFIED_MONK_EXPANDED", StringComparison.OrdinalIgnoreCase))
                     {
@@ -21691,6 +22073,8 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                         else if (settingsMigrationApplied)
                             LogDebug("Default plugin policy migrated to settings version " + SettingsVersion.ToString(CultureInfo.InvariantCulture) + ".");
                     }
+                    else if (updateSavedS7oVersion)
+                        TrySetS7oInstalledVersion(_s7oInstalledVersion);
                 }
                 catch { }
             }
