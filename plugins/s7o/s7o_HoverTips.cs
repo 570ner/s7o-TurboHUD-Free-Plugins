@@ -179,6 +179,10 @@ namespace Turbo.Plugins.s7o
             { "macro.wizard_archon_eliteordensity", new HelpText("Archon","Activates Archon on elites or dense packs (off by default).") },
             { "macro.exit_archon_plugin", new HelpText("Exit Archon","Leave Archon early with its assigned hotkey, rather than waiting for the form to expire.") },
             { "macro.sanctified_impale_plugin", new HelpText("Sanctified Impale / Multishot","Maintain Strafe with the equipped sanctified spender. Combat mode adds aimed casts; Speed mode primes the spender once and avoids repeated manual shots.") },
+            { "macro.raiment_dash", new HelpText("Raiment Monk Dash","Hold Dashing Strike to preserve native charges. Requires the four-piece Raiment bonus and Shenlong’s set.") },
+            { "macro.raiment_dash_doors", new HelpText("Break and Open Doors","Break doors with Dash when Spirit allows, or use a generator. Click doors and drawbridge controls that need interaction.") },
+            { "macro.raiment_dash_portals", new HelpText("Enter Next Floor","Hold Dash toward a floor portal to approach and click it. Keep holding to resume on the next floor.") },
+            { "macro.raiment_dash_navigation", new HelpText("Navigation Assist","Steer around walls and corners along a verified route. Re-aim at any time.") },
             { "macro.sanctified_monk_plugin", new HelpText("Sanctified Raiment Monk","Maintain generator and Dash buffs while attacking. Optional target assistance approaches enemies and helps choose combat positions.") },
             { "macro.pestilence_rgk_autosnap", new HelpText("AutoSnap","Aim toward the selected combat target while you hold Corpse Lance.") },
             { "macro.pestilence_rgk_autosiphon", new HelpText("AutoSiphon","Briefly use Siphon Blood while Corpse Lance is held to build or refresh Power Shift.") },
@@ -237,6 +241,18 @@ namespace Turbo.Plugins.s7o
             { "macro.zdh_labels", new HelpText("Elite Labels","Show compact Iceblink, damage-buff and Marked for Death indicators below eligible elite health bars.") },
             { "macro.zdh_uptime", new HelpText("Uptime Stats","Show how consistently the tracked support effects are active while eligible elites are being fought.") },
             { "visual.hudlanguage", new HelpText("HUD Language","Choose the language used by supported HUD text. Restart HUD after selecting it.") },
+            { "visual.zoomaware", new HelpText("Zoom Aware","Keeps overlays aligned at extended zoom. Requires access to Diablo III memory.") },
+            { "visual.zoomaware_zoomout", new HelpText("Zoom Out","Enables Zoom Aware's zoom hotkeys. Turn this off when another tool controls zoom and you still want aligned overlays.") },
+            { "visual.zoomaware_toggle_key", new HelpText("Toggle Zoom Hotkey","Click to rebind. Z by default switches between 0.00 and the last zoom saved for this character.") },
+            { "visual.zoomaware_in_key", new HelpText("Zoom In Hotkey","Click to rebind. 8 by default moves one step closer using the active interval list.") },
+            { "visual.zoomaware_out_key", new HelpText("Zoom Out Hotkey","Click to rebind. 9 by default moves one step farther out using the active interval list.") },
+            { "visual.zoomaware_intervals", new HelpText("Zoom Intervals","Default uses 0.25 steps down to -3.00. Custom uses only your presets and 0.00. The preset editor uses 0.25 steps down to -5.00 and 0.50 down to -10.00.") },
+            { "visual.zoomaware_add", new HelpText("Custom Zoom Presets","Add the next available level near your last preset. Use plus or minus to adjust it. 0.00 is always included.") },
+            { "visual.zoomaware_pulse", new HelpText("Pulse Only","Use the last preset for a brief look farther out. Tap Zoom Out at your widest regular preset. The camera briefly holds the pulse level, then glides back to your previous zoom.") },
+            { "visual.zoomaware_preset", new HelpText("Zoom Level","This preset is a stop for the Zoom In and Zoom Out hotkeys while Custom is selected.") },
+            { "visual.zoomaware_minus", new HelpText("Decrease Zoom Level","Move this preset one step farther out. The step size depends on the zoom level, and existing levels are skipped.") },
+            { "visual.zoomaware_plus", new HelpText("Increase Zoom Level","Move this preset one step closer. The step size depends on the zoom level, and existing levels are skipped.") },
+            { "visual.zoomaware_delete", new HelpText("Delete Zoom Level","Remove this preset from the custom list. 0.00 stays available.") },
             { "visual.mapviewer", new HelpText("Map Viewer","Show the floor grid and obstacle outlines. Navigation helpers can still use the map when this display is hidden.") },
             { "visual.mapviewer_debug", new HelpText("Debug Logging","Save map troubleshooting information to a log. Leave this off unless you are investigating a problem.") },
             { "visual.minimap", new HelpText("Minimap","Toggle a movable expanded map with its hotkey. The default is the physical key left of 1. While expanded, arrow keys move it and + or - changes its zoom. The chosen color marks unexplored terrain; light outlines mark explored terrain and purple seams mark missing geometry. Entrance and exit hints appear when identified by available map data. Expand this row to change its key, color and opacity. Settings save automatically.") },
@@ -506,6 +522,8 @@ namespace Turbo.Plugins.s7o
             if(a.StartsWith("macro:toggle:"))return ParentKey("macro:"+action.Substring(action.LastIndexOf(':')+1));
             if(a.StartsWith("global:tts"))return a=="global:tts-toggle"?"shared.tts_enabled":"shared.tts_volume";
             if(a.StartsWith("toggles:cat:"))return a.EndsWith(":0")?"shared.visual":a.EndsWith(":1")?"shared.macros":"shared.tts_alerts";
+            if(a=="toggles:plugin:raimentdash")return "macro.raiment_dash";
+            if(a.StartsWith("raimentdash:option:",StringComparison.Ordinal))return "macro.raiment_dash_"+a.Substring("raimentdash:option:".Length);
             if(a.StartsWith("toggles:plugin:"))return ParentKey(a);
             if(a.StartsWith("affix:"))return "warning."+a.Substring(6);
             if(a.StartsWith("autogem:"))
@@ -555,6 +573,15 @@ namespace Turbo.Plugins.s7o
                 if(a.StartsWith("visual:minimap:opacity:"))return "visual.minimap_opacity";
                 if(a.StartsWith("visual:tipstoggle:"))return ParentKey(a);
                 if(a.StartsWith("visual:toggle:"))return ParentKey("visual:"+a.Substring(14));
+                if(a.StartsWith("visual:zoomaware:",StringComparison.Ordinal))
+                {
+                    if(a.EndsWith(":expand",StringComparison.Ordinal))return Expand(label,out args);
+                    if(a=="visual:zoomaware:pulse")return "visual.zoomaware_pulse";
+                    if(a.StartsWith("visual:zoomaware:minus:",StringComparison.Ordinal))return "visual.zoomaware_minus";
+                    if(a.StartsWith("visual:zoomaware:plus:",StringComparison.Ordinal))return "visual.zoomaware_plus";
+                    if(a.StartsWith("visual:zoomaware:delete:",StringComparison.Ordinal))return "visual.zoomaware_delete";
+                    return pk;
+                }
                 if(a.StartsWith("visual:mapviewer:"))return a.EndsWith(":debug")?"visual.mapviewer_debug":a.EndsWith(":grid")?"visual.mapviewer":Expand(label,out args);
                 if(a=="visual:xppersist:toggle")return "visual.xptracker_persist";
                 if(a.StartsWith("visual:simhp:toggle:"))return a.EndsWith(":own")?"visual.simhp_own":"visual.simhp_party";
