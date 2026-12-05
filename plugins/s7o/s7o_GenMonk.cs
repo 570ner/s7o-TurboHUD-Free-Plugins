@@ -1028,6 +1028,7 @@ namespace Turbo.Plugins.s7o
             // Deliver a due Dash UP before targeting or an AutoLoot yield can delay it.
             if (_singleDashReleaseAt != 0) FinishPulse(Environment.TickCount);
             TraceAssistActivation("request");
+            if (YieldToManualDash()) return;
             RefreshClickUiRects();
             RefreshPylonGuard();
             if (_autoLootYieldPending)
@@ -1078,6 +1079,22 @@ namespace Turbo.Plugins.s7o
             // Movement submits its input first if both actions are due this update.
             if (mantraAssistHeld && !_assistEnding && AssistRequested())
                 TryAssistHealingMantra(now, true);
+        }
+
+        private bool YieldToManualDash()
+        {
+            if (AssistRequested()) return false;
+            var dash = Hud.Game.Me.Powers?.UsedMonkPowers?.DashingStrike;
+            if (dash == null || dash.Key == ActionKey.Unknown || s7o_GenMonkInput.Owns(dash.Key)
+                || !s7o_GenMonkInput.IsDown(dash.Key)) return false;
+
+            // The physical press owns aim and cast. Release only this plugin's inputs.
+            ReleaseHealingMantraPulse();
+            if (_pulse != ActionKey.Unknown || _selfDashKey != ActionKey.Unknown || _targetKey != ActionKey.Unknown)
+                CancelTarget();
+            if (_assistAttackKey != ActionKey.Unknown) ReleaseAssistAttack();
+            if (_assistActive) EndAssist();
+            return true;
         }
 
         private void RunCombatInputs(int now, bool mantraAssistHeld)
@@ -2399,7 +2416,7 @@ namespace Turbo.Plugins.s7o
                 : spirit <= DashIndicatorSpiritOrangeThreshold ? 1
                 : spirit <= DashIndicatorSpiritYellowThreshold ? 2 : 3;
             float centerX = Hud.Window.Size.Width * 0.5f + DashIndicatorOffsetX;
-            float centerY = Hud.Window.Size.Height * 0.5f + DashIndicatorOffsetY;
+            float centerY = DashIndicatorCenterY(me);
             if ((ShowDashChargeIndicator || ShowDashReserveBars) && _dashOutlineBrush != null && _dashGlossBrush != null)
             {
                 var dash = me.Powers.UsedMonkPowers.DashingStrike;
@@ -2458,6 +2475,44 @@ namespace Turbo.Plugins.s7o
                     font.DrawText(layout, x, y);
                 }
             }
+        }
+
+        private float DashIndicatorCenterY(IPlayer player)
+        {
+            float height = Hud.Window.Size.Height;
+            float defaultY = height * 0.5f + DashIndicatorOffsetY;
+            var floor = player.FloorCoordinate;
+            if (floor == null) return defaultY;
+
+            float center = DashIndicatorProjectedY(floor, height);
+            if (float.IsNaN(center)) return defaultY;
+            float radius = Math.Max(player.RadiusBottom, player.RadiusScaled);
+            float bottom = center;
+            if (radius > 0f && !float.IsInfinity(radius))
+            {
+                // X and Y can both point down on screen. Their summed extents
+                // bound the projected ground hitbox even at diagonal camera angles.
+                float downX = DashIndicatorDownExtent(center, height, floor.Offset(radius, 0f, 0f), floor.Offset(-radius, 0f, 0f));
+                float downY = DashIndicatorDownExtent(center, height, floor.Offset(0f, radius, 0f), floor.Offset(0f, -radius, 0f));
+                bottom += downX + downY;
+            }
+
+            float indicatorTop = Math.Max(4f, DashIndicatorRadius) + 2f;
+            return Math.Max(defaultY, bottom + indicatorTop + 8f);
+        }
+
+        private static float DashIndicatorProjectedY(IWorldCoordinate point, float height)
+        {
+            var screen = point == null ? null : point.ToScreenCoordinate(true, true);
+            if (screen == null || float.IsNaN(screen.Y) || screen.Y < 0f || screen.Y > height) return float.NaN;
+            return screen.Y;
+        }
+
+        private static float DashIndicatorDownExtent(float center, float height, IWorldCoordinate first, IWorldCoordinate second)
+        {
+            float a = DashIndicatorProjectedY(first, height);
+            float b = DashIndicatorProjectedY(second, height);
+            return Math.Max(float.IsNaN(a) ? 0f : a - center, Math.Max(0f, float.IsNaN(b) ? 0f : b - center));
         }
 
         public void PaintTopInGame(ClipState clipState)
