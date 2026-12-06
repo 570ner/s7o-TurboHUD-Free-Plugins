@@ -3012,6 +3012,8 @@ button.third_gem=第3颗
 
 button.fourth_gem=第4颗
 
+button.manual=手动
+
 overlay.autogem.warning_iceblink=冰闪不能自动升级到 25 级以上。
 
 overlay.autogem.warning_manual=请手动升级。
@@ -3031,6 +3033,14 @@ overlay.autogem.warning_missing_specific=你没有所选的指定宝石。
 overlay.autogem.warning_choose_gem=请选择其他宝石。
 
 overlay.autogem.warning_none=当前规则下没有可升级的宝石。
+
+overlay.autogem.manual_select_gem=将鼠标指向一颗宝石并按 F3 进行升级。
+
+overlay.autogem.manual_wait_result=请等待当前升级结果后再选择其他宝石。
+
+overlay.autogem.manual_identify_failed=无法识别光标下的宝石。请再次按 F3。
+
+overlay.autogem.manual_mode_selected=宝石升级模式：手动
 
 overlay.inventory.press=按
 

@@ -3012,6 +3012,8 @@ button.third_gem=3ª GEMMA
 
 button.fourth_gem=4ª GEMMA
 
+button.manual=MANUALE
+
 overlay.autogem.warning_iceblink=Rifrazione non può essere potenziata automaticamente oltre il grado 25.
 
 overlay.autogem.warning_manual=Potenziala manualmente.
@@ -3031,6 +3033,14 @@ overlay.autogem.warning_missing_specific=Non possiedi la gemma specifica selezio
 overlay.autogem.warning_choose_gem=Scegli un'altra gemma.
 
 overlay.autogem.warning_none=Nessuna gemma può essere potenziata con le regole attuali.
+
+overlay.autogem.manual_select_gem=Indica una gemma e premi F3 per potenziarla.
+
+overlay.autogem.manual_wait_result=Attendi il risultato del potenziamento in corso prima di selezionare un’altra gemma.
+
+overlay.autogem.manual_identify_failed=Impossibile identificare la gemma sotto il cursore. Premi di nuovo F3.
+
+overlay.autogem.manual_mode_selected=MODALITÀ POTENZIAMENTO GEMME: MANUALE
 
 overlay.inventory.press=Premi
 

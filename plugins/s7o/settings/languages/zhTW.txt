@@ -3012,6 +3012,8 @@ button.third_gem=第3颗
 
 button.fourth_gem=第4颗
 
+button.manual=手動
+
 overlay.autogem.warning_iceblink=冰霜閃耀無法自動升級到 25 級以上。
 
 overlay.autogem.warning_manual=請手動升級。
@@ -3031,6 +3033,14 @@ overlay.autogem.warning_missing_specific=你沒有選取的指定寶石。
 overlay.autogem.warning_choose_gem=請選擇其他寶石。
 
 overlay.autogem.warning_none=目前規則下沒有可升級的寶石。
+
+overlay.autogem.manual_select_gem=將游標移至寶石上並按 F3 進行升級。
+
+overlay.autogem.manual_wait_result=請等待目前升級結果完成後，再選擇其他寶石。
+
+overlay.autogem.manual_identify_failed=無法識別游標下的寶石。請再次按 F3。
+
+overlay.autogem.manual_mode_selected=寶石升級模式：手動
 
 overlay.inventory.press=按
 

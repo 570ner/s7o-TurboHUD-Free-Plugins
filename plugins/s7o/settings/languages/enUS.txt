@@ -3012,6 +3012,8 @@ button.third_gem=3RD GEM
 
 button.fourth_gem=4TH GEM
 
+button.manual=MANUAL
+
 overlay.autogem.warning_iceblink=Iceblink can't be upgraded past 25 automatically.
 
 overlay.autogem.warning_manual=Upgrade it manually.
@@ -3031,6 +3033,14 @@ overlay.autogem.warning_missing_specific=You do not have the selected specific g
 overlay.autogem.warning_choose_gem=Choose a different gem.
 
 overlay.autogem.warning_none=No gems can be upgraded under current rules.
+
+overlay.autogem.manual_select_gem=Select a gem and press F3 to upgrade it.
+
+overlay.autogem.manual_wait_result=Wait for the current upgrade result before selecting another gem.
+
+overlay.autogem.manual_identify_failed=Could not identify the gem under the cursor. Try F3 again.
+
+overlay.autogem.manual_mode_selected=AUTO GEM MODE: MANUAL
 
 overlay.inventory.press=Press
 

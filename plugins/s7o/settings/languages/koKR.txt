@@ -3012,6 +3012,8 @@ button.third_gem=3번째 보석
 
 button.fourth_gem=4번째 보석
 
+button.manual=수동
+
 overlay.autogem.warning_iceblink=결빙석은 25등급을 넘겨 자동 강화할 수 없습니다.
 
 overlay.autogem.warning_manual=수동으로 업그레이드하세요.
@@ -3031,6 +3033,14 @@ overlay.autogem.warning_missing_specific=선택한 지정 보석을 보유하고
 overlay.autogem.warning_choose_gem=다른 보석을 선택하세요.
 
 overlay.autogem.warning_none=현재 규칙으로 강화할 수 있는 보석이 없습니다.
+
+overlay.autogem.manual_select_gem=보석을 가리킨 후 F3 키를 눌러 강화하세요.
+
+overlay.autogem.manual_wait_result=다른 보석을 선택하기 전에 현재 강화 결과를 기다리세요.
+
+overlay.autogem.manual_identify_failed=커서 아래의 보석을 식별할 수 없습니다. F3 키를 다시 누르세요.
+
+overlay.autogem.manual_mode_selected=보석 자동 강화 모드: 수동
 
 overlay.inventory.press=누르기
 

@@ -135,7 +135,7 @@ namespace Turbo.Plugins.s7o
 
         private static void NormalizeSettings()
         {
-            AutoGemMode = Math.Max(0, Math.Min(4, AutoGemMode));
+            AutoGemMode = Math.Max(0, Math.Min(5, AutoGemMode));
             AutoGemSpecificSubMode = Math.Max(0, Math.Min(1, AutoGemSpecificSubMode));
             AutoGemTPDelayMs = ClampTPDelayMs(AutoGemTPDelayMs);
             AutoGemTPAnchorRemaining = ClampTPAnchorRemaining(AutoGemTPAnchorRemaining);
@@ -476,7 +476,7 @@ namespace Turbo.Plugins.s7o
         }
     }
 
-public class s7o_AutoGemUpgradeNavigator : BasePlugin, IAfterCollectHandler, IInGameTopPainter, INewAreaHandler
+public class s7o_AutoGemUpgradeNavigator : BasePlugin, IAfterCollectHandler, IInGameTopPainter, INewAreaHandler, IKeyEventHandler
     {
         public bool AutoStartEnabled { get; set; } = true;
         // Experimental pane-only input; false retains the established physical-mouse path.
@@ -541,6 +541,7 @@ public class s7o_AutoGemUpgradeNavigator : BasePlugin, IAfterCollectHandler, IIn
         private bool _lastMenuEnabled;
         private int _lastMenuMode = -1;
         private string _lastMenuSpecificName = string.Empty;
+        private bool _manualSelectionPending;
 
         public bool FullListVerificationMode { get; set; } = false;
         public bool AutoUpgradeAfterFullListVerification { get; set; } = false;
@@ -848,7 +849,7 @@ public class s7o_AutoGemUpgradeNavigator : BasePlugin, IAfterCollectHandler, IIn
         private void SyncMenuState()
         {
             bool enabled = s7o_AutoGemUpgradeState.AutoGemUpgradeEnabled;
-            int mode = Math.Max(0, Math.Min(4, s7o_AutoGemUpgradeState.AutoGemMode));
+            int mode = Math.Max(0, Math.Min(5, s7o_AutoGemUpgradeState.AutoGemMode));
             string specificName = (s7o_AutoGemUpgradeState.AutoGemSpecificName ?? string.Empty).Trim();
 
             bool changed = !_menuStateApplied
@@ -875,6 +876,19 @@ public class s7o_AutoGemUpgradeNavigator : BasePlugin, IAfterCollectHandler, IIn
             _lastMenuEnabled = enabled;
             _lastMenuMode = mode;
             _lastMenuSpecificName = specificName;
+        }
+
+        public void OnKeyEvent(IKeyEvent keyEvent)
+        {
+            if (!Enabled || keyEvent == null || !keyEvent.IsPressed
+                || keyEvent.Key != SharpDX.DirectInput.Key.F3
+                || !AutoStartEnabled || !IsManualMode()
+                || !Hud.Window.IsForeground
+                || !SafeUiVisible(_gemUpgradePane)
+                || SafeUiVisible(_chatEditLine))
+                return;
+
+            _manualSelectionPending = true;
         }
 
 public void AfterCollect()
@@ -977,6 +991,22 @@ public void AfterCollect()
                 return;
             }
 
+            if (IsManualMode())
+            {
+                if (_manualSelectionPending && _pendingInputKind == PendingInputKind.None)
+                {
+                    _manualSelectionPending = false;
+                    if (TryStartManualSelection(upgrades))
+                        return;
+                }
+
+                if (_target == null && !_autoRunning)
+                {
+                    _paneWarningMessage = "Select a gem and press F3 to upgrade it.";
+                    return;
+                }
+            }
+
             if (HandleSoftRestartWait())
                 return;
 
@@ -989,6 +1019,55 @@ public void AfterCollect()
                 CaptureNativeCells(); _stage=AutomationStage.VerificationComplete; return;
             }
             AdvanceNativeSelection();
+        }
+
+        private bool TryStartManualSelection(int upgrades)
+        {
+            if (upgrades <= 0 || _pendingInputKind != PendingInputKind.None)
+                return false;
+            if (_nativeAttemptKey != null && !NativeAttemptResolved())
+            {
+                _paneWarningMessage = "Wait for the current upgrade result before selecting another gem.";
+                return false;
+            }
+
+            _orderedGems.Clear();
+            _orderedGems.AddRange(BuildOrderedGemEntries());
+            RectangleF viewport = NativeViewport();
+            int cursorX = Hud.Window.CursorX;
+            int cursorY = Hud.Window.CursorY;
+            var hoveredCells = CaptureNativeCells()
+                .Where(cell => NativeVisible(cell, viewport) && viewport.Contains(cursorX, cursorY)
+                    && cell.Rect.Contains(cursorX, cursorY))
+                .ToList();
+            if (hoveredCells.Count != 1)
+            {
+                _paneWarningMessage = "Select a gem and press F3 to upgrade it.";
+                return false;
+            }
+
+            uint hoveredAcd = hoveredCells[0].Acd;
+            var matches = _orderedGems
+                .Where(gem => gem != null && gem.Item != null && (uint)gem.Item.AcdId == hoveredAcd)
+                .ToList();
+            if (matches.Count != 1)
+            {
+                _paneWarningMessage = "Could not identify the gem under the cursor. Try F3 again.";
+                return false;
+            }
+
+            GemOrderEntry chosen = matches[0];
+            _paneWarningMessage = string.Empty;
+            ClearSoftRestartWait(true);
+            BeginPlannedRetarget(new GemTarget
+            {
+                Name = GetGemName(chosen.Item),
+                Rank = GetConfirmedLowRank(chosen.Item),
+                AbsoluteIndex = chosen.AbsoluteIndex,
+                Reason = "manual selection",
+                Source = chosen,
+            });
+            return true;
         }
 
         private bool TryRequestTimedPortalDuringRun(int now)
@@ -1148,7 +1227,7 @@ public void AfterCollect()
                 {
                     if (AutoPercentMode && TryHandleAutoSuccessNoReadyCapStop(upgrades)) return;
                     if (IsLowestBalanceMode() && TryHandleLowestSuccessNoReadyCapStop(upgrades)) return;
-                    if (!AutoPercentMode && !IsLowestBalanceMode()
+                    if (!AutoPercentMode && !IsLowestBalanceMode() && !IsManualMode()
                         && TryHandlePersistentSuccessNoReadyCapStop(upgrades)) return;
                 }
                 if (_nativeConsumedTick != int.MinValue && buttonAnim == 27
@@ -1335,7 +1414,7 @@ public void AfterCollect()
                 }
             }
 
-            if (!AutoPercentMode && !IsLowestBalanceMode() && upgrades > 0)
+            if (!AutoPercentMode && !IsLowestBalanceMode() && !IsManualMode() && upgrades > 0)
             {
                 if (_persistentAwaitingResolution)
                 {
@@ -1538,9 +1617,15 @@ public void AfterCollect()
         private bool IsLowestBalanceMode()
         {
             return !AutoPercentMode
+                && !IsManualMode()
                 && !FastFallbackMode
                 && !PreferHighestNonMaxFirst
                 && string.IsNullOrWhiteSpace(ForcedGemNameExact);
+        }
+
+        private static bool IsManualMode()
+        {
+            return s7o_AutoGemUpgradeState.AutoGemMode == 5;
         }
 
 
@@ -3912,7 +3997,8 @@ private bool BeginKeyPulse(ushort virtualKey, int holdMs = InputPulseMs)
         private GemTarget PlanNativeNextTarget(int upgrades)
         {
             GemTarget planned=null;
-            if(AutoPercentMode)TryGetPlannedAutoTarget(upgrades,out planned,true);
+            if(IsManualMode())planned=_target;
+            else if(AutoPercentMode)TryGetPlannedAutoTarget(upgrades,out planned,true);
             else if(IsLowestBalanceMode())planned=GetLowestBalancePlannedTarget();
             else
             {
@@ -4240,6 +4326,7 @@ private bool TryPrepareConfirmedNativeSelection(int upgrades)
 
         private void ResetState()
         {
+            _manualSelectionPending = false;
             ResetMessageScroll(false);
             _preparedAcd=0;_prepositionAssumeSuccess=false;
             _nativeConfirmedPreparation=false;_preparedScrollTarget=0;

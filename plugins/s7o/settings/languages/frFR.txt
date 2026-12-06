@@ -3012,6 +3012,8 @@ button.third_gem=3E GEMME
 
 button.fourth_gem=4E GEMME
 
+button.manual=MANUEL
+
 overlay.autogem.warning_iceblink=Instagel ne peut pas être améliorée automatiquement au-delà du rang 25.
 
 overlay.autogem.warning_manual=Améliorez-la manuellement.
@@ -3031,6 +3033,14 @@ overlay.autogem.warning_missing_specific=Vous ne possédez pas la gemme ciblée 
 overlay.autogem.warning_choose_gem=Choisissez une autre gemme.
 
 overlay.autogem.warning_none=Aucune gemme ne peut être améliorée avec les règles actuelles.
+
+overlay.autogem.manual_select_gem=Pointez une gemme et appuyez sur F3 pour l’améliorer.
+
+overlay.autogem.manual_wait_result=Attendez le résultat de l’amélioration en cours avant de sélectionner une autre gemme.
+
+overlay.autogem.manual_identify_failed=Impossible d’identifier la gemme sous le curseur. Appuyez à nouveau sur F3.
+
+overlay.autogem.manual_mode_selected=MODE D’AMÉLIORATION DES GEMMES : MANUEL
 
 overlay.inventory.press=Appuyez
 

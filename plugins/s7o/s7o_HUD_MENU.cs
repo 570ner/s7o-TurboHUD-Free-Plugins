@@ -3397,8 +3397,8 @@ namespace Turbo.Plugins.s7o
                 if (s7o_AutoGemUpgradeState.AutoGemMode < 0)
                     s7o_AutoGemUpgradeState.AutoGemMode = 0;
 
-                if (s7o_AutoGemUpgradeState.AutoGemMode > 4)
-                    s7o_AutoGemUpgradeState.AutoGemMode = 4;
+                if (s7o_AutoGemUpgradeState.AutoGemMode > 5)
+                    s7o_AutoGemUpgradeState.AutoGemMode = 5;
 
                 if (s7o_AutoGemUpgradeState.AutoGemSpecificSubMode < 0)
                     s7o_AutoGemUpgradeState.AutoGemSpecificSubMode = 0;
@@ -3931,7 +3931,7 @@ namespace Turbo.Plugins.s7o
                     if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out mode))
                     {
                         if (mode < 0) mode = 0;
-                        if (mode > 4) mode = 4;
+                        if (mode > 5) mode = 5;
 
                         s7o_AutoGemUpgradeState.AutoGemMode = mode;
 
@@ -3940,7 +3940,9 @@ namespace Turbo.Plugins.s7o
                             _autoGemSpecificExpanded = false;  // always collapse when switching away from SPECIFIC
                         }
 
-                        _status = "AUTO GEM MODE: " + AutoGemModeText(mode);
+                        _status = mode == 5
+                            ? T("overlay.autogem.manual_mode_selected", "AUTO GEM MODE: MANUAL")
+                            : "AUTO GEM MODE: " + AutoGemModeText(mode);
                         SaveAutoGemState();
                     }
                     return;
@@ -7727,7 +7729,7 @@ namespace Turbo.Plugins.s7o
 
             float gap = 6f;
             float btnY = modeRow.Top + 3f;
-            float btnW = (modeRow.Width - 12f - gap * 4f) / 5f;
+            float btnW = (modeRow.Width - 12f - gap * 5f) / 6f;
             float bx = modeRow.Left + 6f;
 
             DrawAutoGemModeButton("AUTO", 0, new RectangleF(bx, btnY, btnW, buttonH));
@@ -7739,6 +7741,8 @@ namespace Turbo.Plugins.s7o
             DrawAutoGemModeButton("LOW", 1, new RectangleF(bx, btnY, btnW, buttonH));
             bx += btnW + gap;
             DrawAutoGemModeButton("SPECIFIC", 4, new RectangleF(bx, btnY, btnW, buttonH));
+            bx += btnW + gap;
+            DrawAutoGemModeButton("MANUAL", 5, new RectangleF(bx, btnY, btnW, buttonH));
 
             y += rowH + rowGap;
 
@@ -9231,6 +9235,7 @@ namespace Turbo.Plugins.s7o
                 case 2: return "HIGHEST";
                 case 3: return "FAST 150";
                 case 4: return "SPECIFIC";
+                case 5: return "MANUAL";
                 default: return "AUTO";
             }
         }

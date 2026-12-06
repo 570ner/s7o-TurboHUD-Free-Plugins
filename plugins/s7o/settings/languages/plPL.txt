@@ -3012,6 +3012,8 @@ button.third_gem=3. KLEJNOT
 
 button.fourth_gem=4. KLEJNOT
 
+button.manual=RĘCZNY
+
 overlay.autogem.warning_iceblink=Lodowy Błysk nie może być automatycznie ulepszony powyżej rangi 25.
 
 overlay.autogem.warning_manual=Ulepsz ręcznie.
@@ -3031,6 +3033,14 @@ overlay.autogem.warning_missing_specific=Nie masz wybranego konkretnego klejnotu
 overlay.autogem.warning_choose_gem=Wybierz inny klejnot.
 
 overlay.autogem.warning_none=Żaden klejnot nie może zostać ulepszony przy obecnych zasadach.
+
+overlay.autogem.manual_select_gem=Wskaż klejnot i naciśnij F3, aby go ulepszyć.
+
+overlay.autogem.manual_wait_result=Poczekaj na wynik bieżącego ulepszenia przed wybraniem innego klejnotu.
+
+overlay.autogem.manual_identify_failed=Nie można rozpoznać klejnotu pod kursorem. Naciśnij ponownie F3.
+
+overlay.autogem.manual_mode_selected=TRYB ULEPSZANIA KLEJNOTÓW: RĘCZNY
 
 overlay.inventory.press=Naciśnij
 

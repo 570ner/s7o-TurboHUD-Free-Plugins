@@ -3012,6 +3012,8 @@ button.third_gem=3.ª GEMA
 
 button.fourth_gem=4.ª GEMA
 
+button.manual=MANUAL
+
 overlay.autogem.warning_iceblink=Destello Gélido no puede mejorarse automáticamente por encima de 25.
 
 overlay.autogem.warning_manual=Mejóralo manualmente.
@@ -3031,6 +3033,14 @@ overlay.autogem.warning_missing_specific=No tienes la gema específica seleccion
 overlay.autogem.warning_choose_gem=Elige otra gema.
 
 overlay.autogem.warning_none=Ninguna gema puede mejorarse con las reglas actuales.
+
+overlay.autogem.manual_select_gem=Apunta a una gema y pulsa F3 para mejorarla.
+
+overlay.autogem.manual_wait_result=Espera el resultado de la mejora actual antes de seleccionar otra gema.
+
+overlay.autogem.manual_identify_failed=No se pudo identificar la gema bajo el cursor. Pulsa F3 de nuevo.
+
+overlay.autogem.manual_mode_selected=MODO DE MEJORA DE GEMAS: MANUAL
 
 overlay.inventory.press=Pulsa
 

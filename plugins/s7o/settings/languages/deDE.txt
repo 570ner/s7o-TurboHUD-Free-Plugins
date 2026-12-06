@@ -3012,6 +3012,8 @@ button.third_gem=3. STEIN
 
 button.fourth_gem=4. STEIN
 
+button.manual=MANUELL
+
 overlay.autogem.warning_iceblink=Iceblink kann nicht automatisch über Stufe 25 aufgewertet werden.
 
 overlay.autogem.warning_manual=Manuell aufwerten.
@@ -3031,6 +3033,14 @@ overlay.autogem.warning_missing_specific=Der ausgewählte gezielte Edelstein ist
 overlay.autogem.warning_choose_gem=Wähle einen anderen Edelstein.
 
 overlay.autogem.warning_none=Kein Edelstein kann mit den aktuellen Regeln aufgewertet werden.
+
+overlay.autogem.manual_select_gem=Wähle einen Edelstein aus und drücke F3, um ihn aufzuwerten.
+
+overlay.autogem.manual_wait_result=Warte auf das Ergebnis der aktuellen Aufwertung, bevor du einen anderen Edelstein auswählst.
+
+overlay.autogem.manual_identify_failed=Der Edelstein unter dem Cursor konnte nicht erkannt werden. Drücke erneut F3.
+
+overlay.autogem.manual_mode_selected=AUTO-GEM-MODUS: MANUELL
 
 overlay.inventory.press=Drücke
 

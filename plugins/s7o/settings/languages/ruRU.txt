@@ -3012,6 +3012,8 @@ button.third_gem=3-Й КАМЕНЬ
 
 button.fourth_gem=4-Й КАМЕНЬ
 
+button.manual=ВРУЧНУЮ
+
 overlay.autogem.warning_iceblink=«Сияние льда» нельзя автоматически улучшить выше 25-го уровня.
 
 overlay.autogem.warning_manual=Улучшите вручную.
@@ -3031,6 +3033,14 @@ overlay.autogem.warning_missing_specific=Выбранного самоцвета
 overlay.autogem.warning_choose_gem=Выберите другой самоцвет.
 
 overlay.autogem.warning_none=По текущим правилам нельзя улучшить ни один самоцвет.
+
+overlay.autogem.manual_select_gem=Наведите курсор на самоцвет и нажмите F3, чтобы улучшить его.
+
+overlay.autogem.manual_wait_result=Дождитесь результата текущего улучшения, прежде чем выбирать другой самоцвет.
+
+overlay.autogem.manual_identify_failed=Не удалось определить самоцвет под курсором. Нажмите F3 ещё раз.
+
+overlay.autogem.manual_mode_selected=РЕЖИМ УЛУЧШЕНИЯ САМОЦВЕТОВ: ВРУЧНУЮ
 
 overlay.inventory.press=Нажмите
 

@@ -3012,6 +3012,8 @@ button.third_gem=3ª GEMA
 
 button.fourth_gem=4ª GEMA
 
+button.manual=MANUAL
+
 overlay.autogem.warning_iceblink=Clarão Gélido não pode ser aprimorada automaticamente acima do nível 25.
 
 overlay.autogem.warning_manual=Aprimore manualmente.
@@ -3031,6 +3033,14 @@ overlay.autogem.warning_missing_specific=Você não possui a gema específica se
 overlay.autogem.warning_choose_gem=Escolha outra gema.
 
 overlay.autogem.warning_none=Nenhuma gema pode ser aprimorada com as regras atuais.
+
+overlay.autogem.manual_select_gem=Aponte para uma gema e pressione F3 para aprimorá-la.
+
+overlay.autogem.manual_wait_result=Aguarde o resultado do aprimoramento atual antes de selecionar outra gema.
+
+overlay.autogem.manual_identify_failed=Não foi possível identificar a gema sob o cursor. Pressione F3 novamente.
+
+overlay.autogem.manual_mode_selected=MODO DE APRIMORAMENTO DE GEMAS: MANUAL
 
 overlay.inventory.press=Pressione
 
