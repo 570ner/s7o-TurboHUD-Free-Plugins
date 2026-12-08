@@ -3012,8 +3012,6 @@ button.third_gem=3번째 보석
 
 button.fourth_gem=4번째 보석
 
-button.manual=수동
-
 overlay.autogem.warning_iceblink=결빙석은 25등급을 넘겨 자동 강화할 수 없습니다.
 
 overlay.autogem.warning_manual=수동으로 업그레이드하세요.
@@ -3033,14 +3031,6 @@ overlay.autogem.warning_missing_specific=선택한 지정 보석을 보유하고
 overlay.autogem.warning_choose_gem=다른 보석을 선택하세요.
 
 overlay.autogem.warning_none=현재 규칙으로 강화할 수 있는 보석이 없습니다.
-
-overlay.autogem.manual_select_gem=보석을 가리킨 후 F3 키를 눌러 강화하세요.
-
-overlay.autogem.manual_wait_result=다른 보석을 선택하기 전에 현재 강화 결과를 기다리세요.
-
-overlay.autogem.manual_identify_failed=커서 아래의 보석을 식별할 수 없습니다. F3 키를 다시 누르세요.
-
-overlay.autogem.manual_mode_selected=보석 자동 강화 모드: 수동
 
 overlay.inventory.press=누르기
 
@@ -4089,17 +4079,11 @@ sanctified.spender.interval.description=전투 모드 전용. 조준 소모기 �
 macro.entry.sanctified_impale_auto_aim.description=적에게 올가미를 조준한 뒤 커서를 복원.
 
 macro.entry.sanctified_impale_cadence.description=전투 모드 전용. 조준 소모기 시전 간격.
-
 macro.entry.sanctified_monk_auto_dash.description=공격 중 진격타 효과를 갱신.
-
 macro.entry.sanctified_monk_self_dash.description=Shift: 제자리 진격타. 끄면 커서 방향. 보조는 대상 방향.
-
 macro.entry.sanctified_monk_melee_assist.description=누르면 접근 및 공격. 정예 우선. 놓으면 중지.
-
 playerbuffs.cheatdeath=죽음 방지 아이콘
-
 playerbuffs.cheatdeath.description=직업 및 추종자의 죽음 방지 효과 재사용 대기시간.
-
 # Context help for HUD Menu controls
 hover_tips.title=호버 팁
 help.shared.hover_tips.title=호버 팁
@@ -4156,6 +4140,12 @@ help.autogem.specific_auto.title=특정: 자동
 help.autogem.specific_auto.description=선택한 보석의 복사본 중에서 일반적인 AUTO 확률 규칙을 사용합니다. 더 높은 순위의 사본보다 확률이 더 높은 사본이 선호될 수 있습니다.
 help.autogem.specific_high.title=특정: 높음
 help.autogem.specific_high.description=선택한 보석의 적합한 복사본 중에서 업그레이드 확률이 낮더라도 가장 높은 등급을 선호합니다.
+button.pick=선택
+overlay.autogem.manual_mode=수동 모드
+overlay.autogem.manual_select_gem=보석을 클릭한 뒤 F3 키를 눌러 강화하세요.
+overlay.autogem.manual_gem_missing=선택한 보석을 사용할 수 없습니다.
+help.autogem.manual_pick.title=수동 모드
+help.autogem.manual_pick.description=우르시 창에서 보석을 클릭하세요. 그런 다음 커서를 소지품 창으로 옮기고 F3 키를 눌러도 됩니다. 이번 대균열에서는 선택한 보석만 강화합니다.
 help.autogem.anchor_three.title=3RD TP 앵커
 help.autogem.anchor_three.description=시도 횟수가 3회 남은 상태에서 업그레이드가 시작되면 포털 지연이 시작됩니다. 이는 실행의 세 번째 클릭이 아닌 남은 시도 횟수를 계산합니다.
 help.autogem.anchor_four.title=4TH TP 앵커

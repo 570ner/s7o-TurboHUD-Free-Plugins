@@ -3012,8 +3012,6 @@ button.third_gem=第3颗
 
 button.fourth_gem=第4颗
 
-button.manual=手動
-
 overlay.autogem.warning_iceblink=冰霜閃耀無法自動升級到 25 級以上。
 
 overlay.autogem.warning_manual=請手動升級。
@@ -3033,14 +3031,6 @@ overlay.autogem.warning_missing_specific=你沒有選取的指定寶石。
 overlay.autogem.warning_choose_gem=請選擇其他寶石。
 
 overlay.autogem.warning_none=目前規則下沒有可升級的寶石。
-
-overlay.autogem.manual_select_gem=將游標移至寶石上並按 F3 進行升級。
-
-overlay.autogem.manual_wait_result=請等待目前升級結果完成後，再選擇其他寶石。
-
-overlay.autogem.manual_identify_failed=無法識別游標下的寶石。請再次按 F3。
-
-overlay.autogem.manual_mode_selected=寶石升級模式：手動
 
 overlay.inventory.press=按
 
@@ -4089,17 +4079,11 @@ sanctified.spender.interval.description=僅戰鬥模式。瞄準消耗技能的�
 macro.entry.sanctified_impale_auto_aim.description=用縛影彈瞄準敵人，然後還原游標。
 
 macro.entry.sanctified_impale_cadence.description=僅戰鬥模式。瞄準消耗技能的施放間隔。
-
 macro.entry.sanctified_monk_auto_dash.description=攻擊時刷新瞬影打增益。
-
 macro.entry.sanctified_monk_self_dash.description=Shift：原地瞬影打。關閉：朝向游標。輔助：朝向目標。
-
 macro.entry.sanctified_monk_melee_assist.description=按住接近並攻擊，精英優先。放開停止。
-
 playerbuffs.cheatdeath=免死圖示
-
 playerbuffs.cheatdeath.description=職業及追隨者免死效果的冷卻計時。
-
 # Context help for HUD Menu controls
 hover_tips.title=懸停提示
 help.shared.hover_tips.title=懸停提示
@@ -4156,6 +4140,12 @@ help.autogem.specific_auto.title=具體：自動
 help.autogem.specific_auto.description=在所選寶石的副本中，使用正常的自動機會規則。機會較高的副本比等級較高的副本更受青睞。
 help.autogem.specific_high.title=具體：高
 help.autogem.specific_high.description=在所選寶石的合格副本中，優先選擇最高等級，即使其升級機會較低。
+button.pick=選擇
+overlay.autogem.manual_mode=手動模式
+overlay.autogem.manual_select_gem=點擊一顆寶石，再按 F3 進行升級。
+overlay.autogem.manual_gem_missing=所選寶石無法使用。
+help.autogem.manual_pick.title=手動模式
+help.autogem.manual_pick.description=在烏爾什面板中點擊一顆寶石。接著可以將游標移到物品欄，再按 F3。本次宏偉秘境只會升級你選中的寶石。
 help.autogem.anchor_three.title=3RD TP 錨
 help.autogem.anchor_three.description=當升級開始且剩下 3 次嘗試時啟動入口網站延遲。這會計算剩餘的嘗試次數，而不是執行的第三次點擊。
 help.autogem.anchor_four.title=4TH TP 錨

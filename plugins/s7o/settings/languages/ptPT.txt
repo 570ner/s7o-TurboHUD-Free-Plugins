@@ -3012,8 +3012,6 @@ button.third_gem=3ª GEMA
 
 button.fourth_gem=4ª GEMA
 
-button.manual=MANUAL
-
 overlay.autogem.warning_iceblink=Clarão Gélido não pode ser melhorada automaticamente acima do nível 25.
 
 overlay.autogem.warning_manual=Melhora manualmente.
@@ -3033,14 +3031,6 @@ overlay.autogem.warning_missing_specific=Não possui a gema específica selecion
 overlay.autogem.warning_choose_gem=Escolha outra gema.
 
 overlay.autogem.warning_none=Nenhuma gema pode ser melhorada com as regras atuais.
-
-overlay.autogem.manual_select_gem=Aponte para uma gema e prima F3 para a melhorar.
-
-overlay.autogem.manual_wait_result=Aguarde pelo resultado da melhoria atual antes de selecionar outra gema.
-
-overlay.autogem.manual_identify_failed=Não foi possível identificar a gema sob o cursor. Prima F3 novamente.
-
-overlay.autogem.manual_mode_selected=MODO DE MELHORIA DE GEMAS: MANUAL
 
 overlay.inventory.press=Prima
 
@@ -4089,17 +4079,11 @@ sanctified.spender.interval.description=Só Combate. Intervalo entre ataques de 
 macro.entry.sanctified_impale_auto_aim.description=Aponta Bolas ao inimigo e repõe o cursor.
 
 macro.entry.sanctified_impale_cadence.description=Só Combate. Intervalo entre ataques de gasto apontados.
-
 macro.entry.sanctified_monk_auto_dash.description=Renova os bónus de Investida durante os ataques.
-
 macro.entry.sanctified_monk_self_dash.description=Shift: no lugar. Desligado: ao cursor. Assistência: ao alvo.
-
 macro.entry.sanctified_monk_melee_assist.description=Mantém para aproximar e atacar. Elites primeiro. Larga para parar.
-
 playerbuffs.cheatdeath=Ícones de salvação
-
 playerbuffs.cheatdeath.description=Recarga dos efeitos que evitam a morte, da classe e do seguidor.
-
 # Context help for HUD Menu controls
 hover_tips.title=Dicas para passar o mouse
 help.shared.hover_tips.title=Dicas para passar o mouse
@@ -4156,6 +4140,12 @@ help.autogem.specific_auto.title=Específico: AUTO
 help.autogem.specific_auto.description=Entre as cópias da gema escolhida, utilize as regras normais de chance AUTO. Uma cópia com melhores chances pode ser preferida a uma cópia de classificação superior.
 help.autogem.specific_high.title=Específico: ALTO
 help.autogem.specific_high.description=Entre as cópias elegíveis da gema escolhida, prefira a classificação mais alta, mesmo quando sua chance de atualização for menor.
+button.pick=GEMA
+overlay.autogem.manual_mode=Modo manual
+overlay.autogem.manual_select_gem=Clica numa gema e prime F3 para a melhorar.
+overlay.autogem.manual_gem_missing=A gema escolhida não está disponível.
+help.autogem.manual_pick.title=Modo manual
+help.autogem.manual_pick.description=Clica numa gema no painel de Urshi. Depois podes mover o cursor para o inventário e premir F3. Só a gema selecionada será melhorada nesta Fenda Maior.
 help.autogem.anchor_three.title=3ª Âncora TP
 help.autogem.anchor_three.description=Inicie o atraso do portal quando uma atualização começar com três tentativas restantes. Isso conta as tentativas restantes, não o terceiro clique da corrida.
 help.autogem.anchor_four.title=4ª Âncora TP

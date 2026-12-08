@@ -3012,8 +3012,6 @@ button.third_gem=3. STEIN
 
 button.fourth_gem=4. STEIN
 
-button.manual=MANUELL
-
 overlay.autogem.warning_iceblink=Iceblink kann nicht automatisch über Stufe 25 aufgewertet werden.
 
 overlay.autogem.warning_manual=Manuell aufwerten.
@@ -3033,14 +3031,6 @@ overlay.autogem.warning_missing_specific=Der ausgewählte gezielte Edelstein ist
 overlay.autogem.warning_choose_gem=Wähle einen anderen Edelstein.
 
 overlay.autogem.warning_none=Kein Edelstein kann mit den aktuellen Regeln aufgewertet werden.
-
-overlay.autogem.manual_select_gem=Wähle einen Edelstein aus und drücke F3, um ihn aufzuwerten.
-
-overlay.autogem.manual_wait_result=Warte auf das Ergebnis der aktuellen Aufwertung, bevor du einen anderen Edelstein auswählst.
-
-overlay.autogem.manual_identify_failed=Der Edelstein unter dem Cursor konnte nicht erkannt werden. Drücke erneut F3.
-
-overlay.autogem.manual_mode_selected=AUTO-GEM-MODUS: MANUELL
 
 overlay.inventory.press=Drücke
 
@@ -4091,17 +4081,11 @@ sanctified.spender.interval.description=Nur Kampf. Abstand gezielter Verbrauchsa
 macro.entry.sanctified_impale_auto_aim.description=Bolas auf Gegner richten, dann Mauszeiger zurücksetzen.
 
 macro.entry.sanctified_impale_cadence.description=Nur Kampf. Abstand gezielter Verbrauchsangriffe.
-
 macro.entry.sanctified_monk_auto_dash.description=Ansturmboni beim Angreifen erneuern.
-
 macro.entry.sanctified_monk_self_dash.description=Umschalt: am Ort. Aus: zum Zeiger. Assistenz: zum Ziel.
-
 macro.entry.sanctified_monk_melee_assist.description=Halten: nähern und angreifen. Elite zuerst. Loslassen: Stopp.
-
 playerbuffs.cheatdeath=Lebensrettungs-Symbole
-
 playerbuffs.cheatdeath.description=Erholungszeit der Lebensrettung durch Klasse oder Begleiter.
-
 # Context help for HUD Menu controls
 hover_tips.title=Hover-Tipps
 help.shared.hover_tips.title=Hover-Tipps
@@ -4158,6 +4142,12 @@ help.autogem.specific_auto.title=Spezifisch: AUTO
 help.autogem.specific_auto.description=Verwenden Sie für Kopien des ausgewählten Edelsteins die normalen AUTO-Zufallsregeln. Eine Kopie mit einer besseren Chance kann einer höherrangigen Kopie vorgezogen werden.
 help.autogem.specific_high.title=Spezifisch: HOCH
 help.autogem.specific_high.description=Bevorzugen Sie unter den berechtigten Exemplaren des ausgewählten Edelsteins den höchsten Rang, auch wenn seine Upgrade-Chance geringer ist.
+button.pick=WAHL
+overlay.autogem.manual_mode=Manueller Modus
+overlay.autogem.manual_select_gem=Klicke auf einen Edelstein und drücke dann F3, um ihn aufzuwerten.
+overlay.autogem.manual_gem_missing=Der gewählte Edelstein ist nicht verfügbar.
+help.autogem.manual_pick.title=Manueller Modus
+help.autogem.manual_pick.description=Klicke bei Urshi auf einen Edelstein. Danach kannst du den Mauszeiger ins Inventar bewegen und F3 drücken. In diesem Großen Nephalemportal wird nur der gewählte Edelstein aufgewertet.
 help.autogem.anchor_three.title=3. TP-Anker
 help.autogem.anchor_three.description=Starten Sie die Portalverzögerung, wenn ein Upgrade beginnt und noch drei Versuche verbleiben. Dies zählt die verbleibenden Versuche, nicht den dritten Klick des Laufs.
 help.autogem.anchor_four.title=4. TP-Anker

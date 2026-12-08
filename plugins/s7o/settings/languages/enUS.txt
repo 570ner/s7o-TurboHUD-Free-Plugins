@@ -3012,8 +3012,6 @@ button.third_gem=3RD GEM
 
 button.fourth_gem=4TH GEM
 
-button.manual=MANUAL
-
 overlay.autogem.warning_iceblink=Iceblink can't be upgraded past 25 automatically.
 
 overlay.autogem.warning_manual=Upgrade it manually.
@@ -3033,14 +3031,6 @@ overlay.autogem.warning_missing_specific=You do not have the selected specific g
 overlay.autogem.warning_choose_gem=Choose a different gem.
 
 overlay.autogem.warning_none=No gems can be upgraded under current rules.
-
-overlay.autogem.manual_select_gem=Select a gem and press F3 to upgrade it.
-
-overlay.autogem.manual_wait_result=Wait for the current upgrade result before selecting another gem.
-
-overlay.autogem.manual_identify_failed=Could not identify the gem under the cursor. Try F3 again.
-
-overlay.autogem.manual_mode_selected=AUTO GEM MODE: MANUAL
 
 overlay.inventory.press=Press
 
@@ -4091,17 +4081,11 @@ sanctified.spender.interval.description=Combat only. Time between aimed spender 
 macro.entry.sanctified_impale_auto_aim.description=Aim Bolas at an enemy, then restore the cursor.
 
 macro.entry.sanctified_impale_cadence.description=Combat only. Time between aimed spender casts.
-
 macro.entry.sanctified_monk_auto_dash.description=Refresh Dash buffs while attacking.
-
 macro.entry.sanctified_monk_self_dash.description=Shift: Dash in place. Off: toward aim. Assist uses its target.
-
 macro.entry.sanctified_monk_melee_assist.description=Hold to approach and attack. Elites first; release to stop.
-
 playerbuffs.cheatdeath=Cheat Death Icons
-
 playerbuffs.cheatdeath.description=Recovery timer for class/follower cheat death cooldowns.
-
 # Context help for HUD Menu controls
 hover_tips.title=Hover Tips
 help.shared.hover_tips.title=Hover Tips
@@ -4158,6 +4142,12 @@ help.autogem.specific_auto.title=Specific: AUTO
 help.autogem.specific_auto.description=Among copies of the chosen gem, use the normal AUTO chance rules. A copy with a better chance can be preferred over a higher-rank copy.
 help.autogem.specific_high.title=Specific: HIGH
 help.autogem.specific_high.description=Among eligible copies of the chosen gem, prefer the highest rank even when its upgrade chance is lower.
+button.pick=PICK
+overlay.autogem.manual_mode=Manual Mode
+overlay.autogem.manual_select_gem=Click a gem, then press F3 to upgrade it.
+overlay.autogem.manual_gem_missing=The picked gem is unavailable.
+help.autogem.manual_pick.title=Manual Mode
+help.autogem.manual_pick.description=Click a gem at Urshi. You can then move the cursor into inventory and press F3. Only the selected gem will be upgraded for this Greater Rift.
 help.autogem.anchor_three.title=3RD TP Anchor
 help.autogem.anchor_three.description=Start the portal delay when an upgrade begins with three attempts remaining. This counts remaining attempts, not the third click of the run.
 help.autogem.anchor_four.title=4TH TP Anchor

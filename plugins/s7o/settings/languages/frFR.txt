@@ -3012,8 +3012,6 @@ button.third_gem=3E GEMME
 
 button.fourth_gem=4E GEMME
 
-button.manual=MANUEL
-
 overlay.autogem.warning_iceblink=Instagel ne peut pas être améliorée automatiquement au-delà du rang 25.
 
 overlay.autogem.warning_manual=Améliorez-la manuellement.
@@ -3033,14 +3031,6 @@ overlay.autogem.warning_missing_specific=Vous ne possédez pas la gemme ciblée 
 overlay.autogem.warning_choose_gem=Choisissez une autre gemme.
 
 overlay.autogem.warning_none=Aucune gemme ne peut être améliorée avec les règles actuelles.
-
-overlay.autogem.manual_select_gem=Pointez une gemme et appuyez sur F3 pour l’améliorer.
-
-overlay.autogem.manual_wait_result=Attendez le résultat de l’amélioration en cours avant de sélectionner une autre gemme.
-
-overlay.autogem.manual_identify_failed=Impossible d’identifier la gemme sous le curseur. Appuyez à nouveau sur F3.
-
-overlay.autogem.manual_mode_selected=MODE D’AMÉLIORATION DES GEMMES : MANUEL
 
 overlay.inventory.press=Appuyez
 
@@ -4091,17 +4081,11 @@ sanctified.spender.interval.description=Combat uniquement. Délai entre attaques
 macro.entry.sanctified_impale_auto_aim.description=Vise un ennemi avec Bolas, puis replace le curseur.
 
 macro.entry.sanctified_impale_cadence.description=Combat uniquement. Délai entre attaques ciblées dépensières.
-
 macro.entry.sanctified_monk_auto_dash.description=Renouvelle les bonus de Ruée pendant les attaques.
-
 macro.entry.sanctified_monk_self_dash.description=Maj : sur place. Désactivé : vers le curseur. Assistance : cible.
-
 macro.entry.sanctified_monk_melee_assist.description=Maintenez pour approcher et attaquer. Élites d'abord. Relâchez : arrêt.
-
 playerbuffs.cheatdeath=Icônes de survie
-
 playerbuffs.cheatdeath.description=Recharge du sauvetage par la classe ou le compagnon.
-
 # Context help for HUD Menu controls
 hover_tips.title=Conseils de survol
 help.shared.hover_tips.title=Conseils de survol
@@ -4158,6 +4142,12 @@ help.autogem.specific_auto.title=Spécifique : AUTO
 help.autogem.specific_auto.description=Parmi les copies de la gemme choisie, utilisez les règles normales de chance AUTO. Une copie avec une meilleure chance peut être préférée à une copie de rang supérieur.
 help.autogem.specific_high.title=Spécifique : ÉLEVÉ
 help.autogem.specific_high.description=Parmi les copies éligibles de la gemme choisie, préférez le rang le plus élevé même lorsque ses chances d'amélioration sont plus faibles.
+button.pick=CHOIX
+overlay.autogem.manual_mode=Mode manuel
+overlay.autogem.manual_select_gem=Cliquez sur une gemme, puis appuyez sur F3 pour l’améliorer.
+overlay.autogem.manual_gem_missing=La gemme choisie est indisponible.
+help.autogem.manual_pick.title=Mode manuel
+help.autogem.manual_pick.description=Cliquez sur une gemme dans le panneau d’Urshi. Vous pouvez ensuite déplacer le curseur dans l’inventaire et appuyer sur F3. Seule la gemme sélectionnée sera améliorée dans cette faille supérieure.
 help.autogem.anchor_three.title=Ancre 3ÈME TP
 help.autogem.anchor_three.description=Démarrez le délai du portail lorsqu'une mise à niveau commence avec trois tentatives restantes. Cela compte les tentatives restantes, et non le troisième clic de l'exécution.
 help.autogem.anchor_four.title=Ancre du 4ème TP

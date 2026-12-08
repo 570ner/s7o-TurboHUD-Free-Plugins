@@ -3012,8 +3012,6 @@ button.third_gem=3ª GEMMA
 
 button.fourth_gem=4ª GEMMA
 
-button.manual=MANUALE
-
 overlay.autogem.warning_iceblink=Rifrazione non può essere potenziata automaticamente oltre il grado 25.
 
 overlay.autogem.warning_manual=Potenziala manualmente.
@@ -3033,14 +3031,6 @@ overlay.autogem.warning_missing_specific=Non possiedi la gemma specifica selezio
 overlay.autogem.warning_choose_gem=Scegli un'altra gemma.
 
 overlay.autogem.warning_none=Nessuna gemma può essere potenziata con le regole attuali.
-
-overlay.autogem.manual_select_gem=Indica una gemma e premi F3 per potenziarla.
-
-overlay.autogem.manual_wait_result=Attendi il risultato del potenziamento in corso prima di selezionare un’altra gemma.
-
-overlay.autogem.manual_identify_failed=Impossibile identificare la gemma sotto il cursore. Premi di nuovo F3.
-
-overlay.autogem.manual_mode_selected=MODALITÀ POTENZIAMENTO GEMME: MANUALE
 
 overlay.inventory.press=Premi
 
@@ -4091,17 +4081,11 @@ sanctified.spender.interval.description=Solo Combattimento. Pausa tra attacchi m
 macro.entry.sanctified_impale_auto_aim.description=Mira Bolas a un nemico, poi ripristina il cursore.
 
 macro.entry.sanctified_impale_cadence.description=Solo Combattimento. Pausa tra attacchi mirati a costo.
-
 macro.entry.sanctified_monk_auto_dash.description=Rinnova i bonus di Scatto durante gli attacchi.
-
 macro.entry.sanctified_monk_self_dash.description=Maiusc: sul posto. Disattivato: al cursore. Assistenza: bersaglio.
-
 macro.entry.sanctified_monk_melee_assist.description=Tieni per avvicinarti e attaccare. Prima gli élite. Rilascia per fermarti.
-
 playerbuffs.cheatdeath=Icone salvavita
-
 playerbuffs.cheatdeath.description=Recupero degli effetti salvavita di classe e seguace.
-
 # Context help for HUD Menu controls
 hover_tips.title=Suggerimenti al passaggio del mouse
 help.shared.hover_tips.title=Suggerimenti al passaggio del mouse
@@ -4158,6 +4142,12 @@ help.autogem.specific_auto.title=Specifico: AUTO
 help.autogem.specific_auto.description=Tra le copie della gemma scelta, usa le normali regole di probabilità AUTO. Una copia con maggiori possibilità può essere preferita a una copia di rango superiore.
 help.autogem.specific_high.title=Specifico: ALTO
 help.autogem.specific_high.description=Tra le copie idonee della gemma scelta, preferisci il grado più alto anche quando la sua possibilità di aggiornamento è inferiore.
+button.pick=GEMMA
+overlay.autogem.manual_mode=Modalità manuale
+overlay.autogem.manual_select_gem=Fai clic su una gemma e premi F3 per potenziarla.
+overlay.autogem.manual_gem_missing=La gemma scelta non è disponibile.
+help.autogem.manual_pick.title=Modalità manuale
+help.autogem.manual_pick.description=Fai clic su una gemma nel pannello di Urshi. Poi puoi spostare il cursore nell’inventario e premere F3. Solo la gemma selezionata verrà potenziata in questo varco maggiore.
 help.autogem.anchor_three.title=3RD Ancora TP
 help.autogem.anchor_three.description=Avvia il ritardo del portale quando inizia un aggiornamento con tre tentativi rimanenti. Questo conta i tentativi rimanenti, non il terzo clic della corsa.
 help.autogem.anchor_four.title=4° Ancora TP

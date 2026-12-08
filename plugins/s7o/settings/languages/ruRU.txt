@@ -3012,8 +3012,6 @@ button.third_gem=3-Й КАМЕНЬ
 
 button.fourth_gem=4-Й КАМЕНЬ
 
-button.manual=ВРУЧНУЮ
-
 overlay.autogem.warning_iceblink=«Сияние льда» нельзя автоматически улучшить выше 25-го уровня.
 
 overlay.autogem.warning_manual=Улучшите вручную.
@@ -3033,14 +3031,6 @@ overlay.autogem.warning_missing_specific=Выбранного самоцвета
 overlay.autogem.warning_choose_gem=Выберите другой самоцвет.
 
 overlay.autogem.warning_none=По текущим правилам нельзя улучшить ни один самоцвет.
-
-overlay.autogem.manual_select_gem=Наведите курсор на самоцвет и нажмите F3, чтобы улучшить его.
-
-overlay.autogem.manual_wait_result=Дождитесь результата текущего улучшения, прежде чем выбирать другой самоцвет.
-
-overlay.autogem.manual_identify_failed=Не удалось определить самоцвет под курсором. Нажмите F3 ещё раз.
-
-overlay.autogem.manual_mode_selected=РЕЖИМ УЛУЧШЕНИЯ САМОЦВЕТОВ: ВРУЧНУЮ
 
 overlay.inventory.press=Нажмите
 
@@ -4089,17 +4079,11 @@ sanctified.spender.interval.description=Только Бой. Пауза межд
 macro.entry.sanctified_impale_auto_aim.description=Направляет Болу во врага и возвращает курсор.
 
 macro.entry.sanctified_impale_cadence.description=Только Бой. Пауза между прицельными затратными атаками.
-
 macro.entry.sanctified_monk_auto_dash.description=Обновляет бонусы рывка во время атаки.
-
 macro.entry.sanctified_monk_self_dash.description=Shift: на месте. Выкл.: к курсору. Помощь: к цели.
-
 macro.entry.sanctified_monk_melee_assist.description=Удерживайте: подход и атака. Сначала элита. Отпустите: стоп.
-
 playerbuffs.cheatdeath=Спасение от смерти
-
 playerbuffs.cheatdeath.description=Восстановление спасения от смерти классом или спутником.
-
 # Context help for HUD Menu controls
 hover_tips.title=Советы по наведению курсора
 help.shared.hover_tips.title=Советы по наведению курсора
@@ -4156,6 +4140,12 @@ help.autogem.specific_auto.title=Особенности: АВТО
 help.autogem.specific_auto.description=Для копий выбранного драгоценного камня используйте обычные правила АВТО шанса. Копия с большей вероятностью может быть предпочтительнее копии более высокого ранга.
 help.autogem.specific_high.title=Специально: ВЫСОКИЙ
 help.autogem.specific_high.description=Среди подходящих копий выбранного камня отдавайте предпочтение самому высокому рангу, даже если вероятность его улучшения ниже.
+button.pick=ВЫБ.
+overlay.autogem.manual_mode=Ручной режим
+overlay.autogem.manual_select_gem=Щёлкните по самоцвету, затем нажмите F3 для его улучшения.
+overlay.autogem.manual_gem_missing=Выбранный самоцвет недоступен.
+help.autogem.manual_pick.title=Ручной режим
+help.autogem.manual_pick.description=Щёлкните по самоцвету в окне Урши. Затем можно переместить курсор в инвентарь и нажать F3. В этом Великом портале будет улучшаться только выбранный самоцвет.
 help.autogem.anchor_three.title=3-й якорь TP
 help.autogem.anchor_three.description=Запустите задержку портала, когда обновление начнется и осталось три попытки. При этом учитываются оставшиеся попытки, а не третий щелчок за прогон.
 help.autogem.anchor_four.title=4-й якорь TP
