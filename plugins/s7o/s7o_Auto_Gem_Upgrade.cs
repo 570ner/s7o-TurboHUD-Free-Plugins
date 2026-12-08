@@ -28,6 +28,13 @@ namespace Turbo.Plugins.s7o
         public static int AutoGemMode = 0;
         public static string AutoGemSpecificName = "Bane of the Trapped";
         public static int AutoGemSpecificSubMode = 0;
+
+        public const string ManualSpecificGem = "@manual";
+
+        public static bool IsManualSpecificGem(string selection)
+        {
+            return string.Equals(selection, ManualSpecificGem, StringComparison.OrdinalIgnoreCase);
+        }
         public static int AutoGemTPDelayMs = 1000;
         public static int AutoGemTPAnchorRemaining = 3;
         public static bool AutoGemTPLagBoost = false;
@@ -135,7 +142,7 @@ namespace Turbo.Plugins.s7o
 
         private static void NormalizeSettings()
         {
-            AutoGemMode = Math.Max(0, Math.Min(5, AutoGemMode));
+            AutoGemMode = Math.Max(0, Math.Min(4, AutoGemMode));
             AutoGemSpecificSubMode = Math.Max(0, Math.Min(1, AutoGemSpecificSubMode));
             AutoGemTPDelayMs = ClampTPDelayMs(AutoGemTPDelayMs);
             AutoGemTPAnchorRemaining = ClampTPAnchorRemaining(AutoGemTPAnchorRemaining);
@@ -476,11 +483,12 @@ namespace Turbo.Plugins.s7o
         }
     }
 
-public class s7o_AutoGemUpgradeNavigator : BasePlugin, IAfterCollectHandler, IInGameTopPainter, INewAreaHandler, IKeyEventHandler
+public class s7o_AutoGemUpgradeNavigator : BasePlugin, IAfterCollectHandler, IInGameTopPainter, INewAreaHandler, IKeyEventHandler, IMouseClickHandler, IMouseClickBlocker
     {
         public bool AutoStartEnabled { get; set; } = true;
         // Experimental pane-only input; false retains the established physical-mouse path.
         public bool UseWindowMessageInput { get; set; } = true;
+        public bool InventoryDropDiagnostics { get; set; } = false;
 
         public bool PreferHighestNonMaxFirst { get; set; } = false;
 
@@ -541,7 +549,6 @@ public class s7o_AutoGemUpgradeNavigator : BasePlugin, IAfterCollectHandler, IIn
         private bool _lastMenuEnabled;
         private int _lastMenuMode = -1;
         private string _lastMenuSpecificName = string.Empty;
-        private bool _manualSelectionPending;
 
         public bool FullListVerificationMode { get; set; } = false;
         public bool AutoUpgradeAfterFullListVerification { get; set; } = false;
@@ -660,6 +667,36 @@ public class s7o_AutoGemUpgradeNavigator : BasePlugin, IAfterCollectHandler, IIn
 
         private AutomationStage _stage = AutomationStage.Idle;
         private string _paneWarningMessage = string.Empty;
+        private uint _manualGemAcd;
+        private uint _carriedInventoryItem, _inventorySwapItem, _lastHoveredInventoryItem;
+        private RectangleF _lastHoveredInventoryRect;
+        private bool _placingInventoryItem, _clickPickupReleasedInInventory;
+        private GroundDropPermit _dropPermit;
+        private volatile DropClickRegions _dropClickRegions;
+        private int _blockedGroundPresses;
+
+        private sealed class GroundDropPermit
+        {
+            private int _used;
+            public bool Used { get { return System.Threading.Volatile.Read(ref _used) != 0; } }
+            public bool TryUse() { return System.Threading.Interlocked.Exchange(ref _used, 1) == 0; }
+        }
+
+        private sealed class DropClickRegions
+        {
+            public readonly RectangleF Inventory;
+            public readonly RectangleF Urshi;
+            public readonly GroundDropPermit Permit;
+            public readonly int Expires;
+
+            public DropClickRegions(RectangleF inventory, RectangleF urshi, GroundDropPermit permit, int expires)
+            {
+                Inventory = inventory;
+                Urshi = urshi;
+                Permit = permit;
+                Expires = expires;
+            }
+        }
         private int _lastActionTick = int.MinValue;
 
         private int _lastUpgradeClickTick = int.MinValue;
@@ -836,6 +873,8 @@ public class s7o_AutoGemUpgradeNavigator : BasePlugin, IAfterCollectHandler, IIn
 
         public void OnNewArea(bool newGame, ISnoArea area)
         {
+            _dropClickRegions = null;
+            ClearInventoryDrop();
             if (!newGame)
                 return;
 
@@ -843,13 +882,14 @@ public class s7o_AutoGemUpgradeNavigator : BasePlugin, IAfterCollectHandler, IIn
             CancelUrshiCancel();
             _lastConversationCloseTick = int.MinValue;
             ClearChatCloseFadeWait();
+            _manualGemAcd = 0;
             ResetTownRewardLifecycle("new-game");
         }
 
         private void SyncMenuState()
         {
             bool enabled = s7o_AutoGemUpgradeState.AutoGemUpgradeEnabled;
-            int mode = Math.Max(0, Math.Min(5, s7o_AutoGemUpgradeState.AutoGemMode));
+            int mode = Math.Max(0, Math.Min(4, s7o_AutoGemUpgradeState.AutoGemMode));
             string specificName = (s7o_AutoGemUpgradeState.AutoGemSpecificName ?? string.Empty).Trim();
 
             bool changed = !_menuStateApplied
@@ -862,14 +902,18 @@ public class s7o_AutoGemUpgradeNavigator : BasePlugin, IAfterCollectHandler, IIn
             PreferHighestNonMaxFirst = (mode == 2);
             FastFallbackMode = (mode == 3);
             ForcedGemNameExact = (mode == 4) ? specificName : string.Empty;
+            if (!enabled || !s7o_AutoGemUpgradeState.IsManualSpecificGem(ForcedGemNameExact))
+                _manualGemAcd = 0;
             // Keep the legacy property synchronized with the literal anchor delay
             // so existing UI consumers still see the current effective value.
             PortalAtFourDelayMs = s7o_AutoGemUpgradeState.GetFullPortalDelayMs();
 
             if (changed)
             {
+                if (s7o_AutoGemUpgradeState.IsManualSpecificGem(specificName)
+                    || s7o_AutoGemUpgradeState.IsManualSpecificGem(_lastMenuSpecificName))
+                    _paneWarningMessage = string.Empty;
                 ResetState();
-
             }
 
             _menuStateApplied = true;
@@ -880,15 +924,264 @@ public class s7o_AutoGemUpgradeNavigator : BasePlugin, IAfterCollectHandler, IIn
 
         public void OnKeyEvent(IKeyEvent keyEvent)
         {
+            if (_carriedInventoryItem != 0 && keyEvent != null && keyEvent.IsPressed
+                && keyEvent.Key == SharpDX.DirectInput.Key.Escape)
+                ClearInventoryDrop();
+
             if (!Enabled || keyEvent == null || !keyEvent.IsPressed
                 || keyEvent.Key != SharpDX.DirectInput.Key.F3
-                || !AutoStartEnabled || !IsManualMode()
-                || !Hud.Window.IsForeground
-                || !SafeUiVisible(_gemUpgradePane)
-                || SafeUiVisible(_chatEditLine))
+                || keyEvent.ControlPressed || keyEvent.AltPressed || keyEvent.ShiftPressed
+                || !s7o_AutoGemUpgradeState.AutoGemUpgradeEnabled || s7o_AutoGemUpgradeState.AutoGemMode != 4
+                || !s7o_AutoGemUpgradeState.IsManualSpecificGem(s7o_AutoGemUpgradeState.AutoGemSpecificName)
+                || !Hud.Game.IsInGame || Hud.Game.IsInTown || Hud.Game.IsLoading || Hud.Game.IsPaused
+                || !Hud.Window.IsForeground || !SafeUiVisible(_gemUpgradePane) || IsChatEntryOpen())
                 return;
 
-            _manualSelectionPending = true;
+            // A failed initial pick can be corrected. A running session owns its chosen gem.
+            bool retryInitialPick = _stage == AutomationStage.Failed && _target == null;
+            if (_manualGemAcd != 0 && !retryInitialPick)
+                return;
+
+            // The native selection persists while the player moves the cursor into inventory.
+            if (!SafeUiVisible(_itemButton) || SafeAnimState(_itemButton) == -1)
+                return;
+
+            uint selectedAcd = SafeItemButtonAcd();
+            if (!NativeValidAcd(selectedAcd))
+                return;
+
+            _manualGemAcd = selectedAcd;
+            _paneWarningMessage = string.Empty;
+            if (retryInitialPick)
+                _stage = AutomationStage.Idle;
+        }
+
+        private bool CanProtectInventoryDrop()
+        {
+            return Enabled && s7o_AutoGemUpgradeState.AutoGemUpgradeEnabled
+                && Hud?.Game != null && Hud.Game.IsInGame && !Hud.Game.IsInTown
+                && !Hud.Game.IsPaused && !Hud.Game.IsLoading && Hud.Game.Me?.IsDead != true
+                && Hud.Window?.IsForeground == true && Hud.Game.Me?.AnimationState == AcdAnimationState.CastingPortal
+                && _urshiCancelStage == UrshiCancelStage.Idle && SafeUiVisible(_gemUpgradePane) && SafeUiVisible(Hud.Inventory?.InventoryMainUiElement)
+                && !IsChatEntryOpen();
+        }
+
+        private Point InventoryCursor()
+        {
+            return new Point(Hud.Window.CursorX, Hud.Window.CursorY);
+        }
+
+        private uint ReadInventoryItemUnderCursor(Point cursor, bool allowLastHover)
+        {
+            var inventory = Hud.Inventory;
+            var grid = inventory.InventoryItemsUiElement;
+            if (!SafeUiVisible(grid) || !grid.Rectangle.Contains(cursor))
+                return 0;
+
+            var item = inventory.HoveredItem;
+            if (item != null && item.Location == ItemLocation.Inventory && NativeValidAcd(item.AcdId)
+                && item.InventoryX >= 0 && item.InventoryY >= 0)
+            {
+                var rect = inventory.GetItemRect(item);
+                if (rect.Contains(cursor))
+                {
+                    _lastHoveredInventoryRect = rect;
+                    return item.AcdId;
+                }
+            }
+            if (!allowLastHover)
+                return 0;
+            if (_lastHoveredInventoryItem != 0 && _lastHoveredInventoryRect.Contains(cursor))
+                return _lastHoveredInventoryItem;
+
+            // The tooltip can disappear before the native click callback reaches us.
+            var items = inventory.ItemsInInventory;
+            if (items != null)
+            {
+                foreach (var candidate in items)
+                {
+                    if (candidate != null && candidate.Location == ItemLocation.Inventory && NativeValidAcd(candidate.AcdId)
+                        && candidate.InventoryX >= 0 && candidate.InventoryY >= 0 && inventory.GetItemRect(candidate).Contains(cursor))
+                        return candidate.AcdId;
+                }
+            }
+            return 0;
+        }
+
+        public bool MouseClickShouldBeBlocked(MouseButtons button, int x, int y)
+        {
+            // FreeHUD dispatches the blocker for native presses. It delivers releases separately.
+            // This callback uses only the main thread's published regions and a one-use permit.
+            var regions = _dropClickRegions;
+            if (!Enabled || button != MouseButtons.Left || regions == null
+                || unchecked(Environment.TickCount - regions.Expires) >= 0
+                || regions.Inventory.Contains(x, y) || regions.Urshi.Contains(x, y))
+                return false;
+
+            if (regions.Permit?.TryUse() == true)
+                return false;
+            if (InventoryDropDiagnostics)
+                System.Threading.Interlocked.Increment(ref _blockedGroundPresses);
+            return true;
+        }
+
+        public bool MouseDown(MouseButtons button)
+        {
+            if (button == MouseButtons.Right && _carriedInventoryItem != 0)
+                ClearInventoryDrop();
+            if (button != MouseButtons.Left || !CanProtectInventoryDrop())
+                return false;
+
+            try
+            {
+                Point cursor = InventoryCursor();
+                var grid = Hud.Inventory.InventoryItemsUiElement;
+                if (!SafeUiVisible(grid) || !grid.Rectangle.Contains(cursor))
+                    return false;
+
+                uint item = ReadInventoryItemUnderCursor(cursor, true);
+                if (_carriedInventoryItem != 0)
+                {
+                    _placingInventoryItem = true;
+                    _inventorySwapItem = item != _carriedInventoryItem ? item : 0;
+                    _clickPickupReleasedInInventory = false;
+                    InvalidateDropPermit();
+                }
+                else if ((NativeMouseState((int)Keys.ShiftKey) & 0x8000) == 0
+                    && (NativeMouseState((int)Keys.ControlKey) & 0x8000) == 0
+                    && (NativeMouseState((int)Keys.Menu) & 0x8000) == 0)
+                {
+                    _carriedInventoryItem = item;
+                    TraceInventoryDrop(item == 0 ? "empty-backpack-press" : "inventory-pickup");
+                }
+                _lastHoveredInventoryItem = 0;
+            }
+            catch { ClearInventoryDrop(); }
+
+            return false;
+        }
+
+        public bool MouseUp(MouseButtons button)
+        {
+            if (button != MouseButtons.Left || _carriedInventoryItem == 0)
+                return false;
+
+            try
+            {
+                if (!CanProtectInventoryDrop() || _dropPermit?.Used == true)
+                {
+                    TraceInventoryDrop("ground-drop-released");
+                    ClearInventoryDrop();
+                }
+                else if (_placingInventoryItem)
+                {
+                    _carriedInventoryItem = _inventorySwapItem;
+                    _inventorySwapItem = 0;
+                    _placingInventoryItem = false;
+                    _clickPickupReleasedInInventory = _carriedInventoryItem != 0;
+                }
+                else
+                {
+                    var grid = Hud.Inventory.InventoryItemsUiElement;
+                    if (SafeUiVisible(grid) && grid.Rectangle.Contains(InventoryCursor()))
+                        _clickPickupReleasedInInventory = true;
+                    else
+                        ClearInventoryDrop(); // A held drag ends on its original mouse-up.
+                }
+            }
+            catch { ClearInventoryDrop(); }
+            return false;
+        }
+
+        private void InvalidateDropPermit()
+        {
+            _dropPermit?.TryUse();
+            _dropPermit = null;
+        }
+
+        private void ClearInventoryDrop()
+        {
+            _carriedInventoryItem = _inventorySwapItem = _lastHoveredInventoryItem = 0;
+            _placingInventoryItem = _clickPickupReleasedInInventory = false;
+            InvalidateDropPermit();
+        }
+
+        private void TraceInventoryDrop(string action)
+        {
+            if (!InventoryDropDiagnostics) return;
+            try
+            {
+                var player = Hud.Game.Me;
+                var position = player?.FloorCoordinate;
+                Hud.TextLog?.Log("s7o_AutoGem_InventoryDrop", "PR8_REV02 " + action + " tick=" + Hud.Game.CurrentGameTick
+                    + " cursor=" + Hud.Window.CursorX + "," + Hud.Window.CursorY
+                    + " carry=" + _carriedInventoryItem + " animation=" + player?.AnimationState
+                    + " player=" + position?.X + "," + position?.Y
+                    + " mode=" + s7o_AutoGemUpgradeState.AutoGemMode + " target=" + _targetAcd
+                    + " attempts=" + GetUpgradeAttempts() + " urshiCancel=" + _urshiCancelStage
+                    + " nativeItem=" + DescribeNativeDropItem());
+            }
+            catch { }
+        }
+
+        private string DescribeNativeDropItem()
+        {
+            if (_carriedInventoryItem == 0) return "none";
+            var item = Hud.Game.Items?.FirstOrDefault(i => i != null && i.AcdId == _carriedInventoryItem);
+            return item == null ? "unlisted" : item.Location + ":" + item.InventoryX + "," + item.InventoryY;
+        }
+
+        private void UpdateInventoryDropProtection()
+        {
+            try
+            {
+                if (InventoryDropDiagnostics)
+                {
+                    int blocked = System.Threading.Interlocked.Exchange(ref _blockedGroundPresses, 0);
+                    if (blocked != 0) TraceInventoryDrop("blocked-ground-presses=" + blocked);
+                }
+
+                if (!CanProtectInventoryDrop())
+                {
+                    _dropClickRegions = null;
+                    ClearInventoryDrop();
+                    return;
+                }
+
+                _lastHoveredInventoryItem = ReadInventoryItemUnderCursor(InventoryCursor(), false);
+
+                if (_carriedInventoryItem != 0 && _clickPickupReleasedInInventory && _dropPermit?.Used != true)
+                {
+                    // Hovering a backpack slot or losing sight of an item is ambiguous.
+                    // Require the same native item to still belong to inventory with no equipped grid slot.
+                    var item = Hud.Game.Items?.FirstOrDefault(i => i != null && i.AcdId == _carriedInventoryItem);
+                    bool confirmedCarry = item != null && item.Location == ItemLocation.Inventory
+                        && (item.InventoryX < 0 || item.InventoryY < 0);
+
+                    if (confirmedCarry && _dropPermit == null)
+                    {
+                        _dropPermit = new GroundDropPermit();
+                        TraceInventoryDrop("click-drop-armed");
+                    }
+                    else if (!confirmedCarry)
+                    {
+                        InvalidateDropPermit();
+                    }
+                }
+
+                var inventoryRect = Hud.Inventory.InventoryMainUiElement.Rectangle;
+                var urshiRect = _gemUpgradePane.Rectangle;
+                int now = Environment.TickCount;
+                var existing = _dropClickRegions;
+                if (existing == null || existing.Inventory != inventoryRect || existing.Urshi != urshiRect
+                    || existing.Permit != _dropPermit || unchecked(existing.Expires - now) < 100)
+                    _dropClickRegions = new DropClickRegions(inventoryRect, urshiRect, _dropPermit, unchecked(now + 250));
+            }
+            catch
+            {
+                _dropClickRegions = null;
+                ClearInventoryDrop();
+            }
         }
 
 public void AfterCollect()
@@ -901,7 +1194,9 @@ public void AfterCollect()
                 _cursorBaselineX = Hud.Window.CursorX;
                 _cursorBaselineY = Hud.Window.CursorY;
             }
-            if (AdvancePendingInput())
+            bool inputStillPending = AdvancePendingInput();
+            UpdateInventoryDropProtection();
+            if (inputStillPending)
                 return;
 
             if (AdvanceUrshiCancel())
@@ -940,6 +1235,7 @@ public void AfterCollect()
 
             if (Hud.Game.IsInTown)
             {
+                _manualGemAcd = 0;
                 TryCloseTownRewardDialogOnce();
                 _lastConversationCloseTick = int.MinValue;
                 ResetState();
@@ -980,6 +1276,13 @@ public void AfterCollect()
                 return;
             }
 
+            if (upgrades > 0 && s7o_AutoGemUpgradeState.IsManualSpecificGem(ForcedGemNameExact)
+                && _manualGemAcd == 0)
+            {
+                _paneWarningMessage = "Click a gem, then press F3 to upgrade it.";
+                return;
+            }
+
             if (TryCloseChatBeforeGemPaneAutomation(upgrades))
                 return;
 
@@ -989,22 +1292,6 @@ public void AfterCollect()
                 _tailWaitAfterFinalAttempt = true;
                 ClearSoftRestartWait(true);
                 return;
-            }
-
-            if (IsManualMode())
-            {
-                if (_manualSelectionPending && _pendingInputKind == PendingInputKind.None)
-                {
-                    _manualSelectionPending = false;
-                    if (TryStartManualSelection(upgrades))
-                        return;
-                }
-
-                if (_target == null && !_autoRunning)
-                {
-                    _paneWarningMessage = "Select a gem and press F3 to upgrade it.";
-                    return;
-                }
             }
 
             if (HandleSoftRestartWait())
@@ -1019,55 +1306,6 @@ public void AfterCollect()
                 CaptureNativeCells(); _stage=AutomationStage.VerificationComplete; return;
             }
             AdvanceNativeSelection();
-        }
-
-        private bool TryStartManualSelection(int upgrades)
-        {
-            if (upgrades <= 0 || _pendingInputKind != PendingInputKind.None)
-                return false;
-            if (_nativeAttemptKey != null && !NativeAttemptResolved())
-            {
-                _paneWarningMessage = "Wait for the current upgrade result before selecting another gem.";
-                return false;
-            }
-
-            _orderedGems.Clear();
-            _orderedGems.AddRange(BuildOrderedGemEntries());
-            RectangleF viewport = NativeViewport();
-            int cursorX = Hud.Window.CursorX;
-            int cursorY = Hud.Window.CursorY;
-            var hoveredCells = CaptureNativeCells()
-                .Where(cell => NativeVisible(cell, viewport) && viewport.Contains(cursorX, cursorY)
-                    && cell.Rect.Contains(cursorX, cursorY))
-                .ToList();
-            if (hoveredCells.Count != 1)
-            {
-                _paneWarningMessage = "Select a gem and press F3 to upgrade it.";
-                return false;
-            }
-
-            uint hoveredAcd = hoveredCells[0].Acd;
-            var matches = _orderedGems
-                .Where(gem => gem != null && gem.Item != null && (uint)gem.Item.AcdId == hoveredAcd)
-                .ToList();
-            if (matches.Count != 1)
-            {
-                _paneWarningMessage = "Could not identify the gem under the cursor. Try F3 again.";
-                return false;
-            }
-
-            GemOrderEntry chosen = matches[0];
-            _paneWarningMessage = string.Empty;
-            ClearSoftRestartWait(true);
-            BeginPlannedRetarget(new GemTarget
-            {
-                Name = GetGemName(chosen.Item),
-                Rank = GetConfirmedLowRank(chosen.Item),
-                AbsoluteIndex = chosen.AbsoluteIndex,
-                Reason = "manual selection",
-                Source = chosen,
-            });
-            return true;
         }
 
         private bool TryRequestTimedPortalDuringRun(int now)
@@ -1227,7 +1465,7 @@ public void AfterCollect()
                 {
                     if (AutoPercentMode && TryHandleAutoSuccessNoReadyCapStop(upgrades)) return;
                     if (IsLowestBalanceMode() && TryHandleLowestSuccessNoReadyCapStop(upgrades)) return;
-                    if (!AutoPercentMode && !IsLowestBalanceMode() && !IsManualMode()
+                    if (!AutoPercentMode && !IsLowestBalanceMode()
                         && TryHandlePersistentSuccessNoReadyCapStop(upgrades)) return;
                 }
                 if (_nativeConsumedTick != int.MinValue && buttonAnim == 27
@@ -1414,7 +1652,7 @@ public void AfterCollect()
                 }
             }
 
-            if (!AutoPercentMode && !IsLowestBalanceMode() && !IsManualMode() && upgrades > 0)
+            if (!AutoPercentMode && !IsLowestBalanceMode() && upgrades > 0)
             {
                 if (_persistentAwaitingResolution)
                 {
@@ -1617,15 +1855,9 @@ public void AfterCollect()
         private bool IsLowestBalanceMode()
         {
             return !AutoPercentMode
-                && !IsManualMode()
                 && !FastFallbackMode
                 && !PreferHighestNonMaxFirst
                 && string.IsNullOrWhiteSpace(ForcedGemNameExact);
-        }
-
-        private static bool IsManualMode()
-        {
-            return s7o_AutoGemUpgradeState.AutoGemMode == 5;
         }
 
 
@@ -2088,7 +2320,8 @@ private GemOrderEntry ChooseSpecificSubModeTarget(List<GemOrderEntry> forcedMatc
     autoChosenChance = -1;
     if (forcedMatches == null || forcedMatches.Count == 0) return null;
 
-    bool subHighest = s7o_AutoGemUpgradeState.AutoGemSpecificSubMode == 1;
+    bool subHighest = !s7o_AutoGemUpgradeState.IsManualSpecificGem(ForcedGemNameExact)
+        && s7o_AutoGemUpgradeState.AutoGemSpecificSubMode == 1;
 
     // When called from a cap-retarget path, excludeAbs is the just-capped gem's AbsoluteIndex.
     // This prevents re-selecting the same gem before HUD has updated its settled rank.
@@ -2154,18 +2387,22 @@ private GemOrderEntry ChooseSpecificSubModeTarget(List<GemOrderEntry> forcedMatc
             bool specificMode = !string.IsNullOrWhiteSpace(ForcedGemNameExact);
             if (specificMode)
             {
-                var forcedMatches = _orderedGems.Where(g => MatchesSpecificGem(g.Item, ForcedGemNameExact.Trim())).ToList();
+                var forcedMatches = _orderedGems.Where(g => MatchesConfiguredSpecificGem(g.Item)).ToList();
                 if (forcedMatches.Count == 0)
                 {
-                    _paneWarningMessage = "You do not have the selected specific gem.\nChoose a different gem.";
-                    Fail("forced gem not found in owned Urshi order: " + ForcedGemNameExact.Trim());
+                    _paneWarningMessage = s7o_AutoGemUpgradeState.IsManualSpecificGem(ForcedGemNameExact)
+                        ? "The picked gem is unavailable."
+                        : "You do not have the selected specific gem.\nChoose a different gem.";
+                    Fail("forced gem not found in owned Urshi order: " + ForcedGemNameExact);
                     return false;
                 }
 
                 forced = ChooseSpecificSubModeTarget(forcedMatches, false, out _);
                 if (forced == null)
                 {
-                    string forcedName = ForcedGemNameExact.Trim();
+                    string forcedName = s7o_AutoGemUpgradeState.IsManualSpecificGem(ForcedGemNameExact)
+                        ? GetGemName(forcedMatches[0].Item)
+                        : ForcedGemNameExact.Trim();
                     bool forcedAtCap = forcedMatches.All(g =>
                         g.Item != null
                         && GetPostSuccessAwareEffectiveRank(g) >= Math.Max(0, g.EffectiveStopCap)
@@ -2990,15 +3227,20 @@ private bool TryChoosePersistentModeTarget(int upgrades, out GemTarget nextTarge
     {
         string forcedName = ForcedGemNameExact.Trim();
         var forcedMatches = _orderedGems
-            .Where(g => g != null && g.Item != null && MatchesSpecificGem(g.Item, forcedName))
+            .Where(g => g != null && MatchesConfiguredSpecificGem(g.Item))
             .ToList();
 
         if (forcedMatches.Count == 0)
         {
-            warningText = "You do not have the selected specific gem.\nChoose a different gem.";
+            warningText = s7o_AutoGemUpgradeState.IsManualSpecificGem(ForcedGemNameExact)
+                ? "The picked gem is unavailable."
+                : "You do not have the selected specific gem.\nChoose a different gem.";
             failureReason = "forced gem not found in owned Urshi order: " + forcedName;
             return false;
         }
+
+        if (s7o_AutoGemUpgradeState.IsManualSpecificGem(ForcedGemNameExact))
+            forcedName = GetGemName(forcedMatches[0].Item);
 
         // excludeSpecificAbs is only set by the cap-retarget path, so SPECIFIC+AUTO
         // can avoid reselecting the just-capped gem before HUD rank text settles.
@@ -3359,6 +3601,7 @@ private List<GemOrderEntry> BuildOrderedGemEntries()
 
             if (!Hud.Game.IsInTown && !gemPaneVisible && IsNewGreaterRiftInProgress())
             {
+                _manualGemAcd = 0;
                 if (_townRewardSpaceState != TownRewardSpaceState.Idle)
                     ResetTownRewardLifecycle("new-greater-rift");
                 return;
@@ -3731,6 +3974,13 @@ private List<GemOrderEntry> BuildOrderedGemEntries()
             return item.SnoItem.NameEnglish ?? string.Empty;
         }
 
+        private bool MatchesConfiguredSpecificGem(IItem item)
+        {
+            if (s7o_AutoGemUpgradeState.IsManualSpecificGem(ForcedGemNameExact))
+                return item != null && _manualGemAcd != 0 && item.AcdId == _manualGemAcd;
+            return MatchesSpecificGem(item, ForcedGemNameExact.Trim());
+        }
+
         private static bool MatchesSpecificGem(IItem item, string configuredName)
         {
             if (item?.SnoItem == null || string.IsNullOrWhiteSpace(configuredName)) return false;
@@ -3829,7 +4079,8 @@ private bool BeginKeyPulse(ushort virtualKey, int holdMs = InputPulseMs)
             {
                 if (!WindowPaneInputActive() || _pendingInputKind != PendingInputKind.None || !NativeCellClickInsidePane(x,y)) return false;
                 bool sent=FreeHudInput.MessageClickClient(Hud,x,y);
-
+                if (sent && InventoryDropDiagnostics && _carriedInventoryItem != 0)
+                    TraceInventoryDrop("gem-click xy=" + x + "," + y);
                 return sent;
             }
 
@@ -3997,8 +4248,7 @@ private bool BeginKeyPulse(ushort virtualKey, int holdMs = InputPulseMs)
         private GemTarget PlanNativeNextTarget(int upgrades)
         {
             GemTarget planned=null;
-            if(IsManualMode())planned=_target;
-            else if(AutoPercentMode)TryGetPlannedAutoTarget(upgrades,out planned,true);
+            if(AutoPercentMode)TryGetPlannedAutoTarget(upgrades,out planned,true);
             else if(IsLowestBalanceMode())planned=GetLowestBalancePlannedTarget();
             else
             {
@@ -4326,7 +4576,6 @@ private bool TryPrepareConfirmedNativeSelection(int upgrades)
 
         private void ResetState()
         {
-            _manualSelectionPending = false;
             ResetMessageScroll(false);
             _preparedAcd=0;_prepositionAssumeSuccess=false;
             _nativeConfirmedPreparation=false;_preparedScrollTarget=0;
