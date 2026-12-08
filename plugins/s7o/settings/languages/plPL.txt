@@ -4081,17 +4081,11 @@ sanctified.spender.interval.description=Tylko Walka. Przerwa między celowanymi 
 macro.entry.sanctified_impale_auto_aim.description=Celuje Bolą we wroga, potem przywraca kursor.
 
 macro.entry.sanctified_impale_cadence.description=Tylko Walka. Przerwa między celowanymi atakami kosztowymi.
-
 macro.entry.sanctified_monk_auto_dash.description=Odnawia premie doskoku podczas ataku.
-
 macro.entry.sanctified_monk_self_dash.description=Shift: w miejscu. Wył.: do kursora. Asysta: do celu.
-
 macro.entry.sanctified_monk_melee_assist.description=Przytrzymaj: podejdź i atakuj. Najpierw elity. Puść: stop.
-
 playerbuffs.cheatdeath=Ikony ratunku
-
 playerbuffs.cheatdeath.description=Odnowienie ratunku przed śmiercią przez klasę lub towarzysza.
-
 # Context help for HUD Menu controls
 hover_tips.title=Wskazówki dotyczące najechania kursorem
 help.shared.hover_tips.title=Wskazówki dotyczące najechania kursorem
@@ -4148,6 +4142,12 @@ help.autogem.specific_auto.title=Specyficzne: AUTO
 help.autogem.specific_auto.description=Wśród kopii wybranego klejnotu użyj normalnych zasad AUTO szansy. Kopia z większą szansą może być preferowana w stosunku do kopii o wyższej randze.
 help.autogem.specific_high.title=Specyficzny: WYSOKI
 help.autogem.specific_high.description=Spośród kwalifikujących się kopii wybranego klejnotu preferuj najwyższą rangę, nawet jeśli jego szansa na ulepszenie jest mniejsza.
+button.pick=WYB.
+overlay.autogem.manual_mode=Tryb ręczny
+overlay.autogem.manual_select_gem=Kliknij klejnot, a potem naciśnij F3, aby go ulepszyć.
+overlay.autogem.manual_gem_missing=Wybrany klejnot jest niedostępny.
+help.autogem.manual_pick.title=Tryb ręczny
+help.autogem.manual_pick.description=Kliknij klejnot w panelu Urszi. Potem możesz przesunąć kursor do ekwipunku i nacisnąć F3. W tej Głębokiej Szczelinie ulepszany będzie tylko wybrany klejnot.
 help.autogem.anchor_three.title=Kotwa TP 3RD
 help.autogem.anchor_three.description=Włącza opóźnienie portalu, gdy aktualizacja rozpoczyna się, a pozostały trzy próby. Liczy się liczba pozostałych prób, a nie trzeciego kliknięcia w przebiegu.
 help.autogem.anchor_four.title=4. Kotwa TP

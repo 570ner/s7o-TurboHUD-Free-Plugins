@@ -4079,17 +4079,11 @@ sanctified.spender.interval.description=仅战斗模式。瞄准消耗技能的�
 macro.entry.sanctified_impale_auto_aim.description=用缚影弹瞄准敌人，然后还原光标。
 
 macro.entry.sanctified_impale_cadence.description=仅战斗模式。瞄准消耗技能的施放间隔。
-
 macro.entry.sanctified_monk_auto_dash.description=攻击时刷新疾风击增益。
-
 macro.entry.sanctified_monk_self_dash.description=Shift：原地疾风击。关闭：朝向光标。辅助：朝向目标。
-
 macro.entry.sanctified_monk_melee_assist.description=按住接近并攻击，精英优先。松开停止。
-
 playerbuffs.cheatdeath=免死图标
-
 playerbuffs.cheatdeath.description=职业及追随者免死效果的冷却计时。
-
 # Context help for HUD Menu controls
 hover_tips.title=悬停提示
 help.shared.hover_tips.title=悬停提示
@@ -4146,6 +4140,12 @@ help.autogem.specific_auto.title=具体：自动
 help.autogem.specific_auto.description=在所选宝石的副本中，使用正常的自动机会规则。机会较高的副本比等级较高的副本更受青睐。
 help.autogem.specific_high.title=具体：高
 help.autogem.specific_high.description=在所选宝石的合格副本中，优先选择最高等级，即使其升级机会较低。
+button.pick=选择
+overlay.autogem.manual_mode=手动模式
+overlay.autogem.manual_select_gem=点击一颗宝石，然后按 F3 进行升级。
+overlay.autogem.manual_gem_missing=所选宝石不可用。
+help.autogem.manual_pick.title=手动模式
+help.autogem.manual_pick.description=在乌尔什面板中点击一颗宝石。然后可以将鼠标移到物品栏，再按 F3。本次宏伟秘境只会升级选中的宝石。
 help.autogem.anchor_three.title=3RD TP 锚
 help.autogem.anchor_three.description=当升级开始且还剩 3 次尝试时启动门户延迟。这会计算剩余的尝试次数，而不是运行的第三次点击。
 help.autogem.anchor_four.title=4TH TP 锚

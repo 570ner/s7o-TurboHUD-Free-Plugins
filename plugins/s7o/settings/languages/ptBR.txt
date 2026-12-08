@@ -4079,17 +4079,11 @@ sanctified.spender.interval.description=Só Combate. Intervalo entre ataques de 
 macro.entry.sanctified_impale_auto_aim.description=Mira Bolas no inimigo e restaura o cursor.
 
 macro.entry.sanctified_impale_cadence.description=Só Combate. Intervalo entre ataques de gasto mirados.
-
 macro.entry.sanctified_monk_auto_dash.description=Renova os bônus de Investida durante os ataques.
-
 macro.entry.sanctified_monk_self_dash.description=Shift: no lugar. Desligado: ao cursor. Assistência: ao alvo.
-
 macro.entry.sanctified_monk_melee_assist.description=Segure para aproximar e atacar. Elites primeiro. Solte para parar.
-
 playerbuffs.cheatdeath=Ícones de salvação
-
 playerbuffs.cheatdeath.description=Recarga dos efeitos que evitam a morte, da classe e do seguidor.
-
 # Context help for HUD Menu controls
 hover_tips.title=Dicas para passar o mouse
 help.shared.hover_tips.title=Dicas para passar o mouse
@@ -4146,6 +4140,12 @@ help.autogem.specific_auto.title=Específico: AUTO
 help.autogem.specific_auto.description=Entre as cópias da gema escolhida, utilize as regras normais de chance AUTO. Uma cópia com melhores chances pode ser preferida a uma cópia de classificação superior.
 help.autogem.specific_high.title=Específico: ALTO
 help.autogem.specific_high.description=Entre as cópias elegíveis da gema escolhida, prefira a classificação mais alta, mesmo quando sua chance de atualização for menor.
+button.pick=GEMA
+overlay.autogem.manual_mode=Modo manual
+overlay.autogem.manual_select_gem=Clique em uma gema e pressione F3 para aprimorá-la.
+overlay.autogem.manual_gem_missing=A gema escolhida não está disponível.
+help.autogem.manual_pick.title=Modo manual
+help.autogem.manual_pick.description=Clique em uma gema no painel de Urshi. Depois, você pode mover o cursor para o inventário e pressionar F3. Só a gema selecionada será aprimorada nesta Fenda Maior.
 help.autogem.anchor_three.title=3ª Âncora TP
 help.autogem.anchor_three.description=Inicie o atraso do portal quando uma atualização começar com três tentativas restantes. Isso conta as tentativas restantes, não o terceiro clique da corrida.
 help.autogem.anchor_four.title=4ª Âncora TP

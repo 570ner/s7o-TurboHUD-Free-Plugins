@@ -1676,6 +1676,9 @@ namespace Turbo.Plugins.s7o
 
         private string GetAutoGemDisplayName(string englishName)
         {
+            if (s7o_AutoGemUpgradeState.IsManualSpecificGem(englishName))
+                return s7o_Localization.Get("overlay.autogem.manual_mode", "Manual Mode");
+
             for (int i = 0; i < AutoGemNames.Length; i++)
                 if (string.Equals(AutoGemNames[i], englishName, StringComparison.OrdinalIgnoreCase))
                     return GetAutoGemDisplayName(i);
@@ -4029,6 +4032,9 @@ namespace Turbo.Plugins.s7o
 
                 if (action == "autogem:specific-submode")
                 {
+                    if (s7o_AutoGemUpgradeState.IsManualSpecificGem(s7o_AutoGemUpgradeState.AutoGemSpecificName))
+                        return;
+
                     s7o_AutoGemUpgradeState.AutoGemSpecificSubMode =
                         s7o_AutoGemUpgradeState.AutoGemSpecificSubMode == 1 ? 0 : 1;
 
@@ -4075,18 +4081,20 @@ namespace Turbo.Plugins.s7o
                 if (action.StartsWith("autogem:specific:", StringComparison.OrdinalIgnoreCase))
                 {
                     string raw = action.Substring("autogem:specific:".Length);
-                    int idx;
-                    if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out idx))
-                    {
-                        if (idx >= 0 && idx < AutoGemNames.Length)
-                        {
-                            s7o_AutoGemUpgradeState.AutoGemSpecificName = AutoGemNames[idx];
-                            s7o_AutoGemUpgradeState.AutoGemMode = 4;
-                            _autoGemSpecificExpanded = false;
-                            _status = "AUTO GEM SPECIFIC: " + GetAutoGemDisplayName(idx);
-                            SaveAutoGemState();
-                        }
-                    }
+                    string selection;
+                    if (raw == "manual")
+                        selection = s7o_AutoGemUpgradeState.ManualSpecificGem;
+                    else if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx)
+                        && idx >= 0 && idx < AutoGemNames.Length)
+                        selection = AutoGemNames[idx];
+                    else
+                        return;
+
+                    s7o_AutoGemUpgradeState.AutoGemSpecificName = selection;
+                    s7o_AutoGemUpgradeState.AutoGemMode = 4;
+                    _autoGemSpecificExpanded = false;
+                    _status = "AUTO GEM SPECIFIC: " + GetAutoGemDisplayName(selection);
+                    SaveAutoGemState();
                     return;
                 }
 
@@ -7804,6 +7812,7 @@ namespace Turbo.Plugins.s7o
             var listBtn    = new RectangleF(specificRow.Right - 34f, specificRow.Top + 4f, 26f, buttonH);
             var subModeBtn = new RectangleF(listBtn.Left - 64f, specificRow.Top + 4f, 58f, buttonH);
             bool subHighest = s7o_AutoGemUpgradeState.AutoGemSpecificSubMode == 1;
+            bool manual = s7o_AutoGemUpgradeState.IsManualSpecificGem(s7o_AutoGemUpgradeState.AutoGemSpecificName);
 
             var gemValueBtn = new RectangleF(
                 specificRow.Left + 100f,
@@ -7818,12 +7827,17 @@ namespace Turbo.Plugins.s7o
                 new RectangleF(specificRow.Left + 8f, specificRow.Top + 3f, Math.Max(20f, gemValueBtn.Left - specificRow.Left - 16f), rowH - 6f));
 
             DrawGlossButton(gemValueBtn, GetAutoGemDisplayName(s7o_AutoGemUpgradeState.AutoGemSpecificName), false, false, false, true);
-            DrawGlossButton(subModeBtn, subHighest ? "HIGH" : "AUTO", true, false, false);
+            DrawGlossButton(subModeBtn, manual ? "PICK" : subHighest ? "HIGH" : "AUTO", true, false, false);
             DrawGlossButton(listBtn, _autoGemSpecificExpanded ? "-" : "+", _autoGemSpecificExpanded, false, true);
 
             RegisterMainHit("autogem:specific-list", gemValueBtn);
-            RegisterMainHit("autogem:specific-submode", subModeBtn);
-            RegisterHoverHelp(subHighest?"cat:autogem.specific_high":"cat:autogem.specific_auto",subModeBtn);
+            if (manual)
+                RegisterHoverHelp("cat:autogem.manual_pick", subModeBtn);
+            else
+            {
+                RegisterMainHit("autogem:specific-submode", subModeBtn);
+                RegisterHoverHelp(subHighest ? "cat:autogem.specific_high" : "cat:autogem.specific_auto", subModeBtn);
+            }
             RegisterMainHit("autogem:specific-list-button", listBtn);
 
             y += rowH + rowGap;
@@ -7865,12 +7879,13 @@ namespace Turbo.Plugins.s7o
                 Math.Max(20f, down.Top - up.Bottom - 8f));
 
             _autoGemSpecificVisibleRows = Math.Max(1, (int)((r.Height - 10f) / (itemH + itemGap)));
-            _autoGemSpecificMaxScroll = Math.Max(0, AutoGemNames.Length - _autoGemSpecificVisibleRows);
+            int optionCount = AutoGemNames.Length + 1;
+            _autoGemSpecificMaxScroll = Math.Max(0, optionCount - _autoGemSpecificVisibleRows);
             _autoGemSpecificScroll = ClampAutoGemSpecificScroll(_autoGemSpecificScroll);
 
             _autoGemSpecificScrollThumb = GetAutoGemSpecificScrollThumb(
                 _autoGemSpecificScrollTrack,
-                AutoGemNames.Length,
+                optionCount,
                 _autoGemSpecificVisibleRows,
                 _autoGemSpecificScroll);
 
@@ -7899,11 +7914,13 @@ namespace Turbo.Plugins.s7o
                 RegisterMainHit("autogem:specific-scroll-thumb", _autoGemSpecificScrollThumb);
 
             float y = r.Top + 5f;
-            for (int i = _autoGemSpecificScroll; i < AutoGemNames.Length && y + itemH <= r.Bottom - 5f; i++)
+            for (int i = _autoGemSpecificScroll; i < optionCount && y + itemH <= r.Bottom - 5f; i++)
             {
                 var opt = new RectangleF(r.Left + pad, y, r.Width - scrollW - 20f, itemH);
-                string name = AutoGemNames[i];
-                string displayName = GetAutoGemDisplayName(i);
+                bool manual = i == 0;
+                int gemIndex = i - 1;
+                string name = manual ? s7o_AutoGemUpgradeState.ManualSpecificGem : AutoGemNames[gemIndex];
+                string displayName = manual ? GetAutoGemDisplayName(name) : GetAutoGemDisplayName(gemIndex);
 
                 DrawGlossButton(
                     opt,
@@ -7912,7 +7929,10 @@ namespace Turbo.Plugins.s7o
                     false,
                     false);
 
-                RegisterMainHit("autogem:specific:" + i.ToString(CultureInfo.InvariantCulture), opt);
+                string option = manual ? "manual" : gemIndex.ToString(CultureInfo.InvariantCulture);
+                RegisterMainHit("autogem:specific:" + option, opt);
+                if (manual)
+                    RegisterHoverHelp("cat:autogem.manual_pick", opt);
 
                 y += itemH + itemGap;
             }
@@ -9198,18 +9218,14 @@ namespace Turbo.Plugins.s7o
             {
                 string selected = s7o_AutoGemUpgradeState.AutoGemSpecificName ?? string.Empty;
 
-                int idx = -1;
-                for (int i = 0; i < AutoGemNames.Length; i++)
+                int idx = 0;
+                if (!s7o_AutoGemUpgradeState.IsManualSpecificGem(selected))
                 {
-                    if (string.Equals(AutoGemNames[i], selected, StringComparison.OrdinalIgnoreCase))
-                    {
-                        idx = i;
-                        break;
-                    }
+                    int gemIndex = Array.FindIndex(AutoGemNames, name => string.Equals(name, selected, StringComparison.OrdinalIgnoreCase));
+                    if (gemIndex < 0)
+                        return;
+                    idx = gemIndex + 1;
                 }
-
-                if (idx < 0)
-                    return;
 
                 // Approximate visible rows with enlarged list.
                 const int visibleRows = 6;

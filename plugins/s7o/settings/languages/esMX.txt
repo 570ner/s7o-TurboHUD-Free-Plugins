@@ -4081,17 +4081,11 @@ sanctified.spender.interval.description=Solo Combate. Pausa entre ataques de gas
 macro.entry.sanctified_impale_auto_aim.description=Apunta Bolas al enemigo y restaura el cursor.
 
 macro.entry.sanctified_impale_cadence.description=Solo Combate. Pausa entre ataques de gasto dirigidos.
-
 macro.entry.sanctified_monk_auto_dash.description=Renueva los efectos de Carrera al atacar.
-
 macro.entry.sanctified_monk_self_dash.description=Mayús: en el sitio. Desactivado: al cursor. Asistencia: al objetivo.
-
 macro.entry.sanctified_monk_melee_assist.description=Mantén para acercarte y atacar. Élites primero. Suelta para parar.
-
 playerbuffs.cheatdeath=Iconos de salvación
-
 playerbuffs.cheatdeath.description=Recuperación de salvaciones de clase y seguidor.
-
 # Context help for HUD Menu controls
 hover_tips.title=Consejos de desplazamiento
 help.shared.hover_tips.title=Consejos de desplazamiento
@@ -4148,6 +4142,12 @@ help.autogem.specific_auto.title=Específico: AUTO
 help.autogem.specific_auto.description=Entre las copias de la gema elegida, utiliza las reglas normales de probabilidad AUTO. Se puede preferir una copia con mejores posibilidades a una copia de mayor rango.
 help.autogem.specific_high.title=Específico: ALTO
 help.autogem.specific_high.description=Entre las copias elegibles de la gema elegida, prefiera el rango más alto incluso cuando su probabilidad de mejora sea menor.
+button.pick=GEMA
+overlay.autogem.manual_mode=Modo manual
+overlay.autogem.manual_select_gem=Haz clic en una gema y presiona F3 para mejorarla.
+overlay.autogem.manual_gem_missing=La gema elegida no está disponible.
+help.autogem.manual_pick.title=Modo manual
+help.autogem.manual_pick.description=Haz clic en una gema en el panel de Urshi. Luego puedes mover el cursor al inventario y presionar F3. Solo se mejorará la gema seleccionada en esta falla superior.
 help.autogem.anchor_three.title=Anclaje 3RD TP
 help.autogem.anchor_three.description=Inicia el retraso del portal cuando comienza una actualización con tres intentos restantes. Esto cuenta los intentos restantes, no el tercer clic de la ejecución.
 help.autogem.anchor_four.title=4º anclaje TP
