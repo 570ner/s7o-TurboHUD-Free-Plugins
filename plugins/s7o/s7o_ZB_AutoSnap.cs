@@ -48,7 +48,6 @@ namespace Turbo.Plugins.s7o
         public float ForwardEliteScanMaxYards { get; set; } = 90f;
         public float ForwardEliteCommittedMaxYards { get; set; } = 90f;
         public float PreferredVisibleEliteMaxYards { get; set; } = 85f;
-        public float FarEliteAimMaxYards { get; set; } = 115f; // Alignment only; Spear reach remains unchanged.
         public float ForwardEliteConeDegrees { get; set; } = 50f;
 
         public float HitboxRadiusPx { get; set; } = 65f;
@@ -231,6 +230,9 @@ namespace Turbo.Plugins.s7o
         private const float SimplePathRejectThreshold = 18f;
         private const float SimpleFarEliteBandYards = 18f;
         private const float PullRayExtraRadiusYards = 0.85f;
+        private const int PullMovementProbeLimit = 20;
+        private const int PullMovementProbeBudgetMs = 7;
+        private static readonly float[] PullLaneOffsetDegrees = { -0.75f, 0.75f, -1.5f, 1.5f, -3f, 3f };
         private const float PullPlanMaximumReachYards = 90f;
         private const float PullPlanMinimumAimYards = 48f;
         private const float PullPlanMaximumAimYards = 72f;
@@ -256,18 +258,29 @@ namespace Turbo.Plugins.s7o
 
         private const int SpearRepeatStartMs = 180, SpearRepeatIntervalMs = 160;
         private const int SpearRepeatRecheckMs = 45, WhirlwindStartupHandoffMs = 75;
+        private const int SpearTapMaxAgeMs = 280, SpearTapQueueSize = 4;
+        private readonly Queue<long> _spearTapRequests = new Queue<long>(SpearTapQueueSize);
+        private int _lastSpearTapAttemptTick = -1;
+        private bool _retrySpearTapOnCursor;
         private long _spearHeldSinceMs = -1, _nextSpearRepeatMs;
         private int _lastSpearInputTick = -1, _lastSpearRepeatTick = -1;
         private bool _pendingSpearRepeat, _waitingOnWhirlwindStart;
-        private IMonster _repeatPlanMarker;
-        private float _repeatPlanSafetyDistance;
+        private float _spearIntentX, _spearIntentY, _spearScreenIntentX, _spearScreenIntentY;
+        private const int RecentSpearPullProtectionMs = 1200;
+        private long _spearGesture;
+        private bool _spearWarpKnown;
+        private float _spearWarpX, _spearWarpY, _spearUserX, _spearUserY;
+        private readonly List<uint> _expiredSpearElites = new List<uint>(16);
+        private uint _nativePlanTargetAcdId;
+        private float _nativePlanSafetyDistance;
+        private bool _nativePlanKeepLane;
         private readonly Dictionary<uint, HeldSpearElite> _heldSpearElites = new Dictionary<uint, HeldSpearElite>();
         private readonly List<IMonster> _spearRayElites = new List<IMonster>(8);
 
         private sealed class HeldSpearElite
         {
             public int Attempts, Tick;
-            public long ReviewAtMs;
+            public long ReviewAtMs, ProtectUntilMs, LastShotMs, Gesture;
             public float StartX, StartY, DirectionX, DirectionY, StartedDistance;
             public bool Protected;
         }
@@ -276,7 +289,6 @@ namespace Turbo.Plugins.s7o
         {
             Idle,
             CursorSettle,
-            ShiftSettle,
             InputHold,
         }
 
@@ -328,6 +340,9 @@ namespace Turbo.Plugins.s7o
         private readonly List<PullBody> _pullBodies = new List<PullBody>(96);
         private readonly List<float> _pullRelativeCandidates = new List<float>(384);
         private readonly List<float> _pullEvaluationAngles = new List<float>(768);
+        private readonly Dictionary<int, int> _pullPackAliveCounts = new Dictionary<int, int>();
+        private int[] _pullPackMovement = new int[16];
+        private int[] _pullPackClearMembers = new int[16];
         private readonly Dictionary<IMonsterPack, int> _pullPackGroupIds = new Dictionary<IMonsterPack, int>();
         private int[] _pullPackHitMarks = new int[16];
         private int _pullPackHitStamp;
@@ -373,6 +388,8 @@ namespace Turbo.Plugins.s7o
             public uint TargetAcdId;
         }
 
+        private enum PullTravel { Blocked, Peel, Unknown, Clear }
+
         private struct PullBody
         {
             public IMonster Monster;
@@ -385,7 +402,9 @@ namespace Turbo.Plugins.s7o
             public int PackGroup;
             public float Progression;
             public bool Fresh;
-        }
+            public bool OnScreen;
+            public int AlivePackLeaders;
+            public PullTravel Travel;        }
 
         private struct PullPlan
         {
@@ -393,6 +412,20 @@ namespace Turbo.Plugins.s7o
             public float Angle;
             public float AimDistance;
             public float SafetyDistance;
+            public float LeaderDistance;
+            public float LargestHitRadius;
+            public int CompletePack;
+            public int PackMovementValue;
+            public int LeaderMovementValue;
+            public int PullDensity;
+            public int ClearHits;
+            public int PeelHits;
+            public int BlockedHits;
+            public PullTravel LeaderTravel;
+            public float LeaderCoreOffset;
+            public int BodiesAheadOfLeader;
+            public bool LeaderFresh;
+            public bool LeaderOnScreen;
             public int PackHits;
             public int LeaderHits;
             public int FreshLeaderHits;
@@ -543,14 +576,18 @@ namespace Turbo.Plugins.s7o
                 if (_spearHeldSinceMs >= 0 && (!hotkeyDown || eventRelease))
                     StopSpearHold("released");
                 if (_spearHeldSinceMs >= 0 && _pausedWhirlwind != null && !_pausedWhirlwind.RefreshPause())
-                    StopSpearHold("ww-watchdog");
+                {
+                    TracePull("CAST_RECHECK", "reason=ww-watchdog");
+                    FinishWhirlwindPause(false);
+                    ClearPendingCastOnly();
+                }
                 if (_pendingSpearRepeat && _castPhase != CastPhase.InputHold && _spearHeldSinceMs < 0)
                     ClearPendingCastOnly();
 
                 if (_castPhase != CastPhase.Idle && _castStartedMs > 0
                     && nowMs - _castStartedMs > 750)
                 {
-                    StopSpearHold("cast-watchdog");
+                    TracePull("CAST_RECHECK", "reason=cast-watchdog");
                     ClearPendingCastOnly();
                 }
                 ProcessPendingCast(tick, nowMs);
@@ -563,20 +600,35 @@ namespace Turbo.Plugins.s7o
                 UpdateSpearImpactProbe(tick);
                 PruneUnsafeImpactSamples(tick);
 
-                // Consume fast down/up events on the next collect, but never defer a press
-                // while another cast is active. A repeat requires a continuing physical hold.
+                if (Hud.Game.IsPaused) ClearSpearTapRequests();
+                PruneSpearTapRequests(nowMs);
                 if (!hotkeyDown || (eventRelease && eventPress)) _hotkeyDownLatched = false;
                 if ((eventPress || hotkeyDown) && !_hotkeyDownLatched)
                 {
                     _hotkeyDownLatched = hotkeyDown;
-                    if (_castPhase == CastPhase.Idle && !_castingNow)
+                    BeginSpearGesture(nowMs);
+                    if (hotkeyDown)
                     {
-                        if (hotkeyDown)
-                        {
-                            _spearHeldSinceMs = nowMs;
-                            _nextSpearRepeatMs = nowMs + SpearRepeatStartMs;
-                        }
-                        StartOneCast(tick, nowMs, false);
+                        _spearHeldSinceMs = nowMs;
+                        _nextSpearRepeatMs = nowMs + SpearRepeatStartMs;
+                    }
+                    if (_pendingSpearRepeat && _castPhase != CastPhase.InputHold) ClearPendingCastOnly();
+                    if (!Hud.Game.IsPaused && _spearTapRequests.Count < SpearTapQueueSize)
+                    {
+                        _spearTapRequests.Enqueue(nowMs);
+                        TracePull("TAP_REQUEST", "pending=" + _spearTapRequests.Count);
+                    }
+                }
+
+                if (_spearTapRequests.Count != 0)
+                {
+                    if (_castPhase == CastPhase.Idle && !_castingNow && tick != _lastSpearTapAttemptTick
+                        && tick != _lastSpearInputTick && !s7o_InputReleaseArbiter.HasPendingRelease)
+                    {
+                        _lastSpearTapAttemptTick = tick;
+                        bool cursorOnly = _retrySpearTapOnCursor;
+                        _retrySpearTapOnCursor = true;
+                        StartOneCast(tick, nowMs, false, cursorOnly);
                     }
                     return;
                 }
@@ -591,7 +643,6 @@ namespace Turbo.Plugins.s7o
                     if (_pausedWhirlwind == null && _spearKey != ActionKey.Unknown
                         && WhirlwindInputHook.IsUsableBinding(_spearInputCode))
                         TryPauseWhirlwind();
-                    UpdateHeldSpearElites(tick);
                     StartOneCast(tick, nowMs, true);
                 }
             }
@@ -609,12 +660,47 @@ namespace Turbo.Plugins.s7o
 
         private void StopSpearHold(string reason)
         {
+            if (_spearHeldSinceMs >= 0) TracePull("HOLD_STOP", "reason=" + reason);
             _spearHeldSinceMs = -1;
             _lastSpearRepeatTick = -1;
-            _heldSpearElites.Clear();
+            if (reason != "released")
+            {
+                _spearWarpKnown = false;
+                _heldSpearElites.Clear();
+                ClearSpearTapRequests();
+            }
         }
 
-        private void StartOneCast(int tick, long nowMs, bool repeat)
+        private void BeginSpearGesture(long nowMs)
+        {
+            _spearGesture++;
+            _expiredSpearElites.Clear();
+            foreach (var pair in _heldSpearElites)
+                if (nowMs >= pair.Value.LastShotMs + RecentSpearPullProtectionMs && nowMs >= pair.Value.ProtectUntilMs)
+                    _expiredSpearElites.Add(pair.Key);
+            foreach (uint id in _expiredSpearElites) _heldSpearElites.Remove(id);
+        }
+
+        private void ClearSpearTapRequests()
+        {
+            _spearTapRequests.Clear();
+            _retrySpearTapOnCursor = false;
+            _lastSpearTapAttemptTick = -1;
+        }
+
+        private void PruneSpearTapRequests(long nowMs)
+        {
+            while (_spearTapRequests.Count != 0 && nowMs - _spearTapRequests.Peek() >= SpearTapMaxAgeMs)
+            {
+                // A late, unsubmitted tap must not turn into a cast after the fight moved on.
+                if (!_pendingSpearRepeat && _castPhase == CastPhase.CursorSettle) ClearPendingCastOnly();
+                _spearTapRequests.Dequeue();
+                _retrySpearTapOnCursor = false;
+                TracePull("CAST_WAIT", "reason=tap-expired");
+            }
+        }
+
+        private void StartOneCast(int tick, long nowMs, bool repeat, bool cursorOnly = false)
         {
             if (_castingNow || _castPhase != CastPhase.Idle)
                 return;
@@ -640,39 +726,55 @@ namespace Turbo.Plugins.s7o
                 _mapPullBlockedTargets.Clear();
                 _mapPullSelecting = true;
                 _pendingSpearRepeat = repeat;
+                _nativePlanTargetAcdId = 0;
+                _nativePlanSafetyDistance = 0f;
                 float aimX;
                 float aimY;
                 IWorldCoordinate markerWorld;
                 bool failed;
 
-                float cursorX = Hud.Window.CursorX;
-                float cursorY = Hud.Window.CursorY;
+                if (!GetCursorPos(out var pointer)) return;
+                float actualCursorX = pointer.X - Hud.Window.Offset.X;
+                float actualCursorY = pointer.Y - Hud.Window.Offset.Y;
+                if (!IsSpearAimInWindow(actualCursorX, actualCursorY)) return;
+                bool ownPreviousAim = _spearWarpKnown
+                    && MatchesSpearPoint(actualCursorX, actualCursorY, _spearWarpX, _spearWarpY);
+                float cursorX = ownPreviousAim ? _spearUserX : actualCursorX;
+                float cursorY = ownPreviousAim ? _spearUserY : actualCursorY;
+                if (!ownPreviousAim) _spearWarpKnown = false;
+                var origin = me.FloorCoordinate;
+                if (origin == null) return;
+                var intent = GetScreenWorld(cursorX, cursorY);
+                _spearIntentX = intent == null ? 0f : intent.X - origin.X;
+                _spearIntentY = intent == null ? 0f : intent.Y - origin.Y;
+                var originScreen = origin.ToScreenCoordinate(true, true);
+                _spearScreenIntentX = originScreen == null ? 0f : cursorX - originScreen.X;
+                _spearScreenIntentY = originScreen == null ? 0f : cursorY - originScreen.Y;
+                UpdateHeldSpearElites(tick, nowMs);
                 bool unsafeSource = SpearUsesMouse
                     && (!IsSafeSpearClick(cursorX, cursorY, false) || !IsSpearWorldHoverSafe());
 
-                if (unsafeSource)
+                if (unsafeSource || cursorOnly)
                 {
                     // Keep the user's direction when their pointer is over an interactive element.
                     aimX = cursorX;
                     aimY = cursorY;
-                    markerWorld = GetScreenWorld(cursorX, cursorY);
-                    if (markerWorld == null) return;
+                    markerWorld = intent;
                     _nativePullPlanUsed = false;
-                    _repeatPlanMarker = null;
+                    TracePull("AIM_FALLBACK", "reason=" + (unsafeSource ? "unsafe-source" : "tap-retry-on-cursor")
+                        + ";repeat=" + repeat + ";cursor=" + cursorX + "," + cursorY);
                     failed = true;
                 }
                 else if (repeat)
                 {
-                    var cursorWorld = GetScreenWorld(cursorX, cursorY);
-                    _repeatPlanSafetyDistance = 0f;
-                    _nativePullPlanUsed = TryNativeHitboxPullPlan(me.FloorCoordinate, cursorWorld,
+                    var cursorWorld = intent;
+                    _nativePullPlanUsed = TryNativeHitboxPullPlan(origin, cursorWorld,
                         cursorX, cursorY, out aimX, out aimY, out markerWorld, true);
                     failed = !_nativePullPlanUsed;
                     if (failed)
                     {
                         // Continue with the actual cursor ray when no automatic lane qualifies.
-                        _repeatPlanMarker = null;
-                        if (cursorWorld == null) return;
+                        TracePull("AIM_FALLBACK", "reason=no-native-repeat-plan;projected=" + (cursorWorld != null));
                         aimX = cursorX;
                         aimY = cursorY;
                         markerWorld = cursorWorld;
@@ -683,7 +785,7 @@ namespace Turbo.Plugins.s7o
                         out aimX, out aimY, out markerWorld, out failed);
 
                 uint courseCorrectTargetAcdId = 0;
-                if (!unsafeSource && !repeat && !_nativePullPlanUsed)
+                if (!cursorOnly && !unsafeSource && !repeat && !_nativePullPlanUsed)
                 {
                     TryApplyEliteCourseCorrection(
                         me.FloorCoordinate,
@@ -698,29 +800,15 @@ namespace Turbo.Plugins.s7o
                 }
 
                 IWorldCoordinate finalMarkerWorld = markerWorld ?? GetScreenWorld(aimX, aimY) ?? me.FloorCoordinate;
-                uint finalMarkerTargetAcdId = unsafeSource ? 0 : repeat ? (_repeatPlanMarker?.AcdId ?? 0)
-                    : courseCorrectTargetAcdId != 0 ? courseCorrectTargetAcdId
-                    : FindMarkerTargetAcdId(finalMarkerWorld, aimX, aimY, failed);
-
-                // A farther known elite may determine the direction, not the actual hit range.
-                float farAimX, farAimY;
-                IWorldCoordinate farEliteWorld;
-                uint farEliteId;
-                if (!unsafeSource && !repeat && !_nativePullPlanUsed && finalMarkerTargetAcdId == 0
-                    && TryFarEliteAim(me.FloorCoordinate, cursorX, cursorY,
-                    out farAimX, out farAimY, out farEliteWorld, out farEliteId))
-                {
-                    aimX = farAimX;
-                    aimY = farAimY;
-                    finalMarkerWorld = farEliteWorld;
-                    finalMarkerTargetAcdId = farEliteId;
-                    failed = true;
-                }
+                uint finalMarkerTargetAcdId = ResolveSpearTarget(unsafeSource || cursorOnly, repeat, courseCorrectTargetAcdId,
+                    finalMarkerWorld, aimX, aimY, failed);
 
                 // Legacy fallback candidates can extend outside the viewport. Fit the
                 // chosen ray before geometry validation, never by clamping its axes.
                 if (!TryFitSpearAimToWindow(me.FloorCoordinate, ref aimX, ref aimY))
                 {
+                    TracePull("AIM_FALLBACK", "reason=aim-outside-window;target=" + finalMarkerTargetAcdId);
+                    _nativePullPlanUsed = false;
                     aimX = cursorX;
                     aimY = cursorY;
                     if (!IsSpearAimInWindow(aimX, aimY)) return;
@@ -728,11 +816,14 @@ namespace Turbo.Plugins.s7o
                     finalMarkerTargetAcdId = 0;
                     failed = true;
                 }
-                var mapRayEnd = MapPullRayEnd(me.FloorCoordinate, aimX, aimY, finalMarkerWorld);
-                _pendingManualAim = unsafeSource || (finalMarkerTargetAcdId == 0
+                var mapRayEnd = MapPullRayEnd(me.FloorCoordinate, aimX, aimY, finalMarkerWorld,
+                    _nativePullPlanUsed ? _nativePlanSafetyDistance : 0f);
+                _pendingManualAim = unsafeSource || cursorOnly || (finalMarkerTargetAcdId == 0
                     && MatchesSpearPoint(aimX, aimY, cursorX, cursorY));
                 if (!_pendingManualAim && SpearPullRayBlocked(me.FloorCoordinate, mapRayEnd))
                 {
+                    TracePull("AIM_VETO", "prepared-ray-blocked;target=" + finalMarkerTargetAcdId);
+                    _nativePullPlanUsed = false;
                     if (!repeat && TryMapReachablePullFallback(me.FloorCoordinate, cursorX, cursorY,
                         out aimX, out aimY, out finalMarkerWorld, out finalMarkerTargetAcdId))
                     {
@@ -743,7 +834,7 @@ namespace Turbo.Plugins.s7o
                     {
                         // A wall vetoes the automatic lane. The held hotkey can still aim manually.
                         var cursorWorld = GetScreenWorld(cursorX, cursorY);
-                        if (cursorWorld == null) return;
+                        TracePull("AIM_FALLBACK", "reason=blocked-automatic-ray;target=" + finalMarkerTargetAcdId);
                         _pendingManualAim = true;
                         aimX = cursorX;
                         aimY = cursorY;
@@ -754,14 +845,20 @@ namespace Turbo.Plugins.s7o
                     }
                 }
                 if (_pendingManualAim)
-                {
-                    _repeatPlanMarker = null;
                     _nativePullPlanUsed = false;
-                }
                 if (!IsSpearAimInWindow(aimX, aimY)) return;
-                if (SpearUsesMouse && !TryMoveSpearClickInward(me.FloorCoordinate, ref mapRayEnd, ref aimX, ref aimY, unsafeSource))
+                if (SpearUsesMouse && !TryMoveSpearClickInward(origin, ref mapRayEnd, ref aimX, ref aimY, unsafeSource))
                 {
-                    return;
+                    if (_pendingManualAim) { TracePull("CAST_WAIT", "reason=no-safe-world-click"); return; }
+                    _pendingManualAim = true;
+                    _nativePullPlanUsed = false;
+                    aimX = cursorX;
+                    aimY = cursorY;
+                    finalMarkerWorld = intent ?? origin;
+                    finalMarkerTargetAcdId = 0;
+                    mapRayEnd = intent;
+                    if (!TryMoveSpearClickInward(origin, ref mapRayEnd, ref aimX, ref aimY))
+                    { TracePull("CAST_WAIT", "reason=no-safe-world-click"); return; }
                 }
                 _spearClickX = aimX;
                 _spearClickY = aimY;
@@ -772,9 +869,8 @@ namespace Turbo.Plugins.s7o
                 _pendingMarkerWorld = finalMarkerWorld;
                 _pendingMarkerTargetAcdId = finalMarkerTargetAcdId;
                 _pendingMarkerFailed = failed;
-                // A manual shot never moves the cursor. A snapped shot owns only its
-                // brief reposition, then restores immediately after releasing Spear.
-                bool needsSnap = Dist(aimX, aimY, cursorX, cursorY) > 0.5f;
+                // The cursor can move for a snap or an inward click that preserves the aim.
+                bool needsSnap = Dist(aimX, aimY, actualCursorX, actualCursorY) > 0.5f;
                 TryPauseWhirlwind();
                 if (needsSnap && !SafeMouseMove(aimX, aimY))
                 {
@@ -782,10 +878,14 @@ namespace Turbo.Plugins.s7o
                     return;
                 }
                 _cursorRestorePending = needsSnap;
+                if (needsSnap) RememberSpearWarp(aimX, aimY);
                 if (unsafeSource) _spearRetryAimTick = tick;
 
+                int aimSettle = needsSnap ? ClampInt(SpearPreCastSettleMs, 0, 35) : 0;
+                int standstillSettle = AllowAutoShiftFallback && TryOwnSpearStandstill()
+                    ? ClampInt(ShiftPreHoldMs, 0, 25) : 0;
                 _castPhase = CastPhase.CursorSettle;
-                _castPhaseDeadlineMs = nowMs + (needsSnap ? ClampInt(SpearPreCastSettleMs, 0, 35) : 0);
+                _castPhaseDeadlineMs = nowMs + Math.Max(aimSettle, standstillSettle);
                 ProcessPendingCast(tick, nowMs);
             }
             catch
@@ -799,7 +899,7 @@ namespace Turbo.Plugins.s7o
                 {
                     _castingNow = false;
                     _pendingSpearRepeat = false;
-                    _repeatPlanMarker = null;
+                    _nativePlanTargetAcdId = 0;
                 }
             }
         }
@@ -813,20 +913,6 @@ namespace Turbo.Plugins.s7o
                 return;
 
             if (_castPhase == CastPhase.CursorSettle)
-            {
-                if (SpearUsesMouse && AllowAutoShiftFallback && TryOwnSpearStandstill())
-                {
-                    _castPhase = CastPhase.ShiftSettle;
-                    _castPhaseDeadlineMs = nowMs + ClampInt(ShiftPreHoldMs, 0, 25);
-                    if (nowMs < _castPhaseDeadlineMs)
-                        return;
-                }
-
-                BeginPendingSpearInput(tick, nowMs);
-                return;
-            }
-
-            if (_castPhase == CastPhase.ShiftSettle)
             {
                 BeginPendingSpearInput(tick, nowMs);
                 return;
@@ -851,7 +937,7 @@ namespace Turbo.Plugins.s7o
                 return;
             }
             var skill = FindSpearSkill();
-            if (skill?.Key != _spearKey || !CheckSpearReadiness(skill, nowMs))
+            if (skill == null || skill.Key != _spearKey || !CheckSpearReadiness(skill, nowMs))
             {
                 ClearPendingCastOnly();
                 return;
@@ -859,38 +945,64 @@ namespace Turbo.Plugins.s7o
             if (WaitForWhirlwindStartupExit(nowMs, Hud.Game.Me.Animation)) return;
             // Check the actual rounded cursor ray, including actors beyond the click point.
             bool observeHold = _spearHeldSinceMs >= 0 && IsHotkeyPhysicallyDownNative();
-            if (_pendingSpearRepeat && (!observeHold || Hud.Game.IsPaused
-                || s7o_InputReleaseArbiter.HasPendingRelease))
+            if (Hud.Game.IsPaused || s7o_InputReleaseArbiter.HasPendingRelease
+                || (_pendingSpearRepeat ? !observeHold : _spearTapRequests.Count == 0
+                    || nowMs - _spearTapRequests.Peek() >= SpearTapMaxAgeMs))
             {
                 ClearPendingCastOnly();
                 return;
             }
-            if (observeHold && !CheckHeldSpearRay(nowMs, GetScreenWorld(cursorX, cursorY)))
+            var origin = Hud.Game.Me.FloorCoordinate;
+            if (origin == null) { ClearPendingCastOnly(); return; }
+            var castAim = GetScreenWorld(cursorX, cursorY);
+            UpdateHeldSpearElites(tick, nowMs);
+            bool planForward = (_pendingManualAim && !_cursorRestorePending)
+                || IsPreparedSpearForward(origin, castAim, cursorX, cursorY);
+            bool targetAvailable = _pendingManualAim || (planForward && ObserveSpearRay(castAim));
+            if (planForward && !targetAvailable && TryRefreshPendingEliteAim(tick, origin, cursorX, cursorY, null))
+                return;
+            string mapState = _pendingManualAim || !planForward ? null
+                : MapPullCorridorState(origin, _pendingMapRayEnd, MapPullClearance);
+            if (!planForward || (!_pendingManualAim && (!targetAvailable || mapState == "BlockedCandidate")))
             {
-                if (_pendingSpearRepeat)
-                {
-                    ClearPendingCastOnly();
-                    return;
-                }
+                // A failed snap changes the aim source, never the pending cast.
+                TracePull("AIM_FALLBACK", "reason=" + (planForward ? "plan-unavailable-at-send" : "opposite-snap"));
+                if (!TryUsePendingPlayerAim(tick, origin, ref cursorX, ref cursorY)) return;
+                castAim = GetScreenWorld(cursorX, cursorY);
+                mapState = null;
+            }
+            if (!_pendingManualAim)
+                MapPullFeedback("pull-"+(mapState??"native"),_pendingMarkerTargetAcdId,_pendingMapRayEnd);
 
-                // Keep the single cast when its ray cannot be sampled, then require a fresh press.
-                StopSpearHold("first-ray-unavailable");
-                observeHold = false;
-            }
-            // Recheck immediately before synthetic DOWN; release only our owned transaction.
-            string mapState = _pendingManualAim ? null
-                : MapPullCorridorState(Hud.Game.Me.FloorCoordinate, _pendingMapRayEnd, MapPullClearance);
-            if (mapState == "BlockedCandidate") {
-                MapPullFeedback("blocked-before-cast",_pendingMarkerTargetAcdId,_pendingMapRayEnd);
-                ClearPendingCastOnly();
-                return;
-            }
-            MapPullFeedback("pull-"+(mapState??"native"),_pendingMarkerTargetAcdId,_pendingMapRayEnd);
             if (!Hud.Window.IsForeground || (_pendingSpearRepeat
                 && (Volatile.Read(ref _hotkeyReleasedEvent) != 0 || !IsHotkeyPhysicallyDownNative())))
             {
                 ClearPendingCastOnly();
                 return;
+            }
+            if (!GetCursorPos(out var finalPointer))
+            {
+                ClearPendingCastOnly();
+                return;
+            }
+            float liveX = finalPointer.X - Hud.Window.Offset.X, liveY = finalPointer.Y - Hud.Window.Offset.Y;
+            if (liveX != cursorX || liveY != cursorY)
+            {
+                // User motion wins over a prepared snap. Cast at the live pointer if it is safe.
+                _cursorRestorePending = _spearWarpKnown = false;
+                cursorX = liveX;
+                cursorY = liveY;
+                castAim = GetScreenWorld(liveX, liveY);
+                SetManualSpearRay(origin, liveX, liveY, castAim);
+                var liveCheck = CheckSpearClickAt(tick, ref cursorX, ref cursorY);
+                if (liveCheck != SpearClickCheck.Ready)
+                {
+                    if (liveCheck == SpearClickCheck.Veto) ClearPendingCastOnly();
+                    return;
+                }
+                // Run actor/range accounting after the input so it cannot delay the live shot.
+                _spearRayElites.Clear();
+                mapState = null;
             }
             bool inputStarted = !WhirlwindInputHook.IsBindingDown(_spearInputCode)
                 && SendOwnedSpearInput(_spearInputCode, true);
@@ -902,10 +1014,28 @@ namespace Turbo.Plugins.s7o
                 return;
             }
             _lastSpearInputTick = tick;
+            if (!_pendingSpearRepeat)
+            {
+                _spearTapRequests.Dequeue();
+                _retrySpearTapOnCursor = false;
+            }
             if (_spearHeldSinceMs >= 0) _nextSpearRepeatMs = Math.Max(
                 _nextSpearRepeatMs, nowMs + SpearRepeatIntervalMs);
-            if (observeHold) RememberHeldSpearElites(tick, nowMs);
+            _castPhase = CastPhase.InputHold;
+            _castPhaseDeadlineMs = nowMs + ClampInt(SpearInputHoldMs, 20, 90);
+            try
+            {
+                if (_pendingManualAim) ObserveSpearRay(castAim);
+                RememberHeldSpearElites(tick, nowMs);
+            }
+            catch { _spearRayElites.Clear(); }
 
+            TracePull("CAST_SENT", "repeat=" + _pendingSpearRepeat + ";target=" + _pendingMarkerTargetAcdId
+                + ";manual=" + _pendingManualAim + ";nativePlan=" + _nativePullPlanUsed
+                + ";map=" + (mapState ?? "native") + ";cursor=" + cursorX + "," + cursorY
+                + ";intent=" + _spearIntentX.ToString("0.00") + "," + _spearIntentY.ToString("0.00")
+                + (castAim == null ? "" : ";ray=" + (castAim.X - origin.X).ToString("0.00") + "," + (castAim.Y - origin.Y).ToString("0.00"))
+                + ";rune=" + skill.RuneNameEnglish + ";standstill=" + (_syntheticStandstillCode != 0));
             BeginSpearImpactProbe(tick, Hud.Game.Me.FloorCoordinate, _pendingMarkerWorld, _pendingMarkerTargetAcdId);
 
             if (DrawCastMarker)
@@ -917,8 +1047,62 @@ namespace Turbo.Plugins.s7o
                 _markerFailed = _pendingMarkerFailed;
             }
 
-            _castPhase = CastPhase.InputHold;
-            _castPhaseDeadlineMs = nowMs + ClampInt(SpearInputHoldMs, 20, 90);
+        }
+
+        private bool IsPreparedSpearForward(IWorldCoordinate origin, IWorldCoordinate aim, float x, float y)
+        {
+            bool worldIntent = _spearIntentX*_spearIntentX + _spearIntentY*_spearIntentY > 0.01f;
+            if (worldIntent && (aim == null || !SpearRayIsForward(_spearIntentX, _spearIntentY, aim.X-origin.X, aim.Y-origin.Y)))
+                return false;
+            if (!worldIntent && !_pendingManualAim) return false;
+            var screen = origin.ToScreenCoordinate(true, true);
+            return screen == null || SpearScreenRayIsForward(_spearScreenIntentX, _spearScreenIntentY, x-screen.X, y-screen.Y);
+        }
+
+        private void SetManualSpearRay(IWorldCoordinate origin, float x, float y, IWorldCoordinate aim)
+        {
+            _pendingManualAim = true;
+            _nativePullPlanUsed = false;
+            _nativePlanTargetAcdId = 0;
+            _pendingMarkerWorld = aim ?? origin;
+            _pendingMarkerTargetAcdId = 0;
+            _pendingMapRayEnd = aim == null ? null : MapPullRayEnd(origin, x, y, aim);
+            var screen = origin.ToScreenCoordinate(true, true);
+            _spearIntentX = aim == null ? 0f : aim.X - origin.X;
+            _spearIntentY = aim == null ? 0f : aim.Y - origin.Y;
+            _spearScreenIntentX = screen == null ? 0f : x - screen.X;
+            _spearScreenIntentY = screen == null ? 0f : y - screen.Y;
+            _spearClickX = x;
+            _spearClickY = y;
+        }
+
+        private bool TryUsePendingPlayerAim(int tick, IWorldCoordinate origin, ref float x, ref float y)
+        {
+            bool ownsPoint = (_cursorRestorePending && MatchesSpearPoint(x,y,_spearClickX,_spearClickY))
+                || (_spearWarpKnown && MatchesSpearPoint(x,y,_spearWarpX,_spearWarpY));
+            if (ownsPoint)
+            {
+                x = (float)Math.Round(_savedCursorX);
+                y = (float)Math.Round(_savedCursorY);
+                if (!IsSpearAimInWindow(x, y) || !SafeMouseMove(x, y))
+                {
+                    ClearPendingCastOnly();
+                    return false;
+                }
+                _cursorRestorePending = _spearWarpKnown = false;
+                _spearRetryAimTick = -1;
+                SetManualSpearRay(origin, x, y, GetScreenWorld(x, y));
+                if (SpearUsesMouse)
+                {
+                    // Wait for the game's hover sample after moving back from an automatic snap.
+                    _spearRetryAimTick = tick;
+                    return false;
+                }
+            }
+            else SetManualSpearRay(origin, x, y, GetScreenWorld(x, y));
+            var check = CheckSpearClickAt(tick, ref x, ref y);
+            if (check == SpearClickCheck.Veto) ClearPendingCastOnly();
+            return check == SpearClickCheck.Ready;
         }
 
         private bool TryOwnSpearStandstill()
@@ -961,12 +1145,25 @@ namespace Turbo.Plugins.s7o
             }
         }
 
+        private void RememberSpearWarp(float x, float y)
+        {
+            _spearWarpKnown = true;
+            _spearWarpX = (float)Math.Round(x);
+            _spearWarpY = (float)Math.Round(y);
+            _spearUserX = _savedCursorX;
+            _spearUserY = _savedCursorY;
+        }
+
         private void RestoreOwnedCursor()
         {
             if (!_cursorRestorePending) return;
             _cursorRestorePending = false;
-            if (RestoreCursorAfterSpear && Hud?.Window != null && Hud.Window.IsForeground)
-                SafeMouseMove(_savedCursorX, _savedCursorY);
+            if (RestoreCursorAfterSpear && Hud?.Window != null && Hud.Window.IsForeground
+                && GetCursorPos(out var pointer)
+                && MatchesSpearPoint(pointer.X - Hud.Window.Offset.X, pointer.Y - Hud.Window.Offset.Y,
+                    _spearClickX, _spearClickY)
+                && SafeMouseMove(_savedCursorX, _savedCursorY))
+                _spearWarpKnown = false;
         }
 
 
@@ -1066,7 +1263,8 @@ namespace Turbo.Plugins.s7o
             aimX = cursorX;
             aimY = cursorY;
             markerWorld = cursorWorld;
-            if (repeat) _repeatPlanMarker = null;
+            _nativePlanTargetAcdId = 0;
+            _nativePlanKeepLane = false;
 
             if (mePos == null || cursorWorld == null || Hud?.Game?.AliveMonsters == null)
                 return false;
@@ -1081,13 +1279,14 @@ namespace Turbo.Plugins.s7o
             float manualAngle = (float)Math.Atan2(manualY, manualX);
             float maximumAngle = ClampFloat(MaxSnapAngleDegrees, 8f, 45f) * (float)Math.PI / 180f;
             float maximumReach = GetSpearPlanReach();
-            long repeatNowMs = repeat ? Hud.Game.CurrentRealTimeMilliseconds : 0;
-            bool pendingEliteInCone = false;
+            long repeatNowMs = Hud.Game.CurrentRealTimeMilliseconds;
+
 
             bool aimingPastStack = manualDistance > StackedLeaderSuppressYards + 3f;
             List<PullBody> bodies = _pullBodies;
             bodies.Clear();
             _pullPackGroupIds.Clear();
+            _pullPackAliveCounts.Clear();
             int nextPackGroup = 0;
             bool hasLeader = false;
             int leaderCount = 0;
@@ -1114,15 +1313,9 @@ namespace Turbo.Plugins.s7o
                 if (relativeAngle + halfWidth < -maximumAngle || relativeAngle - halfWidth > maximumAngle)
                     continue;
 
-                bool tracked = repeat && _heldSpearElites.ContainsKey(monster.AcdId);
+                bool recentlyPulled = IsHeldEliteProtected(monster.AcdId, repeatNowMs);
                 int tier;
-                if (tracked && IsHeldEliteProtected(monster.AcdId, repeatNowMs))
-                {
-                    var state = _heldSpearElites[monster.AcdId];
-                    pendingEliteInCone |= !state.Protected && state.Attempts < 2;
-                    tier = -1;
-                }
-                else if (IsLeaderElite(monster))
+                if (IsLeaderElite(monster))
                 {
                     if (IsEliteBlocked(monster) || !IsEliteAllowed(monster))
                         continue;
@@ -1164,6 +1357,11 @@ namespace Turbo.Plugins.s7o
                         {
                             packGroup = nextPackGroup++;
                             _pullPackGroupIds[pack] = packGroup;
+                            if (mapAvailable)
+                            {
+                                try { _pullPackAliveCounts[packGroup] = pack.MonstersAlive?.Count(IsLeaderElite) ?? 0; }
+                                catch { }
+                            }
                         }
                     }
                     else
@@ -1174,6 +1372,7 @@ namespace Turbo.Plugins.s7o
                     }
                 }
 
+                _pullPackAliveCounts.TryGetValue(packGroup, out int alivePackLeaders);
                 bodies.Add(new PullBody
                 {
                     Monster = monster,
@@ -1185,36 +1384,70 @@ namespace Turbo.Plugins.s7o
                     Tier = tier,
                     PackGroup = packGroup,
                     Progression = progression,
-                    Fresh = repeat && !tracked,
+                    Fresh = !recentlyPulled,
+                    OnScreen = tier == 3 && monster.IsOnScreen,
+                    AlivePackLeaders = alivePackLeaders,
+                    Travel = PullTravel.Unknown,
                 });
                 if (tier == 3) { leaderCount++; singleLeader = monster; }
             }
 
             if (!hasLeader)
             {
-                if (repeat && (pendingEliteInCone || !EnableLinearTrashDensityPull)) return false;
+                if (repeat && !EnableLinearTrashDensityPull)
+                {
+                    TracePull("PLAN_SKIP", "reason=trash-repeat-disabled");
+                    return false;
+                }
                 for (int i = bodies.Count - 1; i >= 0; i--)
                     if (bodies[i].Tier == 2)
                         bodies.RemoveAt(i);
             }
             if (bodies.Count == 0)
-                return false;
-
-            if (!repeat && EnableSingleEliteCoreBias && leaderCount == 1 && singleLeader?.FloorCoordinate != null)
             {
-                var center = singleLeader.FloorCoordinate;
+                if (repeat) TracePull("PLAN_SKIP", "reason=no-eligible-bodies");
+                return false;
+            }
+
+            var hovered = Hud.Game.SelectedMonster2;
+            bool exactHover = IsLeaderElite(hovered) && hovered.FloorCoordinate != null
+                && MatchesSpearPoint(cursorX,cursorY,Hud.Window.CursorX,Hud.Window.CursorY)
+                && IsEliteAllowed(hovered,checkTargetCorridor:false) && !IsEliteBlocked(hovered);
+            bool checkLaneWidth = mapAvailable && UseGeometrySafety;
+            if (!checkLaneWidth && EnableSingleEliteCoreBias && bodies.Count == 1 && exactHover
+                && TrySpearCoreContact(mePos,hovered,cursorX,cursorY,out float hoverContact))
+            {
+                _nativePlanTargetAcdId = hovered.AcdId;
+                _nativePlanSafetyDistance = hoverContact;
+                markerWorld = hovered.FloorCoordinate;
+                TracePull("PLAN", "hovered-elite;target=" + hovered.AcdId);
+                return true;
+            }
+            var coreTarget = exactHover ? hovered : leaderCount==1 ? singleLeader : null;
+            if (!checkLaneWidth && EnableSingleEliteCoreBias && bodies.Count == 1 && coreTarget?.FloorCoordinate != null
+                && (exactHover || !repeat || !IsHeldEliteProtected(coreTarget.AcdId,repeatNowMs)))
+            {
+                var center = coreTarget.FloorCoordinate;
                 float angle = (float)Math.Atan2(center.Y - mePos.Y, center.X - mePos.X);
-                if (Math.Abs(NormalizeAngle(angle - manualAngle)) <= maximumAngle
-                    && !SpearPullRayBlocked(mePos, center)
-                    && (!UseGeometrySafety || ComputeLineSafetyPenalty(mePos, center) < SimplePathRejectThreshold)
-                    && TryProjectSpearRayOnScreen(mePos, angle,
-                        ClampFloat(mePos.XYDistanceTo(center), PullPlanMinimumAimYards, PullPlanMaximumAimYards),
-                        out aimX, out aimY))
+                float distance = Math.Min(mePos.XYDistanceTo(center),PullPlanMaximumAimYards);
+                if (Math.Abs(NormalizeAngle(angle-manualAngle)) <= maximumAngle
+                    && TryProjectSpearRayOnScreen(mePos,angle,distance,out float coreX,out float coreY)
+                    && TrySpearCoreContact(mePos,coreTarget,coreX,coreY,out float coreContact))
                 {
-                    markerWorld = center;
+                    aimX=coreX;
+                    aimY=coreY;
+                    markerWorld=center;
+                    _nativePlanTargetAcdId=coreTarget.AcdId;
+                    _nativePlanSafetyDistance=coreContact;
+                    TracePull("PLAN", "single-elite-center;target=" + coreTarget.AcdId);
                     return true;
                 }
             }
+
+            if (hasLeader)
+                bodies.Sort((left, right) => left.Distance.CompareTo(right.Distance));
+            if (checkLaneWidth)
+                ProbePullTravel(bodies, mePos);
 
             List<float> relativeCandidates = _pullRelativeCandidates;
             relativeCandidates.Clear();
@@ -1231,6 +1464,12 @@ namespace Turbo.Plugins.s7o
                 relativeCandidates.Add(ClampFloat(relativeAngle - halfWidth, -maximumAngle, maximumAngle));
                 relativeCandidates.Add(ClampFloat(relativeAngle + halfWidth, -maximumAngle, maximumAngle));
                 if(mapAvailable) {
+                    if (body.Tier == 3)
+                    {
+                        float coreAngle = (float)Math.Asin(Math.Min(0.95f, body.Radius * 0.40f / body.Distance));
+                        relativeCandidates.Add(ClampFloat(relativeAngle - coreAngle, -maximumAngle, maximumAngle));
+                        relativeCandidates.Add(ClampFloat(relativeAngle + coreAngle, -maximumAngle, maximumAngle));
+                    }
                     // Nearby angular samples let a straight ray use the middle of a doorway.
                     // These stay inside the existing user aim cone and must hit eligible bodies.
                     float degree=(float)Math.PI/180f;
@@ -1262,20 +1501,40 @@ namespace Turbo.Plugins.s7o
             }
 
             EnsurePullPackHitCapacity(nextPackGroup);
+            int minimumTrashBodies = Math.Max(2, LinearTrashMinBodies);
+#if S7O_ZB_PULL_DIAGNOSTICS
+            int underMinimum = 0;
+            int safetyRejected = 0;
+#endif
 
+            bool allowSparseRepeat = repeat && EnableLinearTrashDensityPull && _heldSpearElites.Count != 0;
             PullPlan manualPlan = EvaluatePullPlanGeometry(
-                bodies, manualAngle, manualAngle, maximumReach, hasLeader);
-            FinalizePullPlanSafety(ref manualPlan, mePos, maximumReach, hasLeader);
+                bodies, manualAngle, manualAngle, maximumReach, hasLeader, checkLaneWidth);
+            if (HasMinimumPullHits(manualPlan, hasLeader, minimumTrashBodies))
+                FinalizePullPlanSafety(ref manualPlan, mePos, maximumReach);
 
             PullPlan bestPlan = new PullPlan();
+            PullPlan sparseRepeat = new PullPlan();
             foreach (float relativeAngle in evaluationAngles)
             {
+                float angle = manualAngle + relativeAngle;
                 PullPlan candidate = EvaluatePullPlanGeometry(
-                    bodies,
-                    manualAngle + relativeAngle,
-                    manualAngle,
-                    maximumReach,
-                    hasLeader);
+                    bodies, angle, manualAngle, maximumReach, hasLeader && !allowSparseRepeat, checkLaneWidth);
+
+                if (!HasMinimumPullHits(candidate, hasLeader, minimumTrashBodies))
+                {
+                    // If the density threshold rules out every lane, keep one useful forward
+                    // alternative. Geometry still rejects a lane that intersects a protected elite.
+                    if (allowSparseRepeat && candidate.Marker != null && candidate.LeaderHits == 0
+                        && candidate.ManualDeviation <= 18f * ((float)Math.PI / 180f)
+                        && (sparseRepeat.Marker == null || candidate.BodyHits > sparseRepeat.BodyHits
+                            || (candidate.BodyHits == sparseRepeat.BodyHits && candidate.ManualDeviation < sparseRepeat.ManualDeviation)))
+                        sparseRepeat = candidate;
+#if S7O_ZB_PULL_DIAGNOSTICS
+                    if (!hasLeader && candidate.BodyHits > 0) underMinimum++;
+#endif
+                    continue;
+                }
 
                 // Safety is the expensive portion (world-coordinate creation plus blocker
                 // intersection work). A geometry result that already loses on the metrics
@@ -1284,76 +1543,123 @@ namespace Turbo.Plugins.s7o
                 if (!IsPullPlanGeometryCompetitive(candidate, bestPlan, hasLeader))
                     continue;
 
-                FinalizePullPlanSafety(ref candidate, mePos, maximumReach, hasLeader);
+                FinalizePullPlanSafety(ref candidate, mePos, maximumReach);
                 if (IsBetterPullPlan(candidate, bestPlan, hasLeader))
                     bestPlan = candidate;
             }
 
-            if (!bestPlan.Valid)
-                return false;
-
-            if (hasLeader)
+            if (!bestPlan.Valid && sparseRepeat.Marker != null)
             {
-                if (manualPlan.Valid
-                    && manualPlan.FreshLeaderHits == bestPlan.FreshLeaderHits
-                    && (manualPlan.FreshLeaderHits == 0 || manualPlan.LeaderHits == bestPlan.LeaderHits)
-                    && manualPlan.PackHits >= bestPlan.PackHits
-                    && manualPlan.LeaderHits >= bestPlan.LeaderHits
-                    && manualPlan.MinionHits >= bestPlan.MinionHits
-                    && (!mapAvailable||manualPlan.Safety<=bestPlan.Safety+0.01f))
-                    bestPlan = manualPlan;
+                FinalizePullPlanSafety(ref sparseRepeat, mePos, maximumReach);
+                if (sparseRepeat.Valid) bestPlan = sparseRepeat;
             }
-            else
+#if S7O_ZB_PULL_DIAGNOSTICS
+            PullPlan rankedPlan = bestPlan;
+#endif
+            if (!bestPlan.Valid)
             {
-                int minimumBodies = Math.Max(2, LinearTrashMinBodies);
-                if (bestPlan.BodyHits < minimumBodies)
-                    return false;
+#if S7O_ZB_PULL_DIAGNOSTICS
+                TracePullPlan("no-qualified-ray", bestPlan, rankedPlan, manualPlan,
+                    evaluationAngles.Count, underMinimum, safetyRejected, minimumTrashBodies, repeat, mapAvailable);
+#endif
+                return false;
+            }
 
+            if (!hasLeader)
+            {
                 int preserveWithin = Math.Max(0, LinearTrashPreferWithinBodies);
                 if (manualPlan.Valid
                     && manualPlan.WeightedDensity + preserveWithin >= bestPlan.WeightedDensity
                     && manualPlan.BodyHits + preserveWithin >= bestPlan.BodyHits
+                    && (!checkLaneWidth || manualPlan.PullDensity >= bestPlan.PullDensity)
                     && (!mapAvailable||manualPlan.Safety<=bestPlan.Safety+0.01f))
                     bestPlan = manualPlan;
             }
 
-            if (repeat)
-            {
-                _repeatPlanMarker = bestPlan.Marker;
-                _repeatPlanSafetyDistance = bestPlan.SafetyDistance;
-                if (_repeatPlanMarker == null) return false;
-            }
-
-            if (bestPlan.ManualDeviation <= 0.00025f)
-            {
-                markerWorld = bestPlan.Marker != null ? bestPlan.Marker.FloorCoordinate : cursorWorld;
-                return true;
-            }
-
-            if (!TryProjectSpearRayOnScreen(mePos, bestPlan.Angle, bestPlan.AimDistance, out aimX, out aimY))
+            if (bestPlan.Marker == null)
                 return false;
-            markerWorld = bestPlan.Marker != null ? bestPlan.Marker.FloorCoordinate : cursorWorld;
+
+            if (checkLaneWidth && HasMinimumPullHits(bestPlan, hasLeader, minimumTrashBodies))
+                _nativePlanKeepLane = TryCenterPullLane(ref bestPlan, bodies, mePos, manualAngle,
+                    maximumAngle, maximumReach, hasLeader, minimumTrashBodies);
+
+            if (bestPlan.ManualDeviation > 0.00025f
+                && !TryProjectSpearRayOnScreen(mePos, bestPlan.Angle, bestPlan.AimDistance, out aimX, out aimY))
+            {
+                TracePull("PLAN_SKIP", "reason=ray-projection-failed;target=" + bestPlan.Marker.AcdId);
+                return false;
+            }
+
+            _nativePlanTargetAcdId = bestPlan.Marker.AcdId;
+            _nativePlanSafetyDistance = bestPlan.SafetyDistance;
+            markerWorld = bestPlan.Marker.FloorCoordinate;
+#if S7O_ZB_PULL_DIAGNOSTICS
+            TracePullPlan("selected", bestPlan, rankedPlan, manualPlan,
+                evaluationAngles.Count, underMinimum, safetyRejected, minimumTrashBodies, repeat, mapAvailable);
+#endif
             return true;
         }
 
+        private bool TrySpearCoreContact(IWorldCoordinate origin, IMonster target, float x, float y, out float contact)
+        {
+            contact = 0f;
+            if (!IsSpearAimInWindow(x,y) || (SpearUsesMouse && !IsSafeSpearClick(x,y,false))) return false;
+            var aim=GetScreenWorld((float)Math.Round(x),(float)Math.Round(y));
+            if (aim==null) return false;
+            float dx=aim.X-origin.X,dy=aim.Y-origin.Y;
+            float length=(float)Math.Sqrt(dx*dx+dy*dy);
+            if (!(length>0.1f)) return false;
+            dx/=length; dy/=length;
+            var center=target.FloorCoordinate;
+            float tx=center.X-origin.X,ty=center.Y-origin.Y;
+            float radius=Math.Max(0.35f,GetMonsterRadiusBottom(target));
+            if (!SpearRayPassesCore(tx,ty,radius,dx,dy)
+                || !SpearRayHits(tx,ty,radius,dx,dy,GetSpearPlanReach(),out _,out contact)) return false;
+            var front=Hud.Window.CreateWorldCoordinate(origin.X+dx*contact,origin.Y+dy*contact,origin.Z);
+            return front!=null && !SpearPullRayBlocked(origin,front)
+                && (!UseGeometrySafety || ComputeLineSafetyPenalty(origin,front)<SimplePathRejectThreshold);
+        }
+
+        private static bool SpearRayPassesCore(float x,float y,float radius,float dx,float dy)
+        {
+            return x * dx + y * dy > 0f && Math.Abs(x * dy - y * dx) <= radius * 0.50f;
+        }
+
         private static bool SpearRayHits(float x, float y, float radius, float dx, float dy,
-            float reach, out float projection)
+            float reach, out float projection, out float contact)
         {
             projection = x * dx + y * dy;
+            contact = 0f;
             float hitRadius = radius + PullRayExtraRadiusYards;
             if (projection < 1.5f || projection > reach + hitRadius) return false;
             float lateral = Math.Abs(x * dy - y * dx);
-            return lateral <= hitRadius && projection - (float)Math.Sqrt(
-                Math.Max(0f, hitRadius * hitRadius - lateral * lateral)) <= reach;
+            if (lateral > hitRadius) return false;
+            contact = Math.Max(1.5f, projection - (float)Math.Sqrt(
+                Math.Max(0f, hitRadius * hitRadius - lateral * lateral)));
+            return contact <= reach;
         }
 
         private bool IsHeldEliteProtected(uint id, long nowMs)
         {
             return _heldSpearElites.TryGetValue(id, out var state)
-                && (state.Protected || state.Attempts >= 2 || nowMs < state.ReviewAtMs);
+                && (nowMs < state.ProtectUntilMs || (state.Gesture == _spearGesture
+                    ? nowMs < state.ReviewAtMs || state.Protected || state.Attempts >= 2
+                    : nowMs < state.LastShotMs + RecentSpearPullProtectionMs));
         }
 
-        private bool CheckHeldSpearRay(long nowMs, IWorldCoordinate aim)
+        private static bool SpearRayIsForward(float intentX, float intentY, float rayX, float rayY)
+        {
+            double dot = (double)intentX * rayX + (double)intentY * rayY;
+            return dot > 0d && !double.IsInfinity(dot);
+        }
+
+        private static bool SpearScreenRayIsForward(float intentX, float intentY, float rayX, float rayY)
+        {
+            // A click nearly on the player has no reliable screen direction.
+            return intentX*intentX+intentY*intentY<64f || SpearRayIsForward(intentX,intentY,rayX,rayY);
+        }
+
+        private bool ObserveSpearRay(IWorldCoordinate aim)
         {
             _spearRayElites.Clear();
             var origin = Hud.Game.Me.FloorCoordinate;
@@ -1361,14 +1667,14 @@ namespace Turbo.Plugins.s7o
             if (origin == null || aim == null || monsters == null) return false;
             float dx = aim.X - origin.X, dy = aim.Y - origin.Y;
             float length = (float)Math.Sqrt(dx * dx + dy * dy);
-            if (length < 0.1f) return false;
+            if (!(length >= 0.1f) || float.IsInfinity(length)) return false;
             dx /= length;
             dy /= length;
             float reach = GetSpearPlanReach();
-            uint intendedTarget = _pendingSpearRepeat ? _pendingMarkerTargetAcdId : 0;
+            uint intendedTarget = _nativePullPlanUsed && !_pendingManualAim ? _pendingMarkerTargetAcdId : 0;
             float distanceToCheck = intendedTarget == 0
                 ? Math.Min(reach, origin.XYDistanceTo(_pendingMapRayEnd ?? aim))
-                : _repeatPlanSafetyDistance;
+                : _nativePlanSafetyDistance;
             bool intendedHit = intendedTarget == 0;
             foreach (var monster in monsters)
             {
@@ -1377,25 +1683,34 @@ namespace Turbo.Plugins.s7o
                 if (!intended && !IsLeaderElite(monster)) continue;
                 var point = monster.FloorCoordinate;
                 float radius = Math.Max(0.35f, GetMonsterRadiusBottom(monster));
-                if (!SpearRayHits(point.X - origin.X, point.Y - origin.Y, radius, dx, dy, reach,
-                    out float projection)) continue;
-                if (_pendingSpearRepeat && IsHeldEliteProtected(monster.AcdId, nowMs))
+                bool leader = IsLeaderElite(monster);
+                if (intended && leader && !SpearRayPassesCore(point.X - origin.X, point.Y - origin.Y, radius, dx, dy))
+                    continue;
+                // A user scan limit changes target selection. The real spear still reaches farther.
+                if (!SpearRayHits(point.X - origin.X, point.Y - origin.Y, radius, dx, dy,
+                    leader ? PullPlanMaximumReachYards : reach, out _, out float contact)) continue;
+                if (leader ? (!IsEliteAllowed(monster, checkTargetCorridor: false) || IsEliteBlocked(monster))
+                    : !IsPullableTrashAllowed(monster, checkTargetCorridor: false)) continue;
+
+                // Validate the rounded cast ray even when the actor center is behind a jamb.
+                var contactPoint = Hud.Window.CreateWorldCoordinate(origin.X + dx * contact,
+                    origin.Y + dy * contact, origin.Z);
+                if (contactPoint == null || SpearPullRayBlocked(origin, contactPoint))
                 {
-                    return false;
+                    if (intended) TracePull("PLAN_REJECT", "contact-blocked;target=" + monster.AcdId
+                        + ";contact=" + contact.ToString("0.00"));
+                    continue;
                 }
-                if (IsLeaderElite(monster))
-                {
-                    if (!IsEliteAllowed(monster) || IsEliteBlocked(monster)
-                        || SpearPullRayBlocked(origin, point)) continue;
-                    _spearRayElites.Add(monster);
-                }
-                else if (intended && !IsPullableTrashAllowed(monster)) continue;
+                if (leader) _spearRayElites.Add(monster);
+                if (contact > reach) continue;
+                if (intended) TraceDoorwayContact(origin, point, contact, monster.AcdId);
                 intendedHit |= intended;
-                distanceToCheck = Math.Max(distanceToCheck, Math.Min(reach, projection + 4f));
+                distanceToCheck = Math.Max(distanceToCheck, contact);
             }
-            if (!_pendingSpearRepeat) return true;
+            if (intendedTarget == 0) return true;
             if (!intendedHit)
             {
+                TracePull("PLAN_REJECT", "no-reachable-intended-hit;target=" + intendedTarget);
                 return false;
             }
 
@@ -1403,6 +1718,8 @@ namespace Turbo.Plugins.s7o
                 origin.Y + dy * distanceToCheck, origin.Z);
             if (_pendingMapRayEnd == null || (!_pendingManualAim && SpearPullRayBlocked(origin, _pendingMapRayEnd)))
             {
+                TracePull("PLAN_REJECT", "full-lane-blocked;target=" + intendedTarget
+                    + ";reach=" + distanceToCheck.ToString("0.00"));
                 return false;
             }
             return true;
@@ -1423,6 +1740,9 @@ namespace Turbo.Plugins.s7o
                     state = new HeldSpearElite();
                     _heldSpearElites.Add(monster.AcdId, state);
                 }
+                if (state.Gesture != _spearGesture) state.Attempts = 0;
+                state.Gesture = _spearGesture;
+                state.LastShotMs = nowMs;
                 state.Attempts++;
                 state.Tick = tick;
                 state.StartX = point.X;
@@ -1432,6 +1752,7 @@ namespace Turbo.Plugins.s7o
                 state.DirectionY = dy / distance;
                 state.ReviewAtMs = nowMs + (distance > 55f ? 500 : 380);
                 state.Protected = distance <= StackedLeaderSuppressYards;
+                if (state.Protected) state.ProtectUntilMs = nowMs + RecentSpearPullProtectionMs;
             }
         }
 
@@ -1441,20 +1762,24 @@ namespace Turbo.Plugins.s7o
                 && Math.Abs(across) <= Math.Max(4f, toward * 0.55f);
         }
 
-        private void UpdateHeldSpearElites(int tick)
+        private void UpdateHeldSpearElites(int tick, long nowMs)
         {
             if (_heldSpearElites.Count == 0) return;
             foreach (var monster in Hud.Game.AliveMonsters)
             {
                 if (monster?.FloorCoordinate == null
                     || !_heldSpearElites.TryGetValue(monster.AcdId, out var state)
-                    || state.Protected || tick <= state.Tick) continue;
+                    || state.Protected || tick <= state.Tick
+                    || (state.Gesture != _spearGesture && nowMs >= state.LastShotMs + RecentSpearPullProtectionMs)) continue;
                 var point = monster.FloorCoordinate;
                 float dx = point.X - state.StartX, dy = point.Y - state.StartY;
                 float toward = dx * state.DirectionX + dy * state.DirectionY;
                 float across = dx * state.DirectionY - dy * state.DirectionX;
                 if (!HasObservedSpearPull(state.StartedDistance, toward, across)) continue;
                 state.Protected = true;
+                state.ProtectUntilMs = nowMs + RecentSpearPullProtectionMs;
+                TracePull("PULL_MOVED", "target=" + monster.AcdId + ";toward=" + toward.ToString("0.0")
+                    + ";across=" + across.ToString("0.0") + ";attempt=" + state.Attempts);
             }
         }
 
@@ -1600,8 +1925,8 @@ namespace Turbo.Plugins.s7o
             {
                 var origin = Hud.Game.Me.FloorCoordinate;
                 var actual = GetScreenWorld(x, y);
-                if (origin == null || actual == null) return SpearClickCheck.Veto;
-                if (_cursorRestorePending && _pendingMapRayEnd != null
+                if (origin == null) return SpearClickCheck.Veto;
+                if (actual != null && _cursorRestorePending && _pendingMapRayEnd != null
                     && (!SpearUsesMouse || IsSafeSpearClick(x, y, false))
                     && TryKeepSpearRay(_pendingMapRayEnd.X - origin.X, _pendingMapRayEnd.Y - origin.Y,
                         actual.X - origin.X, actual.Y - origin.Y, out float rayX, out float rayY))
@@ -1610,16 +1935,14 @@ namespace Turbo.Plugins.s7o
                 }
                 else
                 {
-                    // The player has taken the cursor back. Follow the new aim without re-snapping.
+                    if (actual != null && TryRefreshPendingEliteAim(tick, origin, x, y, actual))
+                        return SpearClickCheck.Wait;
+                    if (!_pendingManualAim)
+                        TracePull("AIM_FALLBACK", "reason=live-cursor-off-ray;target=" + _pendingMarkerTargetAcdId
+                            + ";expected=" + _spearClickX + "," + _spearClickY + ";actual=" + x + "," + y);
                     _cursorRestorePending = false;
-                    _pendingManualAim = true;
-                    _nativePullPlanUsed = false;
-                    _repeatPlanMarker = null;
-                    _pendingMarkerWorld = actual;
-                    _pendingMarkerTargetAcdId = 0;
-                    _pendingMapRayEnd = MapPullRayEnd(origin, x, y, actual);
-                    _spearClickX = x;
-                    _spearClickY = y;
+                    _spearWarpKnown = false;
+                    SetManualSpearRay(origin, x, y, actual);
                 }
             }
 
@@ -1641,9 +1964,61 @@ namespace Turbo.Plugins.s7o
             return SpearClickCheck.Veto;
         }
 
+        private bool TryRefreshPendingEliteAim(int tick, IWorldCoordinate origin, float x, float y,
+            IWorldCoordinate liveAim)
+        {
+            if (_pendingManualAim || !_nativePullPlanUsed || _nativePlanKeepLane
+                || _pendingMarkerTargetAcdId == 0 || _spearRetryAimTick >= 0)
+                return false;
+
+            var target = Hud.Game.AliveMonsters.FirstOrDefault(monster => monster != null && monster.AcdId == _pendingMarkerTargetAcdId);
+            if (!IsLeaderElite(target) || !target.IsAlive || target.FloorCoordinate == null
+                || IsEliteBlocked(target) || !IsEliteAllowed(target, checkTargetCorridor: false))
+                return false;
+
+            var center = target.FloorCoordinate;
+            float dx = center.X - origin.X, dy = center.Y - origin.Y;
+            float angle = (float)Math.Atan2(dy, dx);
+            float maxAngle = ClampFloat(MaxSnapAngleDegrees, 8f, 45f) * (float)Math.PI / 180f;
+            if (!SpearRayIsForward(_spearIntentX, _spearIntentY, dx, dy)
+                || Math.Abs(NormalizeAngle(angle - (float)Math.Atan2(_spearIntentY, _spearIntentX))) > maxAngle)
+                return false;
+
+            if (liveAim != null)
+            {
+                float liveX = liveAim.X - origin.X, liveY = liveAim.Y - origin.Y;
+                if (!SpearRayIsForward(liveX, liveY, dx, dy)
+                    || Math.Abs(NormalizeAngle(angle - (float)Math.Atan2(liveY, liveX))) > maxAngle)
+                    return false;
+            }
+
+            float distance = Math.Min(origin.XYDistanceTo(center), PullPlanMaximumAimYards);
+            if (!TryProjectSpearRayOnScreen(origin, angle, distance, out float coreX, out float coreY)
+                || MatchesSpearPoint(x, y, coreX, coreY)
+                || !TrySpearCoreContact(origin, target, coreX, coreY, out float contact))
+                return false;
+            var rayEnd = MapPullRayEnd(origin, coreX, coreY, center, contact);
+            if (rayEnd == null || SpearPullRayBlocked(origin, rayEnd)
+                || !TrySettleSpearAimOnce(coreX, coreY, tick))
+                return false;
+
+            if (liveAim != null)
+            {
+                _savedCursorX = _spearUserX = x;
+                _savedCursorY = _spearUserY = y;
+            }
+            _pendingMarkerWorld = center;
+            _pendingMapRayEnd = rayEnd;
+            _nativePlanSafetyDistance = contact;
+            TracePull("AIM_REFRESH", "target=" + target.AcdId + ";reason="
+                + (liveAim == null ? "core-moved" : "cursor-drift"));
+            return true;
+        }
+
         private bool TrySettleSpearAimOnce(float x, float y, int tick)
         {
             if (_spearRetryAimTick >= 0 || !SafeMouseMove(x, y)) return false;
+            RememberSpearWarp(x, y);
             _spearRetryAimTick = tick;
             _spearClickX = x;
             _spearClickY = y;
@@ -2129,7 +2504,7 @@ namespace Turbo.Plugins.s7o
             float angle,
             float manualAngle,
             float maximumReach,
-            bool requireLeader)
+            bool requireLeader, bool scoreTravel = false)
         {
             var plan = new PullPlan
             {
@@ -2143,30 +2518,80 @@ namespace Turbo.Plugins.s7o
             float directionX = (float)Math.Cos(angle);
             float directionY = (float)Math.Sin(angle);
             float farthestProjection = 0f;
+            float farthestContact = 0f;
+            float usefulContact = 0f;
+            float leaderContact = 0f;
             int packHitStamp = NextPullPackHitStamp();
             float markerPriority = float.MinValue;
+            IMonster leaderAnchor = null;
+            int bodiesHit = 0;
 
             for (int i = 0; i < bodies.Count; i++)
             {
                 PullBody body = bodies[i];
                 if (!SpearRayHits(body.RelX, body.RelY, body.Radius, directionX, directionY,
-                    maximumReach, out float projection))
+                    maximumReach, out float projection, out float contact))
                     continue;
-                if (body.Tier < 0) return new PullPlan();
-
-                if (projection > farthestProjection)
-                    farthestProjection = projection;
+                plan.LargestHitRadius = Math.Max(plan.LargestHitRadius, body.Radius);
+                farthestProjection = Math.Max(farthestProjection, projection);
+                farthestContact = Math.Max(farthestContact, contact);
                 plan.Progression += body.Progression;
+
+                bool physicalHit = Math.Abs(body.RelX * directionY - body.RelY * directionX) <= body.Radius;
+                int movementValue = scoreTravel && physicalHit ? PullMovementValue(body.Travel) : 0;
+                if (scoreTravel && physicalHit)
+                {
+                    int weight = body.Tier == 1 ? 3 : body.Tier == 2 ? 2 : 1;
+                    plan.PullDensity += movementValue * weight;
+                    if (body.Travel == PullTravel.Clear) plan.ClearHits++;
+                    else if (body.Travel == PullTravel.Peel) plan.PeelHits++;
+                    else if (body.Travel == PullTravel.Blocked) plan.BlockedHits++;
+                    if (movementValue > 0) usefulContact = Math.Max(usefulContact, contact);
+                }
 
                 if (body.Tier == 3)
                 {
+                    plan.LeaderMovementValue += movementValue;
                     plan.LeaderHits++;
                     if (body.Fresh) plan.FreshLeaderHits++;
-                    if (body.PackGroup >= 0 && body.PackGroup < _pullPackHitMarks.Length
-                        && _pullPackHitMarks[body.PackGroup] != packHitStamp)
+                    if (SpearRayPassesCore(body.RelX, body.RelY, body.Radius, directionX, directionY))
                     {
-                        _pullPackHitMarks[body.PackGroup] = packHitStamp;
-                        plan.PackHits++;
+                        float coreOffset = Math.Abs(body.RelX * directionY - body.RelY * directionX) / body.Radius;
+                        if (leaderAnchor == null || (body.OnScreen && !plan.LeaderOnScreen)
+                            || (body.OnScreen == plan.LeaderOnScreen && ((body.Fresh && !plan.LeaderFresh)
+                                || (body.Fresh == plan.LeaderFresh && (body.Travel > plan.LeaderTravel
+                                    || (body.Travel == plan.LeaderTravel && (coreOffset < plan.LeaderCoreOffset
+                                        || (coreOffset == plan.LeaderCoreOffset && body.Distance < plan.LeaderDistance))))))))
+                        {
+                            leaderAnchor = body.Monster;
+                            plan.LeaderTravel = body.Travel;
+                            leaderContact = contact;
+                            plan.LeaderFresh = body.Fresh;
+                            plan.LeaderOnScreen = body.OnScreen;
+                            plan.LeaderDistance = body.Distance;
+                            plan.LeaderCoreOffset = coreOffset;
+                            plan.BodiesAheadOfLeader = bodiesHit;
+                        }
+                    }
+                    int group = body.PackGroup;
+                    if (group >= 0 && group < _pullPackHitMarks.Length)
+                    {
+                        if (_pullPackHitMarks[group] != packHitStamp)
+                        {
+                            _pullPackHitMarks[group] = packHitStamp;
+                            _pullPackMovement[group] = 0;
+                            _pullPackClearMembers[group] = 0;
+                            plan.PackHits++;
+                        }
+
+                        _pullPackMovement[group] += movementValue;
+                        plan.PackMovementValue = Math.Max(plan.PackMovementValue, _pullPackMovement[group]);
+                        if (physicalHit && body.Travel == PullTravel.Clear)
+                        {
+                            int clearMembers = ++_pullPackClearMembers[group];
+                            if (body.AlivePackLeaders >= 2 && clearMembers == body.AlivePackLeaders)
+                                plan.CompletePack = Math.Max(plan.CompletePack, clearMembers);
+                        }
                     }
                 }
                 else if (body.Tier == 2)
@@ -2176,6 +2601,7 @@ namespace Turbo.Plugins.s7o
                 else
                     plan.TrashHits++;
 
+                bodiesHit++;
                 float markerScore = (body.Tier * 1000f) + (body.Progression * 100f) + projection;
                 if (markerScore > markerPriority)
                 {
@@ -2184,8 +2610,13 @@ namespace Turbo.Plugins.s7o
                 }
             }
 
-            if (requireLeader && plan.LeaderHits <= 0)
+            if (requireLeader && leaderAnchor == null)
+            {
+                plan.Marker = null;
                 return plan;
+            }
+            if (leaderAnchor != null)
+                plan.Marker = leaderAnchor;
             if (!requireLeader && plan.BodyHits <= 0)
                 return plan;
 
@@ -2193,21 +2624,171 @@ namespace Turbo.Plugins.s7o
                 farthestProjection + 4f,
                 PullPlanMinimumAimYards,
                 PullPlanMaximumAimYards);
-            plan.SafetyDistance = Math.Min(maximumReach, farthestProjection + 4f);
+            // A grazing hit or a body stuck behind a prop must not extend the selected lane.
+            float usefulReach = Math.Max(leaderContact, usefulContact);
+            plan.SafetyDistance = scoreTravel && usefulReach > 0f ? usefulReach : farthestContact;
             return plan;
         }
 
-        private void FinalizePullPlanSafety(
-            ref PullPlan plan,
-            IWorldCoordinate mePos,
-            float maximumReach,
-            bool requireLeader)
+        private void ProbePullTravel(List<PullBody> bodies, IWorldCoordinate origin)
+        {
+            long deadline = System.Diagnostics.Stopwatch.GetTimestamp()
+                + System.Diagnostics.Stopwatch.Frequency * PullMovementProbeBudgetMs / 1000;
+            int probes = 0;
+            // Reuse the same movement estimate for all angles in this cast.
+            for (int tier = 3; tier >= 0; tier--)
+            {
+                for (int i = 0; i < bodies.Count; i++)
+                {
+                    var body = bodies[i];
+                    if (body.Tier != tier) continue;
+                    if (probes >= PullMovementProbeLimit || System.Diagnostics.Stopwatch.GetTimestamp() >= deadline)
+                        return;
+                    body.Travel = GetPullTravel(body, origin);
+                    bodies[i] = body;
+                    probes++;
+                }
+            }
+        }
+
+        private PullTravel GetPullTravel(PullBody body, IWorldCoordinate origin)
+        {
+            var center = body.Monster.FloorCoordinate;
+            if (center == null || body.Distance <= 1.5f) return PullTravel.Unknown;
+
+            float radius = ClampFloat(body.Radius + 0.20f, 0.6f, 3f);
+            float inset = Math.Min(radius / body.Distance, 0.30f);
+            var nearPlayer = Hud.Window.CreateWorldCoordinate(origin.X + body.RelX * inset,
+                origin.Y + body.RelY * inset, origin.Z);
+            string path = MapPullCorridorState(nearPlayer, center, radius);
+            if (path == "ClearCandidate") return PullTravel.Clear;
+            if (path != "BlockedCandidate") return PullTravel.Unknown;
+            if (body.Tier != 3) return PullTravel.Blocked;
+
+            // A leader may leave the wall now even though the full line to the player is pinched.
+            float retreat = Math.Min(7f / body.Distance, 0.40f);
+            var exit = Hud.Window.CreateWorldCoordinate(center.X - body.RelX * retreat,
+                center.Y - body.RelY * retreat, center.Z);
+            if (MapPullCorridorState(center, exit, 0.15f) == "ClearCandidate"
+                && MapPullCorridorState(exit, exit, radius) == "ClearCandidate")
+                return PullTravel.Peel;
+            return PullTravel.Blocked;
+        }
+
+        private static int PullMovementValue(PullTravel travel)
+        {
+            switch (travel)
+            {
+                case PullTravel.Clear: return 4;
+                case PullTravel.Unknown: return 2;
+                case PullTravel.Peel: return 1;
+                default: return 0;
+            }
+        }
+
+        private bool TryCenterPullLane(ref PullPlan best, List<PullBody> bodies, IWorldCoordinate origin,
+            float manualAngle, float maximumAngle, float reach, bool hasLeader, int minimumTrashBodies)
+        {
+            PullPlan original = best;
+            int originalRoom = MeasurePullLane(original, origin);
+            if (originalRoom < 0 || originalRoom == 3)
+                return false;
+
+            int bestRoom = originalRoom;
+            foreach (float degrees in PullLaneOffsetDegrees)
+            {
+                float angle = original.Angle + degrees * (float)(Math.PI / 180.0);
+                if (Math.Abs(NormalizeAngle(angle - manualAngle)) > maximumAngle)
+                    continue;
+
+                var candidate = EvaluatePullPlanGeometry(bodies, angle, manualAngle, reach, hasLeader, scoreTravel: true);
+                if (!HasMinimumPullHits(candidate, hasLeader, minimumTrashBodies)
+                    || !CanCenterPullLane(candidate, original, hasLeader))
+                    continue;
+
+                int room = MeasurePullLane(candidate, origin);
+                if (room < bestRoom || room <= originalRoom)
+                    continue;
+
+                FinalizePullPlanSafety(ref candidate, origin, reach);
+                if (!candidate.Valid || (room == bestRoom && !IsBetterPullPlan(candidate, best, hasLeader))
+                    || !TryProjectSpearRayOnScreen(origin, candidate.Angle, candidate.AimDistance, out _, out _))
+                    continue;
+
+                best = candidate;
+                bestRoom = room;
+            }
+
+            if (bestRoom == originalRoom)
+                return false;
+
+            TracePull("LANE_CENTER", "target=" + best.Marker.AcdId + ";room=" + originalRoom + "->" + bestRoom
+                + ";radius=" + best.LargestHitRadius.ToString("0.00")
+                + ";shiftDegrees=" + (NormalizeAngle(best.Angle - original.Angle) * 180 / Math.PI).ToString("0.00"));
+            return true;
+        }
+
+        private static bool CanCenterPullLane(PullPlan candidate, PullPlan original, bool hasLeader)
+        {
+            if (hasLeader && (!ReferenceEquals(candidate.Marker, original.Marker)
+                || candidate.LeaderOnScreen != original.LeaderOnScreen
+                || candidate.LeaderFresh != original.LeaderFresh
+                || candidate.CompletePack < original.CompletePack
+                || candidate.LeaderMovementValue < original.LeaderMovementValue))
+                return false;
+
+            // The wider lane may give up a few edge hits. Keep the main pull and its density.
+            return candidate.PullDensity + Math.Max(3, original.PullDensity / 5) >= original.PullDensity
+                && (original.PullDensity > 0 || candidate.BodyHits + 1 >= original.BodyHits);
+        }
+
+        private int MeasurePullLane(PullPlan plan, IWorldCoordinate origin)
+        {
+            float dx = (float)Math.Cos(plan.Angle), dy = (float)Math.Sin(plan.Angle);
+            float radius = ClampFloat(Math.Max(MapPullClearance + 0.6f, plan.LargestHitRadius + 0.25f), 0.6f, 3f);
+            // Measure the usable middle of the lane, clear of the player's own wall-side position.
+            float start = Math.Min(radius, plan.SafetyDistance * 0.25f);
+            var laneStart = Hud.Window.CreateWorldCoordinate(origin.X + dx * start, origin.Y + dy * start, origin.Z);
+            var laneEnd = Hud.Window.CreateWorldCoordinate(origin.X + dx * plan.SafetyDistance,
+                origin.Y + dy * plan.SafetyDistance, origin.Z);
+            string lane = MapPullCorridorState(laneStart, laneEnd, radius);
+            if (lane != "ClearCandidate" && lane != "BlockedCandidate")
+                return -1;
+
+            var center = plan.Marker?.FloorCoordinate;
+            if (center == null)
+                return -1;
+
+            // A wall-side monster needs room in the direction it will move once hit.
+            // Allow its first few yards to leave the wall, then check the body-width corridor.
+            float exitDistance = Math.Min(4f, origin.XYDistanceTo(center) * 0.3f);
+            var exit = Hud.Window.CreateWorldCoordinate(center.X - dx * exitDistance,
+                center.Y - dy * exitDistance, center.Z);
+            var afterExit = Hud.Window.CreateWorldCoordinate(center.X - dx * (exitDistance + radius),
+                center.Y - dy * (exitDistance + radius), center.Z);
+            string departure = MapPullCorridorState(exit, afterExit, radius);
+            if (departure == "ClearCandidate"
+                && MapPullCorridorState(center, exit, 0f) == "BlockedCandidate")
+                departure = "BlockedCandidate";
+
+            return ScorePullLane(lane, departure);
+        }
+
+        private static int ScorePullLane(string lane, string departure)
+        {
+            if (lane != "ClearCandidate" && lane != "BlockedCandidate")
+                return -1;
+            return (lane == "ClearCandidate" ? 2 : 0) + (departure == "ClearCandidate" ? 1 : 0);
+        }
+
+        private static bool HasMinimumPullHits(PullPlan plan, bool requireLeader, int minimumTrashBodies)
+        {
+            return requireLeader ? plan.LeaderDistance > 0f : plan.BodyHits >= minimumTrashBodies;
+        }
+
+        private void FinalizePullPlanSafety(ref PullPlan plan, IWorldCoordinate mePos, float maximumReach)
         {
             if (mePos == null)
-                return;
-            if (requireLeader && plan.LeaderHits <= 0)
-                return;
-            if (!requireLeader && plan.BodyHits <= 0)
                 return;
 
             if (!UseGeometrySafety)
@@ -2236,49 +2817,66 @@ namespace Turbo.Plugins.s7o
 
         private static bool IsPullPlanGeometryCompetitive(PullPlan candidate, PullPlan current, bool leadersPresent)
         {
+            return !current.Valid || ComparePullPlanGeometry(candidate, current, leadersPresent) >= 0;
+        }
+
+        private static int ComparePullPlanGeometry(PullPlan candidate, PullPlan current, bool leadersPresent)
+        {
+            int comparison;
             if (leadersPresent)
             {
-                if (candidate.FreshLeaderHits != current.FreshLeaderHits)
-                    return candidate.FreshLeaderHits > current.FreshLeaderHits;
-                if (candidate.FreshLeaderHits > 0 && candidate.LeaderHits != current.LeaderHits)
-                    return candidate.LeaderHits < current.LeaderHits;
-                if (candidate.LeaderHits <= 0)
-                    return false;
-            }
-            else if (candidate.BodyHits <= 0)
-            {
-                return false;
-            }
-
-            if (!current.Valid)
-                return true;
-
-            if (leadersPresent)
-            {
-                if (candidate.PackHits != current.PackHits)
-                    return candidate.PackHits > current.PackHits;
-                if (candidate.LeaderHits != current.LeaderHits)
-                    return candidate.LeaderHits > current.LeaderHits;
-                if (candidate.MinionHits != current.MinionHits)
-                    return candidate.MinionHits > current.MinionHits;
-                if (candidate.HighTrashHits != current.HighTrashHits)
-                    return candidate.HighTrashHits > current.HighTrashHits;
-                if (candidate.TrashHits != current.TrashHits)
-                    return candidate.TrashHits > current.TrashHits;
+                comparison = candidate.LeaderOnScreen.CompareTo(current.LeaderOnScreen);
+                if (comparison != 0) return comparison;
+                comparison = candidate.LeaderFresh.CompareTo(current.LeaderFresh);
+                if (comparison != 0) return comparison;
+                // Prefer the player's lane while allowing density to decide between nearby rays.
+                const float aimBand = (float)(10.0 * Math.PI / 180.0);
+                comparison = ((int)(current.ManualDeviation / aimBand))
+                    .CompareTo((int)(candidate.ManualDeviation / aimBand));
+                if (comparison != 0) return comparison;
+                comparison = candidate.CompletePack.CompareTo(current.CompletePack);
+                if (comparison != 0) return comparison;
+                comparison = candidate.PackMovementValue.CompareTo(current.PackMovementValue);
+                if (comparison != 0) return comparison;
+                comparison = candidate.LeaderMovementValue.CompareTo(current.LeaderMovementValue);
+                if (comparison != 0) return comparison;
+                comparison = candidate.FreshLeaderHits.CompareTo(current.FreshLeaderHits);
+                if (comparison != 0) return comparison;
+                if (candidate.FreshLeaderHits > 0)
+                {
+                    int candidateProtected = candidate.LeaderHits - candidate.FreshLeaderHits;
+                    int currentProtected = current.LeaderHits - current.FreshLeaderHits;
+                    comparison = currentProtected.CompareTo(candidateProtected);
+                    if (comparison != 0) return comparison;
+                }
+                comparison = candidate.PullDensity.CompareTo(current.PullDensity);
+                if (comparison != 0) return comparison;
+                comparison = candidate.PackHits.CompareTo(current.PackHits);
+                if (comparison != 0) return comparison;
+                comparison = candidate.LeaderHits.CompareTo(current.LeaderHits);
+                if (comparison != 0) return comparison;
+                comparison = candidate.BodiesAheadOfLeader.CompareTo(current.BodiesAheadOfLeader);
+                if (comparison != 0) return comparison;
+                comparison = candidate.MinionHits.CompareTo(current.MinionHits);
+                if (comparison != 0) return comparison;
+                comparison = candidate.HighTrashHits.CompareTo(current.HighTrashHits);
+                if (comparison != 0) return comparison;
+                comparison = candidate.TrashHits.CompareTo(current.TrashHits);
+                if (comparison != 0) return comparison;
             }
             else
             {
-                if (candidate.WeightedDensity != current.WeightedDensity)
-                    return candidate.WeightedDensity > current.WeightedDensity;
-                if (candidate.BodyHits != current.BodyHits)
-                    return candidate.BodyHits > current.BodyHits;
+                comparison = candidate.PullDensity.CompareTo(current.PullDensity);
+                if (comparison != 0) return comparison;
+                comparison = candidate.WeightedDensity.CompareTo(current.WeightedDensity);
+                if (comparison != 0) return comparison;
+                comparison = candidate.BodyHits.CompareTo(current.BodyHits);
+                if (comparison != 0) return comparison;
             }
 
             if (Math.Abs(candidate.Progression - current.Progression) > 0.001f)
-                return candidate.Progression > current.Progression;
-
-            // Same geometry score: Safety and then manual deviation decide.
-            return true;
+                return candidate.Progression.CompareTo(current.Progression);
+            return 0;
         }
 
         private void EnsurePullPackHitCapacity(int required)
@@ -2290,6 +2888,8 @@ namespace Turbo.Plugins.s7o
             while (size < required)
                 size *= 2;
             Array.Resize(ref _pullPackHitMarks, size);
+            Array.Resize(ref _pullPackMovement, size);
+            Array.Resize(ref _pullPackClearMembers, size);
         }
 
         private int NextPullPackHitStamp()
@@ -2309,35 +2909,12 @@ namespace Turbo.Plugins.s7o
             if (!candidate.Valid) return false;
             if (!current.Valid) return true;
 
-            if (leadersPresent)
-            {
-                if (candidate.FreshLeaderHits != current.FreshLeaderHits)
-                    return candidate.FreshLeaderHits > current.FreshLeaderHits;
-                if (candidate.FreshLeaderHits > 0 && candidate.LeaderHits != current.LeaderHits)
-                    return candidate.LeaderHits < current.LeaderHits;
-                if (candidate.PackHits != current.PackHits)
-                    return candidate.PackHits > current.PackHits;
-                if (candidate.LeaderHits != current.LeaderHits)
-                    return candidate.LeaderHits > current.LeaderHits;
-                if (candidate.MinionHits != current.MinionHits)
-                    return candidate.MinionHits > current.MinionHits;
-                if (candidate.HighTrashHits != current.HighTrashHits)
-                    return candidate.HighTrashHits > current.HighTrashHits;
-                if (candidate.TrashHits != current.TrashHits)
-                    return candidate.TrashHits > current.TrashHits;
-            }
-            else
-            {
-                if (candidate.WeightedDensity != current.WeightedDensity)
-                    return candidate.WeightedDensity > current.WeightedDensity;
-                if (candidate.BodyHits != current.BodyHits)
-                    return candidate.BodyHits > current.BodyHits;
-            }
-
-            if (Math.Abs(candidate.Progression - current.Progression) > 0.001f)
-                return candidate.Progression > current.Progression;
+            int comparison = ComparePullPlanGeometry(candidate, current, leadersPresent);
+            if (comparison != 0) return comparison > 0;
             if (Math.Abs(candidate.Safety - current.Safety) > 0.01f)
                 return candidate.Safety < current.Safety;
+            if (leadersPresent && candidate.LeaderCoreOffset != current.LeaderCoreOffset)
+                return candidate.LeaderCoreOffset < current.LeaderCoreOffset;
             return candidate.ManualDeviation < current.ManualDeviation;
         }
 
@@ -4173,7 +4750,7 @@ namespace Turbo.Plugins.s7o
             return !IsEliteAllowed(m);
         }
 
-        private bool IsEliteAllowed(IMonster m)
+        private bool IsEliteAllowed(IMonster m, bool checkTargetCorridor = true)
         {
             if (m == null) return false;
             if (!IsLeaderElite(m) && !(IncludeEliteMinions && IsEliteMinion(m))) return false;
@@ -4181,10 +4758,10 @@ namespace Turbo.Plugins.s7o
             if (IgnoreIllusions && m.Illusion) return false;
             if (IgnoreKnockbackImmune && IsNativeKnockbackImmune(m)) return false;
             if (IgnoreKnownUnpullables && IsKnownUnpullableFamily(m)) return false;
-            return !MapPullTargetBlocked(m);
+            return !checkTargetCorridor || !MapPullTargetBlocked(m);
         }
 
-        private bool IsPullableTrashAllowed(IMonster m)
+        private bool IsPullableTrashAllowed(IMonster m, bool checkTargetCorridor = true)
         {
             if (m == null || !m.IsAlive) return false;
             if (m.IsElite && !IsEliteMinion(m)) return false;
@@ -4192,7 +4769,7 @@ namespace Turbo.Plugins.s7o
             if (IgnoreIllusions && m.Illusion) return false;
             if (IgnoreKnockbackImmune && IsNativeKnockbackImmune(m)) return false;
             if (IgnoreKnownUnpullables && IsKnownUnpullableFamily(m)) return false;
-            return !MapPullTargetBlocked(m);
+            return !checkTargetCorridor || !MapPullTargetBlocked(m);
         }
 
         private bool IsHighValueTrash(IMonster m)
@@ -4469,6 +5046,13 @@ namespace Turbo.Plugins.s7o
                         var edge=Hud.Window.CreateWorldCoordinate(to.X-dy/len*r*side,to.Y+dx/len*r*side,to.Z);
                         blocked=MapPullBlocked(from,edge,MapPullClearance);
                     }
+                    if(blocked && SpearRayHits(dx,dy,Math.Max(0.35f,GetMonsterRadiusBottom(target)),
+                        dx/len,dy/len,Math.Min(PullPlanMaximumReachYards,reach),out _,out float contact))
+                    {
+                        var front=Hud.Window.CreateWorldCoordinate(from.X+dx/len*contact,from.Y+dy/len*contact,from.Z);
+                        // Keep a doorway target eligible if its leading hitbox is exposed.
+                        if(front!=null)blocked=MapPullBlocked(from,front,MapPullClearance);
+                    }
                 }
             }
             // Unknown/missing coverage is not a veto. Cache is scoped to this cast.
@@ -4529,16 +5113,68 @@ namespace Turbo.Plugins.s7o
             if(state=="ClearCandidate"&&MapPullBlocked(from,to,Math.Min(3f,MapPullClearance+0.5f)))return 1f;
             return 0f;
         }
-        private IWorldCoordinate MapPullRayEnd(IWorldCoordinate from,float screenX,float screenY,IWorldCoordinate marker)
+        private IWorldCoordinate MapPullRayEnd(IWorldCoordinate from,float screenX,float screenY,IWorldCoordinate marker,
+            float plannedContact = 0f)
         {
             var aim=GetScreenWorld(screenX,screenY);
             if(from==null||aim==null)return marker;
             float dx=aim.X-from.X,dy=aim.Y-from.Y,length=(float)Math.Sqrt(dx*dx+dy*dy);
             if(length<0.1f)return marker;
-            float reach=marker==null?length:Math.Max(1.5f,((marker.X-from.X)*dx+(marker.Y-from.Y)*dy)/length);
+            float reach=plannedContact>0f?plannedContact:
+                marker==null?length:Math.Max(1.5f,((marker.X-from.X)*dx+(marker.Y-from.Y)*dy)/length);
             reach=Math.Min(PullPlanMaximumReachYards,reach);
-            return Hud.Window.CreateWorldCoordinate(from.X+dx/length*reach,from.Y+dy/length*reach,marker==null?from.Z:marker.Z);
+            return Hud.Window.CreateWorldCoordinate(from.X+dx/length*reach,from.Y+dy/length*reach,
+                plannedContact>0f||marker==null?from.Z:marker.Z);
         }
+        [System.Diagnostics.Conditional("S7O_ZB_PULL_DIAGNOSTICS")]
+        private void TracePull(string kind, string details)
+        {
+#if S7O_ZB_PULL_DIAGNOSTICS
+            try
+            {
+                Hud.TextLog.Log("s7o_ZB_AutoSnap_DoorwayDensity", kind
+                    + " tick=" + Hud.Game.CurrentGameTick + ";world=" + Hud.Game.Me.WorldId
+                    + ";" + details, false, true);
+            }
+            catch { }
+#endif
+        }
+
+        [System.Diagnostics.Conditional("S7O_ZB_PULL_DIAGNOSTICS")]
+        private void TraceDoorwayContact(IWorldCoordinate origin, IWorldCoordinate center, float contact, uint target)
+        {
+#if S7O_ZB_PULL_DIAGNOSTICS
+            if (MapPullBlocked(origin, center, MapPullClearance))
+                TracePull("DOORWAY_CONTACT", "target=" + target + ";center=blocked;rayContact=" + contact.ToString("0.00"));
+#endif
+        }
+
+#if S7O_ZB_PULL_DIAGNOSTICS
+        private void TracePullPlan(string result, PullPlan chosen, PullPlan ranked, PullPlan manual,
+            int angles, int underMinimum, int safetyRejected, int minimumTrashBodies, bool repeat, bool mapAvailable)
+        {
+            TracePull("PLAN", "result=" + result + ";repeat=" + repeat + ";map=" + mapAvailable
+                + ";angles=" + angles + ";underMinimum=" + underMinimum + ";safetyRejected=" + safetyRejected
+                + ";trashMinimum=" + minimumTrashBodies
+                + ";chosen=" + DescribePullPlan(chosen) + ";ranked=" + DescribePullPlan(ranked)
+                + ";manual=" + DescribePullPlan(manual));
+        }
+
+        private static string DescribePullPlan(PullPlan plan)
+        {
+            return "valid:" + plan.Valid + ",target:" + (plan.Marker?.AcdId ?? 0)
+                + ",packs:" + plan.PackHits + ",leaders:" + plan.LeaderHits + ",fresh:" + plan.FreshLeaderHits
+                + ",minions:" + plan.MinionHits + ",highTrash:" + plan.HighTrashHits + ",trash:" + plan.TrashHits
+                + ",completePack:" + plan.CompletePack + ",moveDensity:" + plan.PullDensity
+                + ",clear:" + plan.ClearHits + ",peel:" + plan.PeelHits + ",blocked:" + plan.BlockedHits
+                + ",anchorTravel:" + plan.LeaderTravel
+                + ",leaderDist:" + plan.LeaderDistance.ToString("0.00") + ",ahead:" + plan.BodiesAheadOfLeader
+                + ",coreOffset:" + plan.LeaderCoreOffset.ToString("0.00") + ",anchorFresh:" + plan.LeaderFresh + ",onScreen:" + plan.LeaderOnScreen
+                + ",contact:" + plan.SafetyDistance.ToString("0.00") + ",safety:" + plan.Safety.ToString("0.00")
+                + ",aimDegrees:" + (plan.ManualDeviation * 180 / Math.PI).ToString("0.00");
+        }
+#endif
+
         private void MapPullFeedback(string action,uint target,IWorldCoordinate point)
         {
             var status=MapPullStatus();if(status==null||point==null)return;
@@ -4930,6 +5566,15 @@ namespace Turbo.Plugins.s7o
         // INPUT + MARKERS
         // =========================
 
+        private uint ResolveSpearTarget(bool unsafeSource, bool repeat, uint courseCorrectTarget,
+            IWorldCoordinate markerWorld, float aimX, float aimY, bool failed)
+        {
+            if (unsafeSource) return 0;
+            if (_nativePullPlanUsed) return _nativePlanTargetAcdId;
+            if (repeat) return 0;
+            return courseCorrectTarget != 0 ? courseCorrectTarget : FindMarkerTargetAcdId(markerWorld, aimX, aimY, failed);
+        }
+
         private uint FindMarkerTargetAcdId(IWorldCoordinate markerWorld, float aimX, float aimY, bool failed)
         {
             try
@@ -5050,55 +5695,6 @@ namespace Turbo.Plugins.s7o
             catch { return false; }
         }
 
-        private bool TryFarEliteAim(IWorldCoordinate from, float cursorX, float cursorY,
-            out float aimX, out float aimY, out IWorldCoordinate target, out uint targetId)
-        {
-            aimX = cursorX; aimY = cursorY; target = null; targetId = 0;
-            if (from == null || Hud?.Game?.AliveMonsters == null) return false;
-            var cursorWorld = GetScreenWorld(cursorX, cursorY);
-            if (cursorWorld == null) return false;
-            float dirX = cursorWorld.X - from.X, dirY = cursorWorld.Y - from.Y;
-            float length = (float)Math.Sqrt(dirX * dirX + dirY * dirY);
-            if (length < 0.1f) return false;
-            dirX /= length; dirY /= length;
-            float reach = ClampFloat(FarEliteAimMaxYards, 90f, 125f);
-            float maxAngleCos = (float)Math.Cos(ClampFloat(MaxSnapAngleDegrees, 8f, 45f) * Math.PI / 180.0);
-            IMonster best = null;
-            float bestScore = float.MinValue;
-            foreach (var monster in Hud.Game.AliveMonsters)
-            {
-                if (monster == null || !IsLeaderElite(monster) || IsEliteBlocked(monster)
-                    || !IsEliteAllowed(monster) || monster.FloorCoordinate == null)
-                    continue;
-                float dx = monster.FloorCoordinate.X - from.X;
-                float dy = monster.FloorCoordinate.Y - from.Y;
-                float distance = (float)Math.Sqrt(dx * dx + dy * dy);
-                if (distance <= 1f || distance > reach) continue;
-                float projection = dx * dirX + dy * dirY;
-                if (projection / distance < maxAngleCos) continue;
-                // A leader with a reachable hitbox edge belongs in the regular solver.
-                if (distance <= PullPlanMaximumReachYards + Math.Max(0.35f, GetMonsterRadiusBottom(monster)) + PullRayExtraRadiusYards)
-                {
-                    if (!IsStackedLeaderElite(monster, from)) return false;
-                    continue;
-                }
-                float lateral = Math.Abs(dx * dirY - dy * dirX) - GetMonsterRadiusBottom(monster);
-                float score = projection - Math.Max(0f, lateral) * 7f;
-                if (score > bestScore) { bestScore = score; best = monster; }
-            }
-            if (best == null) return false;
-            float bestX = best.FloorCoordinate.X - from.X;
-            float bestY = best.FloorCoordinate.Y - from.Y;
-            float bestAngle = (float)Math.Atan2(bestY, bestX);
-            if (!TryProjectSpearRayOnScreen(from, bestAngle, PullPlanMaximumAimYards, out aimX, out aimY))
-                return false;
-            // Geometry vetoes still apply to unreachable offscreen attempts.
-            if (SpearPullRayBlocked(from, best.FloorCoordinate)) return false;
-            target = best.FloorCoordinate;
-            targetId = best.AcdId;
-            return true;
-        }
-
         private IPlayerSkill FindSpearSkill()
         {
             var skills = Hud.Game.Me?.Powers?.CurrentSkills;
@@ -5156,6 +5752,7 @@ namespace Turbo.Plugins.s7o
                 : skill.IsOnCooldown ? "cooldown"
                 : HasSpearFury(fury, required) ? null : "fury";
             if (reason == null) return true;
+            TracePull("CAST_WAIT", "reason=" + reason);
 
             // No input was sent. Recheck shortly while the same physical hold continues.
             if (_spearHeldSinceMs >= 0)
@@ -5231,8 +5828,8 @@ namespace Turbo.Plugins.s7o
             _spearRetryAimTick = -1;
             _pendingSpearRepeat = false;
             _waitingOnWhirlwindStart = false;
-            _repeatPlanMarker = null;
-            _repeatPlanSafetyDistance = 0f;
+            _nativePlanTargetAcdId = 0;
+            _nativePlanSafetyDistance = 0f;
             _castPhaseDeadlineMs = 0;
             _castStartedMs = 0;
             _pendingMarkerWorld = null;
