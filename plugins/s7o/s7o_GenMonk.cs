@@ -598,10 +598,12 @@ namespace Turbo.Plugins.s7o
         private readonly List<IActor> _assistPositionArcane = new List<IActor>(32);
         private readonly List<IActor> _assistDoors = new List<IActor>(16);
         private struct AssistDoorFailure
-        { public int Count; public float PlayerX, PlayerY, PlayerZ, DoorX, DoorY; public uint World, Ann, DetourEliteAcd; public bool EarlyAttempted, PlanOnly, PathRecovery, RangedAttempt, CloseRecoveryUsed, TravelRecoveryUsed, BlockerRecoveryUsed; }
+        { public int Count; public float PlayerX, PlayerY, PlayerZ, DoorX, DoorY; public uint World, Ann, DetourEliteAcd; public bool EarlyAttempted, PlanOnly, PathRecovery, RangedAttempt, CloseRecoveryUsed, TravelRecoveryUsed, BlockerRecoveryUsed, HoverProbeFailed, FreshHoverRecoveryUsed, NativeApproachUsed; }
         private readonly Dictionary<uint, AssistDoorFailure> _assistDoorFailures = new Dictionary<uint, AssistDoorFailure>();
         private IActor _assistDoorTarget;
         private bool _assistRecoveryCombatOnly;
+        private IActor _assistDoorBridgeBarrier;
+        private bool _assistDoorNativeApproach;
         private int _assistDoorStage, _assistDoorSinceTick, _assistDoorAimGameTick;
         private bool _assistDoorDashSpent, _assistDoorEarlyAttempt;
         // Door travel owns a connected near-side route until interaction or recovery.
@@ -630,6 +632,7 @@ namespace Turbo.Plugins.s7o
         private float _assistDoorBeforeHp;
 
         private bool _assistDoorClickAuthorized, _assistDoorReaimUsed, _assistDoorShortWalkUsed, _assistDoorDashIsStaging;
+        private bool _assistDoorWalkHoverRetried;
         private string _assistDoorStatus = "none";
         private string _assistDoorLastResult = "none";
         private uint _assistDoorCompletedAcd;
@@ -1028,7 +1031,6 @@ namespace Turbo.Plugins.s7o
             // Deliver a due Dash UP before targeting or an AutoLoot yield can delay it.
             if (_singleDashReleaseAt != 0) FinishPulse(Environment.TickCount);
             TraceAssistActivation("request");
-            if (YieldToManualDash()) return;
             RefreshClickUiRects();
             RefreshPylonGuard();
             if (_autoLootYieldPending)
@@ -1079,22 +1081,6 @@ namespace Turbo.Plugins.s7o
             // Movement submits its input first if both actions are due this update.
             if (mantraAssistHeld && !_assistEnding && AssistRequested())
                 TryAssistHealingMantra(now, true);
-        }
-
-        private bool YieldToManualDash()
-        {
-            if (AssistRequested()) return false;
-            var dash = Hud.Game.Me.Powers?.UsedMonkPowers?.DashingStrike;
-            if (dash == null || dash.Key == ActionKey.Unknown || s7o_GenMonkInput.Owns(dash.Key)
-                || !s7o_GenMonkInput.IsDown(dash.Key)) return false;
-
-            // The physical press owns aim and cast. Release only this plugin's inputs.
-            ReleaseHealingMantraPulse();
-            if (_pulse != ActionKey.Unknown || _selfDashKey != ActionKey.Unknown || _targetKey != ActionKey.Unknown)
-                CancelTarget();
-            if (_assistAttackKey != ActionKey.Unknown) ReleaseAssistAttack();
-            if (_assistActive) EndAssist();
-            return true;
         }
 
         private void RunCombatInputs(int now, bool mantraAssistHeld)
@@ -2416,7 +2402,7 @@ namespace Turbo.Plugins.s7o
                 : spirit <= DashIndicatorSpiritOrangeThreshold ? 1
                 : spirit <= DashIndicatorSpiritYellowThreshold ? 2 : 3;
             float centerX = Hud.Window.Size.Width * 0.5f + DashIndicatorOffsetX;
-            float centerY = DashIndicatorCenterY(me);
+            float centerY = Hud.Window.Size.Height * 0.5f + DashIndicatorOffsetY;
             if ((ShowDashChargeIndicator || ShowDashReserveBars) && _dashOutlineBrush != null && _dashGlossBrush != null)
             {
                 var dash = me.Powers.UsedMonkPowers.DashingStrike;
@@ -2475,44 +2461,6 @@ namespace Turbo.Plugins.s7o
                     font.DrawText(layout, x, y);
                 }
             }
-        }
-
-        private float DashIndicatorCenterY(IPlayer player)
-        {
-            float height = Hud.Window.Size.Height;
-            float defaultY = height * 0.5f + DashIndicatorOffsetY;
-            var floor = player.FloorCoordinate;
-            if (floor == null) return defaultY;
-
-            float center = DashIndicatorProjectedY(floor, height);
-            if (float.IsNaN(center)) return defaultY;
-            float radius = Math.Max(player.RadiusBottom, player.RadiusScaled);
-            float bottom = center;
-            if (radius > 0f && !float.IsInfinity(radius))
-            {
-                // X and Y can both point down on screen. Their summed extents
-                // bound the projected ground hitbox even at diagonal camera angles.
-                float downX = DashIndicatorDownExtent(center, height, floor.Offset(radius, 0f, 0f), floor.Offset(-radius, 0f, 0f));
-                float downY = DashIndicatorDownExtent(center, height, floor.Offset(0f, radius, 0f), floor.Offset(0f, -radius, 0f));
-                bottom += downX + downY;
-            }
-
-            float indicatorTop = Math.Max(4f, DashIndicatorRadius) + 2f;
-            return Math.Max(defaultY, bottom + indicatorTop + 8f);
-        }
-
-        private static float DashIndicatorProjectedY(IWorldCoordinate point, float height)
-        {
-            var screen = point == null ? null : point.ToScreenCoordinate(true, true);
-            if (screen == null || float.IsNaN(screen.Y) || screen.Y < 0f || screen.Y > height) return float.NaN;
-            return screen.Y;
-        }
-
-        private static float DashIndicatorDownExtent(float center, float height, IWorldCoordinate first, IWorldCoordinate second)
-        {
-            float a = DashIndicatorProjectedY(first, height);
-            float b = DashIndicatorProjectedY(second, height);
-            return Math.Max(float.IsNaN(a) ? 0f : a - center, Math.Max(0f, float.IsNaN(b) ? 0f : b - center));
         }
 
         public void PaintTopInGame(ClipState clipState)
@@ -12046,14 +11994,43 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
         [System.Diagnostics.Conditional("S7O_GENMONK_DIAGNOSTICS")]
         private void TraceAssistBridgeCandidate(IActor actor) { }
 
+        private static bool IsAssistBridgeSwitch(ActorSnoEnum sno)
+        {
+            return sno==ActorSnoEnum._a3dun_keep_bridge_switch || sno==ActorSnoEnum._a3dun_keep_bridge_switch_b;
+        }
+
+        private static bool IsAssistBridgeSpan(ActorSnoEnum sno)
+        {
+            return sno==ActorSnoEnum._a3dun_keep_bridge || sno==ActorSnoEnum._x1_westm_bridge
+                || sno==ActorSnoEnum._x1_westm_bridge_scoundrel || sno==ActorSnoEnum._a3dun_keep_bridge_icy;
+        }
+
         private static bool IsAssistBridge(ActorSnoEnum sno)
         {
-            return sno == ActorSnoEnum._a3dun_keep_bridge || sno == ActorSnoEnum._x1_westm_bridge
-                || sno == ActorSnoEnum._a3dun_keep_siegetowerdoor_a
-                || sno == ActorSnoEnum._x1_westm_bridge_scoundrel
-                || sno == ActorSnoEnum._a3dun_keep_bridge_icy
-                || sno == ActorSnoEnum._a3dun_keep_bridge_switch
-                || sno == ActorSnoEnum._a3dun_keep_bridge_switch_b;
+            return IsAssistBridgeSpan(sno) || IsAssistBridgeSwitch(sno) || sno==ActorSnoEnum._a3dun_keep_siegetowerdoor_a;
+        }
+
+        private IActor FindAssistBridgeControl(IActor barrier)
+        {
+            IActor control=null;
+            var span=barrier.FloorCoordinate;
+            foreach(var actor in Hud.Game.Actors)
+            {
+                if(actor?.SnoActor==null || !IsAssistBridgeSwitch(actor.SnoActor.Sno)
+                    || actor.WorldId!=barrier.WorldId || !actor.IsClickable || !IsAssistClosedDoor(actor)
+                    || span.XYDistanceTo(actor.FloorCoordinate)>10 || Math.Abs(span.Z-actor.FloorCoordinate.Z)>3)continue;
+                if(control!=null)return null;
+                control=actor;
+            }
+            return control;
+        }
+
+        private bool IsAssistBridgeBarrierOpen(IActor barrier)
+        {
+            foreach(var actor in Hud.Game.Actors)
+                if(actor!=null && actor.WorldId==barrier.WorldId && actor.AcdId==barrier.AcdId && actor.AnnId==barrier.AnnId)
+                    return actor.IsOperated || actor.IsDisabled;
+            return false;
         }
 
         private static readonly HashSet<ActorSnoEnum> AssistDoorBlacklist = new HashSet<ActorSnoEnum>
@@ -12121,6 +12098,7 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                 || sno == ActorSnoEnum._a3dun_keep_door_destructable
                 || sno == ActorSnoEnum._p4_ruins_frost_breakable_door
                 || sno == ActorSnoEnum._trdun_cath_wooddoor_a_barricaded
+                || sno == ActorSnoEnum._trdun_cath_barricade_a
                 || sno == ActorSnoEnum._a1dun_leor_jail_door_breakable_a
                 || sno == ActorSnoEnum._p1_cesspools_door_breakable
                 || sno == ActorSnoEnum._cemetary_gate_trout_wilderness_no_lock;
@@ -12155,10 +12133,13 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
         private bool IsAssistClosedDoor(IActor actor)
         {
             if (actor == null || actor.SnoActor == null || actor.SnoActor.Type != ActorType.Gizmo
-                || actor.IsDisabled || actor.IsOperated || (AssistDoorBlacklist.Contains(actor.SnoActor.Sno) && !(actor.SnoActor.Sno==ActorSnoEnum._a3dun_keep_bridge && actor.IsClickable))
+                || actor.IsDisabled || actor.IsOperated
                 || actor.WorldId != Hud.Game.Me.WorldId || !IsAssistPositionWorldPoint(actor.FloorCoordinate)
                 || actor.SnoActor.Kind == ActorKind.Shrine
                 || actor.SnoActor.Kind == ActorKind.Portal) return false;
+            if(AssistDoorBlacklist.Contains(actor.SnoActor.Sno)
+                && !(actor.SnoActor.Sno==ActorSnoEnum._a3dun_keep_bridge
+                    && (actor.IsClickable || FindAssistBridgeControl(actor)!=null)))return false;
             // Vision layouts contain scenery doors; never dispatch door trips there.
             // Use the same native world/area identity rule as AutoLoot.
             if (IsAssistVisionWorld()) return false;
@@ -12181,6 +12162,9 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
             // exact native hover can recover without requiring four yards of walking.
             if(f.PlanOnly && AssistDoorBodyGap(door)<=(IsAssistBreakableDoor(door)?AssistDoorAttackReachYards:4f))
             { _assistDoorFailures.Remove(door.AcdId);return false; }
+            int nativeX,nativeY;
+            if(f.PlanOnly && CanUseAssistNativeDoorApproach(door)
+                && (confirmedBlocker || TryReuseAssistDoorHover(door,out nativeX,out nativeY)))return false;
             if(f.PlanOnly && !f.PathRecovery && HasAssistDoorCollision())
             { _assistDoorFailures.Remove(door.AcdId);return false; }
             var me=Hud.Game.Me.FloorCoordinate;
@@ -12191,11 +12175,35 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                 && AssistDoorBodyGap(door)<=(IsAssistBreakableDoor(door)?AssistDoorAttackReachYards:4f)
                 && TryReuseAssistDoorHover(door,out x,out y))
             { _assistDoorFailures.Remove(door.AcdId);return false; }
+            if(CanRetryAssistDoorFromFreshHover(door,f) && TryReuseAssistDoorHover(door,out x,out y))
+                return false;
             if(confirmedBlocker && !f.BlockerRecoveryUsed)
                 return false; // Consume the extra retry only when the door is actually selected.
             if(CanRecoverAssistDoor(door,f))return false;
             if(f.EarlyAttempted || f.Count>0)TraceAssistDoorNative("range",door,0,0,"attempt-suppressed");
             return f.EarlyAttempted || f.Count>0;
+        }
+
+        private bool CanRetryAssistDoorFromFreshHover(IActor door,AssistDoorFailure failure)
+        {
+            return failure.HoverProbeFailed && !failure.FreshHoverRecoveryUsed
+                && failure.World==door.WorldId && failure.Ann==door.AnnId
+                && IsAssistClosedDoor(door) && AssistDoorInteractionPoint(door,Hud.Game.Me.FloorCoordinate);
+        }
+
+        private const float AssistNativeDoorApproachYards=10f;
+        private const int AssistNativeDoorSettleMs=360;
+
+        private bool CanUseAssistNativeDoorApproach(IActor door)
+        {
+            if(door==null || (door.GizmoType!=GizmoType.Door && door.GizmoType!=GizmoType.Gate)
+                || !door.IsClickable || IsAssistBreakableDoor(door) || !IsAssistClosedDoor(door))return false;
+            var me=Hud.Game.Me.FloorCoordinate;
+            if(!AssistSameHeight(me,door.FloorCoordinate) || me.XYDistanceTo(door.FloorCoordinate)>AssistNativeDoorApproachYards)
+                return false;
+            AssistDoorFailure prior;
+            return !_assistDoorFailures.TryGetValue(door.AcdId,out prior) || !prior.NativeApproachUsed
+                || prior.World!=door.WorldId || prior.Ann!=door.AnnId;
         }
 
         private void ReserveAssistEarlyDoor(IActor door)
@@ -12250,17 +12258,21 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
             { ReserveAssistEarlyDoor(door);state=_assistDoorFailures[door.AcdId]; }
             state.EarlyAttempted=true;state.Count=0;state.PlanOnly=false;
             if(interaction)
-            { if(_assistDoorCloseRecovery)state.CloseRecoveryUsed=true; }
+            {
+                if(_assistDoorCloseRecovery)state.CloseRecoveryUsed=true;
+                if(state.HoverProbeFailed)state.FreshHoverRecoveryUsed=true;
+                if(_assistDoorNativeApproach)state.NativeApproachUsed=true;
+            }
             else
             { state.RangedAttempt=true;if(_assistDoorCloseRecovery)state.TravelRecoveryUsed=true; }
             _assistDoorFailures[door.AcdId]=state;
             TraceAssistDoorNative("action-submitted",door,_assistDoorAimX,_assistDoorAimY,
                 (interaction?"interaction":"travel")+" recovery="+_assistDoorCloseRecovery
                 +" travelUsed="+state.RangedAttempt+" localRecoveryUsed="+state.CloseRecoveryUsed
-                +" travelRecoveryUsed="+state.TravelRecoveryUsed);
+                +" travelRecoveryUsed="+state.TravelRecoveryUsed+" freshHoverRecoveryUsed="+state.FreshHoverRecoveryUsed+" nativeApproachUsed="+state.NativeApproachUsed);
         }
 
-        private void RecordAssistDoorFailure(IActor actor)
+        private void RecordAssistDoorFailure(IActor actor,string reason)
         {
             if (actor == null) return;
             int count = AssistDoorFailureCount(actor);
@@ -12278,6 +12290,11 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
             { Count = early ? 0 : _assistDoorCombatDetour ? Math.Max(2, count + 1) : count + 1, EarlyAttempted=early,PathRecovery=had && previous.PathRecovery
                     || (_assistDoorConnectedProof && _assistDoorStage==5),RangedAttempt=had && previous.RangedAttempt,CloseRecoveryUsed=had && previous.CloseRecoveryUsed,TravelRecoveryUsed=had && previous.TravelRecoveryUsed,
                 BlockerRecoveryUsed=had && previous.BlockerRecoveryUsed,
+                HoverProbeFailed=(had && previous.HoverProbeFailed) || (_assistDoorClicks==0
+                    && (reason=="hover-burst-unconfirmed" || reason=="hover-probes-exhausted"
+                        || reason=="final-native-hover-not-acknowledged" || reason=="cursor-left-owned-probe")),
+                FreshHoverRecoveryUsed=had && previous.FreshHoverRecoveryUsed,
+                NativeApproachUsed=had && previous.NativeApproachUsed,
                 DetourEliteAcd = !_assistDoorEarlyAttempt && _assistDoorCombatDetour ? _assistDoorReturnTargetAcd : 0u,
                 PlayerX = me.X, PlayerY = me.Y, PlayerZ=me.Z,
                 DoorX = point.X, DoorY = point.Y, World = Hud.Game.Me.WorldId, Ann=actor.AnnId };
@@ -12368,7 +12385,9 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
             _assistDoorRecoveryWalkPoint=null;_assistDoorCloseRecovery=false;
             _assistDoorRequiredTrip=false;_assistDoorFollowPath=false;_assistDoorTravelOnly=false;_assistDoorFinalHop=false;
             _assistDoorTarget = null;
+            _assistDoorBridgeBarrier=null;_assistDoorNativeApproach=false;
             _assistDoorDashSpent = _assistDoorReaimUsed = _assistDoorShortWalkUsed = _assistDoorDashIsStaging = false;
+            _assistDoorWalkHoverRetried = false;
             _assistDoorEarlyAttempt=false;
             _assistDoorStage = 0;
             _assistDoorPulseKey = ActionKey.Unknown;
@@ -12483,6 +12502,17 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
             if(door==null)return false;
             bool opened=door.WorldId==Hud.Game.Me.WorldId && (door.IsOperated || door.IsDisabled
                 || (IsAssistBreakableDoor(door)&&door.Hitpoints<=0));
+            var barrier=_assistDoorBridgeBarrier;
+            if(opened && barrier!=null)
+            {
+                if(!_assistActive || !AssistRequested()){CancelAssistDoor();return false;}
+                if(!IsAssistBridgeBarrierOpen(barrier))
+                {
+                    if(ElapsedMs(now,_assistDoorSinceTick)<AssistBridgeSettleMs){_assistDoorStatus=_assistStatus="bridge-confirming";return true;}
+                    return FailAssistDoorAttempt(combatTarget,now,"bridge-crossing-unconfirmed");
+                }
+                ResolveAssistDoorConfirmation(barrier);
+            }
             bool pending=!opened && (_assistDoorClicks>0 || _assistDoorBorrowedPrimary) && ArmAssistDoorConfirmation(door);
             if(opened)
             {
@@ -12566,7 +12596,7 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                     TraceAssistDoorNative("recovery-finished",door,_assistDoorAimX,_assistDoorAimY,reason);
                 }
             }
-            RecordAssistDoorFailure(door);CancelAssistDoor();_nextDashAimTick=now;
+            RecordAssistDoorFailure(door,reason);CancelAssistDoor();_nextDashAimTick=now;
             TraceAssistDoorResume("failed:"+reason,door,travel);
             if(travel)return FinishAssistDoorTravel();
             return TryReturnAssistDoorCombat(now,combatTarget);
@@ -12609,7 +12639,7 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
         }
 
         private const float AssistDoorDiscoveryYards = 100f, AssistDoorTripMaxYards = 35f;
-        private const int AssistDoorBurstMs=240;
+        private const int AssistDoorBurstMs=310, AssistDoorClickSettleMs=110, AssistBridgeSettleMs=750;
         private int _assistDoorHopCount,_assistDoorReturnHopCount,_assistDoorAimPhase,_assistDoorBurstStartedAt=int.MinValue;
         private int _assistDoorLastCombatGameTick=int.MinValue,_assistDoorClicks;
         private bool _assistDoorTravelOnly,_assistDoorFirstHopConnected;
@@ -12762,23 +12792,58 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
         private bool TryGetAssistDoorProbe(IActor actor,int phase,out int x,out int y)
         {
             x=y=0;if(!IsAssistDoorPathSafe(actor) || phase<0 || phase>=AssistDoorProbeCount)return false;
-            // Try the projected floor and native collision point before small offsets.
-            var floor=actor.FloorCoordinate;var point=floor;
+            var floor=actor.FloorCoordinate.ToScreenCoordinate(true,true);
             var collision=actor.CollisionCoordinate;
-            if(phase==1)
-            {
-                if(!IsAssistPositionWorldPoint(collision))return false;
-                point=collision;
-            }
-            var screen=point.ToScreenCoordinate(true,true);
-            if(screen==null || !AssistPositionFinite(screen.X) || !AssistPositionFinite(screen.Y))return false;
-            int dx,dy;AssistDoorProbeOffset(phase,out dx,out dy);
-            double cx=Math.Round(screen.X)+dx,cy=Math.Round(screen.Y)+dy;
+            var body=IsAssistPositionWorldPoint(collision)?collision.ToScreenCoordinate(true,true):null;
+            double cx,cy;
+            if(!TryGetAssistDoorProbePoint(phase,floor?.X??float.NaN,floor?.Y??float.NaN,
+                body?.X??float.NaN,body?.Y??float.NaN,out cx,out cy))return false;
             if(!IsLeftClickPointSafe(cx,cy))return false;
             long sx=(long)cx+Hud.Window.Offset.X,sy=(long)cy+Hud.Window.Offset.Y;
             if(sx<int.MinValue || sx>int.MaxValue || sy<int.MinValue || sy>int.MaxValue)return false;
             x=(int)sx;y=(int)sy;return true;
         }
+        private static bool TryGetAssistDoorProbePoint(int phase,float floorX,float floorY,float bodyX,float bodyY,
+            out double x,out double y)
+        {
+            x=y=0;
+            if(phase<0 || phase>=AssistDoorProbeCount)return false;
+            bool floorValid=AssistPositionFinite(floorX) && AssistPositionFinite(floorY);
+            bool bodyValid=AssistPositionFinite(bodyX) && AssistPositionFinite(bodyY);
+            if(phase==1)
+            {
+                if(!bodyValid)return false;
+                x=Math.Round(bodyX);y=Math.Round(bodyY);return true;
+            }
+            if(!floorValid)return false;
+            bool tall=bodyValid && Math.Abs(bodyY-floorY)>=24f;
+            if(tall && phase>=2 && phase<=5)
+            {
+                // Tall grates can be clickable along the bars between the two native anchors.
+                double fraction=phase==5?0.6:0.42;
+                int side=phase==3?-9:phase==4?9:0;
+                x=Math.Round(floorX+(bodyX-floorX)*fraction)+side;
+                y=Math.Round(floorY+(bodyY-floorY)*fraction);
+                return true;
+            }
+            if(tall && phase>=6)phase-=4;
+            if(phase>5)return false;
+            int dx,dy;AssistDoorProbeOffset(phase,out dx,out dy);
+            x=Math.Round(floorX)+dx;y=Math.Round(floorY)+dy;
+            return true;
+        }
+
+        private bool TrySelectAssistDoorProbe(IActor door,out int x,out int y)
+        {
+            while(_assistDoorAimPhase<AssistDoorProbeCount)
+            {
+                if(TryGetAssistDoorAim(door,out x,out y)
+                    && (_assistDoorAimPhase==0 || x!=_assistDoorAimX || y!=_assistDoorAimY))return true;
+                _assistDoorAimPhase++;
+            }
+            x=y=0;return false;
+        }
+
         private bool AdvanceAssistDoorProbe(IMonster combatTarget,int now)
         {
             if(++_assistDoorAimPhase>=AssistDoorProbeCount || ElapsedMs(now,_assistDoorBurstStartedAt)>=AssistDoorBurstMs)
@@ -12865,7 +12930,7 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
         [System.Diagnostics.Conditional("S7O_GENMONK_DIAGNOSTICS")]
         private void TraceAssistDoorNative(string action,IActor door,int x,int y,string reason) { }
 
-        private const int AssistDoorProbeCount=6;
+        private const int AssistDoorProbeCount=10;
         private int _assistDoorInputWaitAt=int.MinValue,_assistDoorInputWaitTotal;
         private bool AssistDoorNeedsPathRecovery(IActor door)
         {
@@ -12958,6 +13023,8 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
             if(door==null)return false;
             if(_assistDoorClicks==0 && !_assistDoorBorrowedPrimary)
                 return FailAssistDoorAttempt(combatTarget,now,"hover-burst-unconfirmed");
+            if(_assistDoorBridgeBarrier!=null)
+                return FailAssistDoorAttempt(combatTarget,now,"bridge-crossing-unconfirmed");
             if(ArmAssistDoorConfirmation(door))_assistDoorLastResult="awaiting-native-confirmation";
             TraceAssistDoorNative("confirmation",door,_assistDoorAimX,_assistDoorAimY,"pending-native-state");
             CancelAssistDoor(); // Input is finished; the passive watch owns no keys or movement.
@@ -13234,6 +13301,12 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
             return point!=null && point.XYDistanceTo(door.FloorCoordinate)
                 <=(IsAssistBreakableDoor(door)?AssistDoorAttackReachYards:4f)+Math.Max(0,Math.Min(3f,door.RadiusScaled));
         }
+        private static bool AssistDoorPrefixMakesProgress(IWorldCoordinate from,IWorldCoordinate waypoint,IWorldCoordinate door)
+        {
+            return IsAssistPositionWorldPoint(waypoint) && from.XYDistanceTo(waypoint)>1
+                && waypoint.XYDistanceTo(door)+0.75<from.XYDistanceTo(door);
+        }
+
         private bool TryAssistDoorWalkPrefix(IActor door,Dictionary<string,object> status)
         {
             // The route's last clear waypoint lies before its first closed door.
@@ -13244,9 +13317,13 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
             var xyz=route.ContainsKey("waypoint")?route["waypoint"] as float[]:null;
             if(xyz==null || xyz.Length!=3)return false;
             var point=Hud.Window.CreateWorldCoordinate(xyz[0],xyz[1],xyz[2]);
-            if(!AssistDoorInteractionPoint(door,point) || !AssistDoorConnectedSegment(status,Hud.Game.Me.FloorCoordinate,point,0.75f)
+            var from=Hud.Game.Me.FloorCoordinate;
+            if(!AssistDoorPrefixMakesProgress(from,point,door.FloorCoordinate)
+                || !IsAssistDoorWalkSegmentSafe(from,point,status,true)
                 || !AssistDoorLandingClear(status,point,0.75f))return false;
-            _assistDoorApproachPoint=_assistDoorWaypoint=point;_assistDoorConnectedProof=true;
+            _assistDoorWaypoint=point;
+            _assistDoorApproachPoint=AssistDoorInteractionPoint(door,point)?point:null;
+            _assistDoorConnectedProof=true;
             _assistDoorRouteEpoch=Convert.ToInt64(status["epoch"]);
             _assistDoorPathState="Ready";_assistDoorPathReason="connected-walk-prefix";
             PlanAssistDoorFirstHop(door);return true;
@@ -13350,6 +13427,7 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
             var status=MapAssistStatus();
             if(status==null || !status.ContainsKey("epoch"))return false;
             var goal=_assistBlockedDoorGoal;
+            var knownDoor=AssistBlockingDoor(goal);
 
             if(!_assistBlockedDoorGoalChecked)
             {
@@ -13362,6 +13440,8 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                 _assistBlockedDoorGoalChecked=true;
                 bool requiresDoor=route!=null && route.TryGetValue("requiresDoor",out value) && Convert.ToBoolean(value);
                 if(requiresDoor && route.TryGetValue("doorAcd",out value))_assistBlockedDoorSearchAcd=Convert.ToUInt32(value);
+                if(_assistBlockedDoorSearchAcd==0u && knownDoor!=null && state!="Ready")
+                    _assistBlockedDoorSearchAcd=knownDoor.AcdId;
                 TraceAssistPositionDecision("DOOR_ROUTE_RECOVERY",FindAssistCandidate(_assistBlockedDoorTarget),goal,
                     state+" firstDoor="+_assistBlockedDoorSearchAcd);
                 if(state=="Ready" && !requiresDoor)
@@ -13373,6 +13453,7 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                 foreach(var actor in _assistDoors)
                     if(actor.AcdId==_assistBlockedDoorSearchAcd && IsAssistBlockedDoorCandidate(actor,me))
                     {candidate=actor;break;}
+            if(candidate==null && knownDoor!=null)return false;
             if(candidate==null)
             {
                 double score=double.MaxValue;
@@ -13390,13 +13471,23 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                 _assistBlockedDoorProbeStarted=now;
             }
             _assistDoorFollowPath=true;
-            PlanAssistDoorApproach(candidate);
-            if(TryAssistRequiredDoorWaypoint(candidate,out _))
+            var control=IsAssistBridgeSpan(candidate.SnoActor.Sno) && !candidate.IsClickable
+                ? FindAssistBridgeControl(candidate) : candidate;
+            int nativeX,nativeY;
+            if(control!=null && CanUseAssistNativeDoorApproach(control) && IsAssistDoorPathSafe(control)
+                && ((knownDoor!=null && knownDoor.AcdId==candidate.AcdId)
+                    || TryReuseAssistDoorHover(control,out nativeX,out nativeY)))
             {
                 door=candidate;
                 return true;
             }
-            if(_assistDoorPathState=="Pending" && ElapsedMs(now,_assistBlockedDoorProbeStarted)<300)return true;
+            if(control!=null)PlanAssistDoorApproach(control);
+            if(control!=null && TryAssistRequiredDoorWaypoint(control,out _))
+            {
+                door=candidate;
+                return true;
+            }
+            if(control!=null && _assistDoorPathState=="Pending" && ElapsedMs(now,_assistBlockedDoorProbeStarted)<300)return true;
             _assistBlockedDoorTried.Add(candidate.AcdId);
             _assistBlockedDoorSearchAcd=0u;_assistBlockedDoorProbeStarted=int.MinValue;
             TraceAssistDoorNative("route-recovery-rejected",candidate,0,0,_assistDoorPathState+":"+_assistDoorPathReason);
@@ -13404,7 +13495,11 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
         }
 
         private bool IsAssistBlockedRouteDoor(IActor door)
-        { return door!=null && _assistBlockedDoorSearchAcd==door.AcdId; }
+        {
+            return door!=null && (_assistBlockedDoorSearchAcd==door.AcdId
+                || (_assistDoorBridgeBarrier!=null && door==_assistDoorTarget
+                    && _assistBlockedDoorSearchAcd==_assistDoorBridgeBarrier.AcdId));
+        }
 
         private bool IsAssistBlockedDoorCandidate(IActor door,IWorldCoordinate from)
         {
@@ -13435,6 +13530,70 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                     && IsAssistCircleWalkSegmentHazardFree(from,to) && IsAssistPendingMoltenFollowFree(from,to)));
         }
 
+        private static double AssistDoorOffsetOnApproach(IWorldCoordinate from,IWorldCoordinate goal,IWorldCoordinate door)
+        {
+            double dx=goal.X-from.X,dy=goal.Y-from.Y;
+            double length=dx*dx+dy*dy;
+            if(length<=1)return double.PositiveInfinity;
+            double x=door.X-from.X,y=door.Y-from.Y;
+            double along=(x*dx+y*dy)/length;
+            if(along<=0 || along>=1)return double.PositiveInfinity;
+            double sideX=x-along*dx,sideY=y-along*dy;
+            return sideX*sideX+sideY*sideY;
+        }
+
+        private static bool AssistDoorSegmentHit(Dictionary<string,object> segment,string key,uint doorAcd,double offsetSquared)
+        {
+            object rows;
+            if(!segment.TryGetValue(key,out rows) || !(rows is object[]))return false;
+            foreach(var row in (object[])rows)
+            {
+                var hit=row as Dictionary<string,object>;
+                object acd;
+                if(hit==null || !hit.TryGetValue("acdId",out acd) || !Equals(acd,doorAcd))continue;
+                if(key=="nativeCollisionCandidates")return true;
+                object radiusValue;
+                if(!hit.TryGetValue("radius",out radiusValue) || !(radiusValue is float))continue;
+                double radius=Math.Min(1.75,(float)radiusValue);
+                if(radius>0 && offsetSquared<=radius*radius)return true;
+            }
+            return false;
+        }
+
+        private IActor FindAssistDoorBeforePursuit(IMonster target)
+        {
+            if(target==null || target.Rarity==ActorRarity.Boss || !RefreshAssistPositionActors() || _assistDoors.Count==0)return null;
+            var from=Hud.Game.Me.FloorCoordinate;
+            var goal=AssistTargetGround(target);
+            if(!IsAssistPositionWorldPoint(goal) || from.XYDistanceTo(goal)>120f)return null;
+            Dictionary<string,object> segment=null;
+            IActor closest=null;
+            double distance=double.MaxValue;
+            foreach(var door in _assistDoors)
+            {
+                var point=door.FloorCoordinate;
+                if(!IsAssistPositionWorldPoint(point))continue;
+                double gap=from.XYDistanceTo(point);
+                if(gap>=distance || gap>AssistNativeDoorApproachYards)continue;
+                double offset=AssistDoorOffsetOnApproach(from,goal,point);
+                if(offset>8*8 || !CanUseAssistNativeDoorApproach(door)
+                    || IsAssistEarlyDoorSuppressed(door,true) || !IsAssistDoorPathSafe(door))continue;
+                if(segment==null)
+                {
+                    var status=MapAssistStatus();
+                    if(status==null)return null;
+                    segment=AssistMapRead("segment",new object[]{status["epoch"],from.X,from.Y,from.Z,
+                        goal.X,goal.Y,goal.Z,0.35f}) as Dictionary<string,object>;
+                    object ok;
+                    if(segment==null || !segment.TryGetValue("ok",out ok) || !Equals(ok,true))return null;
+                }
+                if(!AssistDoorSegmentHit(segment,"nativeCollisionCandidates",door.AcdId,offset)
+                    && !AssistDoorSegmentHit(segment,"obstacleCandidates",door.AcdId,offset))continue;
+                closest=door;distance=gap;
+            }
+            return closest;
+        }
+
         private IActor FindAssistPriorityDoor(IMonster combatTarget, out bool required)
         {
             required = false;
@@ -13447,19 +13606,29 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                 && accessAge >= 0 && accessAge <= 12 && _assistDoorAccessOrigin != null
                 && me.XYDistanceTo(_assistDoorAccessOrigin) <= 4)
                 blocker = AssistBlockingDoor();
-            if (blocker != null && me.XYDistanceTo(blocker.FloorCoordinate) <= AssistPriorityDoorYards
+            if (blocker != null && me.XYDistanceTo(blocker.FloorCoordinate) <= AssistBlockedDoorYards
                 && !IsAssistEarlyDoorSuppressed(blocker,true) && IsAssistDoorPathSafe(blocker))
             { required = true; return blocker; }
             var collisionDoor = FindAssistFailedSegmentDoor(me);
             if (collisionDoor != null)
             { required = true; return collisionDoor; }
+            var hover = Hud.Game.SelectedActor;
+            int hoverX, hoverY;
+            AssistDoorFailure missed;
+            if(hover!=null && _assistDoorFailures.TryGetValue(hover.AcdId,out missed)
+                && CanRetryAssistDoorFromFreshHover(hover,missed) && !IsAssistEarlyDoorSuppressed(hover)
+                && IsAssistDoorPathSafe(hover) && TryReuseAssistDoorHover(hover,out hoverX,out hoverY))
+            { required=true;return hover; }
+
+            if(CanUseAssistNativeDoorApproach(hover) && !IsAssistEarlyDoorSuppressed(hover)
+                && IsAssistDoorPathSafe(hover) && TryReuseAssistDoorHover(hover,out hoverX,out hoverY))
+            { required=true;return hover; }
+
             var local = FindAssistLocalDoor();
             if (local != null) return local;
 
             // A fresh user aim may select a door before a monster route exists.
             if (_assistCursorOwned) return null;
-            var hover = Hud.Game.SelectedActor;
-            int hoverX, hoverY;
             if (IsAssistClosedDoor(hover) && me.XYDistanceTo(hover.FloorCoordinate) <= AssistPriorityDoorYards
                 && !IsAssistEarlyDoorSuppressed(hover) && IsAssistDoorPathSafe(hover)
                 && TryReuseAssistDoorHover(hover,out hoverX,out hoverY))
@@ -13681,7 +13850,8 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
             if(!WalkAssistGroundWaypoint(point,now,"door-recovery-walk",ref _assistDoorWalkStage,
                 ref _assistDoorAimGameTick,ref _assistDoorWaypoint,out reason,intendedDoor:_assistDoorTarget))
             {
-                if((reason=="unsafe-waypoint-hover" || reason=="unsafe-held-hover") && AssistDoorWalkCursorPending())
+                bool unsafeHover=reason=="unsafe-waypoint-hover" || reason=="unsafe-held-hover";
+                if(unsafeHover && AssistDoorWalkCursorPending())
                 { _assistDoorStatus=_assistStatus="door-walk-hover-ack";TraceAssistDoorNative("walk-hover-wait",_assistDoorTarget,0,0,"same-door-await-current-native-cursor");return true; }
                 if(_assistDoorRequiredTrip && _assistDoorFollowPath && !_assistDoorShortWalkUsed
                     && (reason=="unsafe-waypoint" || reason=="unsafe-waypoint-hover" || reason=="unsafe-held-hover")
@@ -13690,6 +13860,17 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                     _assistDoorShortWalkUsed=true;
                     ReleaseAssistAttack();_assistDoorBestRemaining=double.NaN;
                     TraceAssistDoorNative("walk-replan",_assistDoorTarget,0,0,"shorter-verified-waypoint");
+                    return true;
+                }
+                // Reproject the same verified waypoint once after a transient actor/cursor change.
+                // The next fresh hover still decides whether the walk may send DOWN.
+                if(unsafeHover && !_assistDoorWalkHoverRetried && IsAssistCursorUiSafe()
+                    && (Hud.Game.SelectedActor==null
+                        || AssistDoorHoverMatches(_assistDoorTarget,Hud.Game.SelectedActor)))
+                {
+                    _assistDoorWalkHoverRetried=true;
+                    ReleaseAssistAttack();
+                    _assistStatus=_assistDoorStatus="door-walk-reaim";
                     return true;
                 }
                 return FailAssistDoorAttempt(combatTarget,now,"walk-"+reason);
@@ -13789,24 +13970,38 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                 }
                 if(best==null)return false;
                 bool blockedRoute=requiredBlocker && best.AcdId==_assistBlockedDoorSearchAcd;
-                pathRecovery|=blockedRoute || AssistDoorNeedsPathRecovery(best);
+                IActor barrier=null;
+                if(IsAssistBridgeSpan(best.SnoActor.Sno) && !best.IsClickable)
+                {
+                    barrier=best;
+                    best=FindAssistBridgeControl(barrier);
+                    if(best==null || IsAssistEarlyDoorSuppressed(best,requiredBlocker) || !IsAssistDoorPathSafe(best))return false;
+                    if(required==barrier)required=best;
+                }
+                pathRecovery|=blockedRoute || (barrier!=null && requiredBlocker) || AssistDoorNeedsPathRecovery(best)
+                    || (best==required && Hud.Game.Me.FloorCoordinate.XYDistanceTo(best.FloorCoordinate)>AssistPriorityDoorYards);
                 _assistDoorRequiredTrip=best==required;_assistDoorFollowPath=pathRecovery;
                 double gap=AssistDoorBodyGap(best);
                 bool combat=combatTarget!=null && IsAssistMonsterValid(combatTarget)
                     && (AssistDoorRecentCombat() || (IsAssistPositionElite(combatTarget) && _assistTargetAcd==combatTarget.AcdId));
                 bool local=gap<=(IsAssistBreakableDoor(best)?AssistDoorAttackReachYards:4f);
+                int nativeX,nativeY;
+                bool nativeApproach=!local && CanUseAssistNativeDoorApproach(best) && IsAssistDoorPathSafe(best)
+                    && (requiredBlocker || TryReuseAssistDoorHover(best,out nativeX,out nativeY));
                 // While charging a trip, normal attacks continue. A nearby interaction
                 // consumes no Dash and must not be hidden by trash/elite contact.
                 IWorldCoordinate walkPoint=null;
-                if(!local && (!canDashNow || !CanFundAssistDoorTrip(best,combat))
-                    && !(blockedRoute?TryAssistRequiredDoorWaypoint(best,out walkPoint):TryAssistQuietDoorWalk(best,out walkPoint,requiredBlocker)))
+                bool planRequired=!local && !nativeApproach && best==required && pathRecovery;
+                if(planRequired)PlanAssistDoorApproach(best);
+                if(!local && !nativeApproach && (!canDashNow || !CanFundAssistDoorTrip(best,combat))
+                    && !(planRequired?TryAssistRequiredDoorWaypoint(best,out walkPoint):TryAssistQuietDoorWalk(best,out walkPoint,requiredBlocker)))
                 {TraceAssistDoorNative("range",best,0,0,"dash-or-reserve-unavailable");return false;}
                 if(_pulse!=ActionKey.Unknown){TraceAssistDoorNative("range",best,0,0,"existing-input-pulse");return false;}
-                if(!local && walkPoint==null)
+                if(!local && !nativeApproach && walkPoint==null)
                 {
-                    PlanAssistDoorApproach(best);
+                    if(!planRequired)PlanAssistDoorApproach(best);
                     if(!IsAssistEarlyDoorApproachReady(best,combatTarget)
-                        && !(blockedRoute?TryAssistRequiredDoorWaypoint(best,out walkPoint):TryAssistQuietDoorWalk(best,out walkPoint,requiredBlocker)))
+                        && !(planRequired?TryAssistRequiredDoorWaypoint(best,out walkPoint):TryAssistQuietDoorWalk(best,out walkPoint,requiredBlocker)))
                     {
                         TraceAssistDoorNative("range",best,0,0,_assistDoorPathState+":"+_assistDoorPathReason);
                         if(priorityDoor!=null && _assistDoorPathState=="Pending" && ElapsedMs(now,_assistDoorPlanStartedAt)<250)
@@ -13821,6 +14016,7 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                     }
                 }
                 ReleaseAssistAttack();CancelTarget();
+                _assistDoorBridgeBarrier=barrier;_assistDoorNativeApproach=nativeApproach;
                 _assistDoorTarget=best;_assistDoorEarlyAttempt=true;_assistDoorStage=1;_assistDoorRequiredTrip=best==required;_assistDoorFollowPath=pathRecovery;_assistDoorTravelOnly=(!combat || pathRecovery) && !_assistDoorRequiredTrip && !retainReturn;
                 _assistDoorInputWaitAt=int.MinValue;_assistDoorInputWaitTotal=0;
                 _assistDoorHopCount=0;_assistDoorAimPhase=0;_assistDoorClicks=0;_assistDoorBurstStartedAt=int.MinValue;
@@ -13843,7 +14039,9 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                     RememberAssistDoorEncounter(combatTarget);
                 }
                 BeginAssistDoorTrace();
-                if(blockedRoute)_assistBlockedDoorTried.Add(best.AcdId);
+                if(blockedRoute)_assistBlockedDoorTried.Add(barrier==null?best.AcdId:barrier.AcdId);
+                if(barrier!=null)TraceAssistDoorNative("bridge-control-selected",best,0,0,"barrier="+barrier.AcdId);
+                if(nativeApproach)TraceAssistDoorNative("native-approach-selected",best,0,0,"short-door-interaction");
                 TraceAssistDoorNative("priority-selected",best,0,0,blockedRoute?"blocked-route":requiredBlocker?"blocker-or-direct-hover":local?"in-range":priorityDoor!=null?"forward-aim":"ordinary");
                 TraceAssistPositionDecision("DOOR_SELECTED",combatTarget,best.FloorCoordinate,"door="+best.AcdId+" sno="+best.SnoActor.Sno+" local="+local+" travel="+_assistDoorTravelOnly+" pathFallback="+_assistDoorFollowPath);
             }
@@ -13886,6 +14084,16 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                         target.Hitpoints<_assistDoorBeforeHp?"damaged-still-closed":"no-damage-observed");
                     return DeferAssistDoorConfirmation(combatTarget,now);
                 }
+                // The native interaction owns a short walk to the door. Do not interrupt it with a combat click.
+                if(_assistDoorNativeApproach && _assistDoorClicks>0)
+                {
+                    if(ElapsedMs(now,_assistDoorSinceTick)<AssistNativeDoorSettleMs)
+                    { _assistDoorStatus=_assistStatus="door-native-approach";return true; }
+                    return DeferAssistDoorConfirmation(combatTarget,now);
+                }
+                // Keep ownership while an authorized click has time to affect the native door state.
+                if(_assistDoorClicks>0 && ElapsedMs(now,_assistDoorSinceTick)<AssistDoorClickSettleMs)
+                { _assistDoorStatus=_assistStatus="door-confirming";return true; }
                 if(_assistDoorBorrowedPrimary || _assistDoorClicks>=4)
                 {
                     if(ElapsedMs(now,_assistDoorBurstStartedAt)<AssistDoorBurstMs)return true;
@@ -13895,7 +14103,9 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
             }
             double bodyGap=AssistDoorBodyGap(target);
             bool breakable=IsAssistBreakableDoor(target);
-            if(bodyGap>(breakable?AssistDoorAttackReachYards:4f))
+            if(_assistDoorNativeApproach && (!CanUseAssistNativeDoorApproach(target) || !IsAssistDoorPathSafe(target)))
+                return FailAssistDoorAttempt(combatTarget,now,"native-approach-context-changed");
+            if(!_assistDoorNativeApproach && bodyGap>(breakable?AssistDoorAttackReachYards:4f))
             {
                 if(_assistDoorRecoveryWalkPoint!=null)
                 {
@@ -13937,20 +14147,10 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                 TraceAssistDoorNative("reuse-hover",target,x,y,"exact-current-hover");
             }
             if(_assistDoorStage==3){x=_assistDoorAimX;y=_assistDoorAimY;}
-            else if(!TryGetAssistDoorAim(target,out x,out y))
+            else if(!TrySelectAssistDoorProbe(target,out x,out y))
             {
-                TraceAssistDoorNative("probe-rejected",target,x,y,breakable?"unsafe-floor-aim":"invalid-or-unsafe-point");
-                return breakable ? FailAssistDoorAttempt(combatTarget,now,"unsafe-breakable-aim") : AdvanceAssistDoorProbe(combatTarget,now);
-            }
-            while(_assistDoorStage==1 && _assistDoorAimPhase>0 && x==_assistDoorAimX && y==_assistDoorAimY)
-            {
-                TraceAssistDoorNative("probe-skipped",target,x,y,"duplicate-point");
-                if(++_assistDoorAimPhase>=AssistDoorProbeCount)return FailAssistDoorAttempt(combatTarget,now,"hover-probes-exhausted");
-                if(!TryGetAssistDoorAim(target,out x,out y))
-                {
-                    TraceAssistDoorNative("probe-rejected",target,x,y,"invalid-or-unsafe-point");
-                    return AdvanceAssistDoorProbe(combatTarget,now);
-                }
+                TraceAssistDoorNative("probe-rejected",target,x,y,"no-safe-untried-point");
+                return DeferAssistDoorConfirmation(combatTarget,now);
             }
             CursorPoint cursor;
             if(!GetCursorPos(out cursor))return FailAssistDoorAttempt(combatTarget,now,"cursor-unavailable");
@@ -13993,7 +14193,7 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                 _assistDoorAimX=_assistAimX=x;_assistDoorAimY=_assistAimY=y;_assistCursorOwned=true;
                 _assistDoorAimGameTick=Hud.Game.CurrentGameTick;_assistDoorStage=3;
                 _assistDoorStatus=_assistStatus="door-aim";
-                TraceAssistDoorNative("aim",target,x,y,breakable?"breakable-floor":_assistDoorAimPhase==0?"floor-projection":_assistDoorAimPhase==1?"collision-projection":"floor-offset");return true;
+                TraceAssistDoorNative("aim",target,x,y,_assistDoorAimPhase==0?"floor-projection":_assistDoorAimPhase==1?"collision-projection":"projected-offset");return true;
             }
             var hovered=Hud.Game.SelectedActor;
             if(Hud.Game.CurrentGameTick==_assistDoorAimGameTick)return true;
@@ -14017,7 +14217,7 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                     return true;
                 }
                 if(!IsAssistDoorPathSafe(target) || !IsAssistCursorUiSafe() || !AssistBreakableDoorHoverSafe(target,hovered))
-                    return FailAssistDoorAttempt(combatTarget,now,"breakable-aim-unsafe");
+                    return AdvanceAssistDoorProbe(combatTarget,now);
                 int hoverX,hoverY;
                 exactBreakableHover=TryReuseAssistDoorHover(target,out hoverX,out hoverY);
                 if(exactBreakableHover){x=hoverX;y=hoverY;}
@@ -14071,7 +14271,8 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
                 breakable?(exactBreakableHover?"exact-hover-native-attack":"floor-aim-standstill"):"exact-hover-authorized");
             CommitAssistDoorAction(target,true);
             _assistDoorStage=2;_assistDoorSinceTick=now;_assistDoorClicks++;
-            if(ArmAssistDoorConfirmation(target) && _assistDoorReaimUsed && _assistDoorLatestConfirmation!=null)
+            if(_assistDoorBridgeBarrier==null && ArmAssistDoorConfirmation(target)
+                && _assistDoorReaimUsed && _assistDoorLatestConfirmation!=null)
                 _assistDoorLatestConfirmation.StartedTick=Hud.Game.CurrentGameTick;
             _assistDoorStatus=_assistStatus="door-click";
             TraceAssistPositionDecision("DOOR_INTERACT",combatTarget,target.FloorCoordinate,"door="+target.AcdId+" breakable="+breakable+" phase="+_assistDoorAimPhase+" clicks="+_assistDoorClicks);
@@ -15763,10 +15964,11 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             bool canDashNow = AutoDash && CanApproachDash(dash)
                 && !s7o_GenMonkInput.IsDown(dash.Key) && !s7o_InputReleaseArbiter.HasPendingRelease;
             bool doorCheckedEarly = false;
-            if (!AssistSoftRecoveryActive && !AssistUrgentEscapeDue() && !IsAssistHealingRecovery()
+            bool checkPriorityDoors = !AssistSoftRecoveryActive && !AssistUrgentEscapeDue() && !IsAssistHealingRecovery()
                 && !_assistSafetyCombatPending && !_assistSafetyCombatOnly && _assistSafetyApproachAcd == 0u
                 && !_rangedCleanup && _selfDashKey == ActionKey.Unknown
-                && !IsAssistStagingBoss() && !(Hud.Game.Me.InGreaterRift && Hud.Game.RiftPercentage >= 100))
+                && !IsAssistStagingBoss() && !(Hud.Game.Me.InGreaterRift && Hud.Game.RiftPercentage >= 100);
+            if (checkPriorityDoors)
             {
                 var retained = FindAssistCandidate(_assistTargetAcd);
                 if (!IsAssistCommittedBoss(retained))
@@ -15803,6 +16005,21 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                     doorCheckedEarly=priorityDoor!=null || _assistDoorTarget!=null;
                     var blocked=(IsAssistBlockedRouteDoor(priorityDoor) || IsAssistBlockedRouteDoor(_assistDoorTarget))
                         ? FindAssistCandidate(_assistBlockedDoorTarget) : null;
+                    if(required && priorityDoor!=null && _assistDoorTarget==null)
+                    {
+                        var goal=blocked??retained;
+                        var requiredDoor=goal==null?null:AssistBlockingDoor(AssistTargetGround(goal));
+                        if(IsAssistBlockedRouteDoor(priorityDoor) || (requiredDoor!=null && requiredDoor.AcdId==priorityDoor.AcdId))
+                        {
+                            if(goal!=null && !IsAssistReachableCombat(goal))BlockAssistNavigationTarget(goal,noProgress:true);
+                            var nearby=PickAssistLocalPrimary(null);
+                            if(nearby!=null && (goal==null || nearby.AcdId!=goal.AcdId))
+                            {
+                                SetAssistLocalPrimary(nearby,now,false);
+                                if(HoldAssistAttack(nearby,now,AssistAttackReachYards,true,false))return true;
+                            }
+                        }
+                    }
                     if(doorCheckedEarly && UpdateAssistDoor(blocked??retained,now,canDashNow,priorityDoor,required))return true;
                 }
             }
@@ -15903,6 +16120,21 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             }
             // Door housekeeping owns one bounded trip before optional pursuit/circle
             // movement. Mandatory avoidance/upkeep have already been serviced.
+            if(checkPriorityDoors && _assistDoorTarget==null)
+            {
+                var blocker=FindAssistDoorBeforePursuit(target);
+                if(blocker!=null)
+                {
+                    var nearby=PickAssistLocalPrimary(null);
+                    if(nearby!=null && nearby.AcdId!=target.AcdId)
+                    {
+                        SetAssistLocalPrimary(nearby,now,false);
+                        if(HoldAssistAttack(nearby,now,AssistAttackReachYards,true,false))return true;
+                    }
+                    TraceAssistPositionDecision("DOOR_PREEMPT",target,blocker.FloorCoordinate,"door="+blocker.AcdId);
+                    if(UpdateAssistDoor(target,now,canDashNow,blocker,true))return true;
+                }
+            }
             if(!doorCheckedEarly && !AssistSoftRecoveryActive && !AssistUrgentEscapeDue() && UpdateAssistDoor(target,now,canDashNow))return true;
             if(_assistDoorReturnPending && !AssistSoftRecoveryActive && !AssistUrgentEscapeDue()
                 && !IsAssistHealingRecovery() && !_assistSafetyCombatOnly && _assistSafetyApproachAcd==0u
@@ -18545,6 +18777,9 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             return false;
         }
 
+        private static bool SeparateBossUpkeepReady(bool liveBoss,bool waitingForPrimary,bool clearContact)
+        { return !liveBoss || (!waitingForPrimary && clearContact); }
+
         private bool TryAssistBossDashUpkeep(IPlayerSkill dash,int now,IMonster target,AssistBossUpkeepPurpose purpose)
         {
             if (_bossRaimentPending || !CanApproachDash(dash) || dash.Key==ActionKey.LeftSkill || dash.Key==ActionKey.RightSkill
@@ -18552,10 +18787,18 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                 || !CanFundStagedBossRenewal(dash,now)) return false;
 
             var origin=Hud.Game.Me.FloorCoordinate;
+            bool eligible=IsAssistEligible(target);
+            bool waitingForPrimary=target!=null && (AssistFirstPrimaryPending() || _assistNavigationPending
+                || _assistRouteWalkStage!=0 || _assistPrimaryHandoffWorld==Hud.Game.Me.WorldId);
+            bool clearContact=eligible && !waitingForPrimary && HasClearAssistAttackFrom(origin,target);
+            if(!SeparateBossUpkeepReady(target!=null,waitingForPrimary,clearContact))
+            {
+                _dashDeadlineReason="boss-contact-before-upkeep";
+                return false;
+            }
             bool holdCore=AssistMalletCoreContact()!=null || AssistOrlashCoreContact();
             uint circle=AssistLandingDamageCircle(origin);
-            bool eligible=IsAssistEligible(target);
-            bool keepPerendiContact=eligible && IsAssistPerendi(target) && HasClearAssistAttackFrom(origin,target);
+            bool keepPerendiContact=clearContact && IsAssistPerendi(target);
             IWorldCoordinate landing=null;
             IMonster contact=null;
             int bestScore=-1;
@@ -18962,7 +19205,10 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             if (raiment > AssistRaimentRenewalLead) _dashUpkeepNeedsTravel = false;
             if (_assistActive && !raimentDue && _assistPrimaryHandoffWorld == Hud.Game.Me.WorldId)
             { _dashDeadlineReason = "primary-handoff-before-rune-upkeep"; return false; }
-            if (_assistActive && _dashUpkeepNeedsAttack && !bossRaimentDue)
+            bool bossRetryNeedsPrimary = bossRaimentDue && _bossRaimentRequired && !_bossRaimentPending
+                && _bossRaimentPressSerial==_dashUpkeepSerial && _bossRaimentConfirmedSerial!=_dashUpkeepSerial
+                && AssistRaimentBoss()!=null;
+            if (_assistActive && _dashUpkeepNeedsAttack && (!bossRaimentDue || bossRetryNeedsPrimary))
             {
                 // Give a resumed primary a game update, even if the target has yet to take a hit.
                 bool resumed = _pulse == ActionKey.Unknown && _assistAttackKey != ActionKey.Unknown
