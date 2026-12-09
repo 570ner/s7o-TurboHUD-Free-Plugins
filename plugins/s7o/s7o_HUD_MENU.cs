@@ -23,7 +23,7 @@ namespace Turbo.Plugins.s7o
     public class s7o_HUD_MENU : BasePlugin, IKeyEventHandler, IAfterCollectHandler, IInGameWorldPainter, IInGameTopPainter, IMouseClickHandler, IMouseClickBlocker, INewAreaHandler
     {
         // Update this to the new GitHub release version when packaging the plugin pack.
-        private const string DefaultS7oVersion = "1.6.3";
+        private const string DefaultS7oVersion = "1.6.4";
 
         public bool MouseWheelScrollingEnabled = true;
         // Consume vertical wheel input over the HUD window. Set false to use the DirectInput-only reader.
