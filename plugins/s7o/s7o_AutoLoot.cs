@@ -276,6 +276,13 @@ namespace Turbo.Plugins.s7o
         private int _autoUrshiHoverY;
         private bool _autoUrshiTalkDone;
         private bool _autoUrshiHandoffCommitted;
+        private bool _autoUrshiMobilityHandoffLocked;
+#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
+        private long _nextAutoUrshiDeferredLootTraceMs;
+        private bool _autoUrshiDeferredLootTraced;
+        private bool _autoUrshiLootReopened;
+        private int? _lastAutoUrshiHandoffPickupSeed;
+#endif
         private bool _autoUrshiGemHandoffActive;
         private bool _autoUrshiHandoffPortalObserved;
         private bool _autoUrshiHandoffTransformObserved;
@@ -1191,10 +1198,16 @@ namespace Turbo.Plugins.s7o
                 _materialHoverSeed = target.Item.Seed;
             }
 
+            if (postRiftCleanup) TraceAutoUrshiHandoffPickup(target.Item);
+
             if(TryMapNavigateLootGoal(target.Item.FloorCoordinate,target.Item.AcdId,"loot",postRiftCleanup,now,
                 tryCandidates,out routeAlternate))
             { _wideCleanupCommittedSeed=target.Item.Seed;return; }
-            if (routeAlternate!=null) target=routeAlternate;
+            if (routeAlternate!=null)
+            {
+                target=routeAlternate;
+                if (postRiftCleanup) TraceAutoUrshiHandoffPickup(target.Item);
+            }
             bool targetStacked = stackedLoot && IsStackedWithAnother(target, candidates);
             if (wideCleanup && (!targetStacked || target.Item.CentralXyDistanceToMe > _normalPickupRangeYards))
                 _wideCleanupCommittedSeed = target.Item.Seed;
@@ -1242,6 +1255,13 @@ namespace Turbo.Plugins.s7o
 
         private void ResetAutoUrshiRewardBatch()
         {
+            _autoUrshiMobilityHandoffLocked = false;
+#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
+            _nextAutoUrshiDeferredLootTraceMs = 0;
+            _autoUrshiDeferredLootTraced = false;
+            _autoUrshiLootReopened = false;
+            _lastAutoUrshiHandoffPickupSeed = null;
+#endif
             _autoUrshiRewardGateStartedMs = 0;
             _autoUrshiObservedLegendarySeeds.Clear();
             _autoUrshiObservedLegendaryRewardCount = 0;
@@ -4622,6 +4642,11 @@ private void TrackAutoUrshiNavigationWorld()
                     return false;
                 }
             }
+            // A sent cast still has a native movement result while map geometry or its epoch changes.
+            if (kind == "urshi" && _lootNavKind == kind && _lootNavWorld == me.WorldId
+                && _lootNavCasting && ObserveLootNavigationCast(from, kind, distance, now))
+                return true;
+
             var status=LootMapStatus();
             if(status==null){
                 if(kind=="urshi")TraceAutoUrshiMobility("map-unavailable",distance,null,now);
@@ -4655,23 +4680,8 @@ private void TrackAutoUrshiNavigationWorld()
             if(_lootNavProgressPoint!=null&&from.XYDistanceTo(_lootNavProgressPoint)>0.75) {
                 _lootNavProgressPoint=from.Offset(0,0,0);_lootNavProgressAt=now;
             }
-            if(_lootNavCasting) {
-                if(Hud.Game.CurrentGameTick==_lootNavCastTick)return true;
-                double dx=from.X-_lootNavCastX,dy=from.Y-_lootNavCastY;
-                if(dx*dx+dy*dy>=9) {
-                    _lootNavCasting=false;_lootNavProgressAt=now;_lootNavProbeTick=0;
-                    if(kind=="urshi")TraceAutoUrshiMobility("movement-observed",distance,null,now);
-
-                }else if(now-_lootNavCastAt<_lootNavCastTimeoutMs)return true;
-                else {
-                    _lootNavCasting=false;_lootNavProbeTick=0;
-                    if(kind=="urshi") {
-                        _autoUrshiMobilityBlockedUntil=now+1500;
-                        TraceAutoUrshiMobility("cast-unobserved",distance,null,now);
-                    } else _lootNavMobilityBlockedUntil=now+1500;
-
-                }
-            }
+            if (kind != "urshi" && _lootNavCasting && ObserveLootNavigationCast(from, kind, distance, now))
+                return true;
             if((LootNavigationKeyState(1)&0x8000)!=0||(LootNavigationKeyState(2)&0x8000)!=0) {
                 if(kind=="urshi")ClearAutoUrshiMobilityAim();
                 return true;
@@ -5464,17 +5474,144 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
             return false;
         }
 
+        private bool HasLootNavigationCastMovement(IWorldCoordinate from)
+        {
+            if (from == null || !from.IsValid) return false;
+            double dx = from.X - _lootNavCastX;
+            double dy = from.Y - _lootNavCastY;
+            return dx * dx + dy * dy >= 9;
+        }
+
+        private bool ObserveLootNavigationCast(IWorldCoordinate from, string kind, double distance, long now)
+        {
+            bool freshTick = Hud.Game.CurrentGameTick != _lootNavCastTick;
+            if (freshTick && HasLootNavigationCastMovement(from))
+            {
+                _lootNavCasting = false;
+                _lootNavProgressAt = now;
+                _lootNavProbeTick = 0;
+                if (kind == "urshi") TraceAutoUrshiMobility("movement-observed", distance, null, now);
+                return false;
+            }
+
+            if ((!freshTick && kind != "urshi") || now - _lootNavCastAt < _lootNavCastTimeoutMs)
+            {
+                if (kind == "urshi") TraceAutoUrshiMobility("observation-pending-before-map", distance, null, now);
+                return true;
+            }
+
+            _lootNavCasting = false;
+            _lootNavProbeTick = 0;
+            if (kind == "urshi")
+            {
+                _autoUrshiMobilityBlockedUntil = now + 1500;
+                TraceAutoUrshiMobility("cast-unobserved", distance, null, now);
+            }
+            else _lootNavMobilityBlockedUntil = now + 1500;
+
+            return false;
+        }
+
+        private bool KeepAutoUrshiMobilityHandoff(long now, IWorldCoordinate from, uint worldId, int tick)
+        {
+            if (_autoUrshiMobilityHandoffLocked) return true;
+            if (_lootNavKind != "urshi" || !_lootNavCasting || _lootNavWorld != worldId) return false;
+            // The in-flight cast has the existing bounded observation window.
+            if (tick == _lootNavCastTick || !HasLootNavigationCastMovement(from))
+                return now - _lootNavCastAt < _lootNavCastTimeoutMs;
+
+            _autoUrshiMobilityHandoffLocked = true;
+            TraceAutoUrshiMobility("handoff-locked-after-movement", from.XYDistanceTo(_lootNavGoal), null, now);
+            return true;
+        }
+
         private void ResumeRewardPickupBeforeUrshiTalk(long now)
         {
-            // A reward can enter the viewport after we started toward Urshi.
-            // Once native interaction is acknowledged, the gem pane owns input.
-            if (!_autoUrshiHandoffCommitted || _autoUrshiTalkDone || !HasLiveAutoUrshiPrimaryReward(ignoredByHandoffOnly: true))
+            if (!_autoUrshiHandoffCommitted || _autoUrshiTalkDone)
                 return;
 
+            var me = Hud.Game.Me;
+            if (KeepAutoUrshiMobilityHandoff(now, me.FloorCoordinate, me.WorldId, Hud.Game.CurrentGameTick))
+            {
+                TraceAutoUrshiDeferredLoot(now);
+                return;
+            }
+
+            // The initial cleanup and a failed cast can still recover ordinary late rewards.
+            // Gems and protected loot remain eligible through the committed candidate filter.
+            if (!HasLiveAutoUrshiPrimaryReward(ignoredByHandoffOnly: true))
+                return;
+
+#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
+            _autoUrshiLootReopened = true;
+#endif
+            TraceAutoUrshiHandoff("cleanup-reopened-for-late-reward");
             _autoUrshiHandoffCommitted = false;
             if (_lootNavKind == "urshi")
                 ClearLootNavigation();
             AbortAutoUrshiTalkForVisibleLoot(now);
+        }
+
+        [System.Diagnostics.Conditional("S7O_AUTOLOOT_URSHI_DIAGNOSTICS")]
+        private void TraceAutoUrshiDeferredLoot(long now)
+        {
+#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
+            if (!_autoUrshiMobilityHandoffLocked || _autoUrshiDeferredLootTraced || now < _nextAutoUrshiDeferredLootTraceMs)
+                return;
+
+            _nextAutoUrshiDeferredLootTraceMs = now + 100;
+            if (!HasLiveAutoUrshiPrimaryReward(ignoredByHandoffOnly: true))
+                return;
+
+            _autoUrshiDeferredLootTraced = true;
+            try
+            {
+                Hud.TextLog.Log("s7o_AutoLoot_Urshi", "URSHI_HANDOFF deferred=ordinary-legendary"
+                    + " world=" + Hud.Game.Me.WorldId + " tick=" + Hud.Game.CurrentGameTick, false, true);
+            }
+            catch { }
+#endif
+        }
+
+        [System.Diagnostics.Conditional("S7O_AUTOLOOT_URSHI_DIAGNOSTICS")]
+        private void TraceAutoUrshiHandoff(string reason, string details = null)
+        {
+#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
+            try
+            {
+                Hud.TextLog.Log("s7o_AutoLoot_Urshi", "URSHI_HANDOFF reason=" + reason
+                    + " locked=" + _autoUrshiMobilityHandoffLocked + " route=" + (_lootNavKind ?? "native")
+                    + " world=" + Hud.Game.Me.WorldId + " tick=" + Hud.Game.CurrentGameTick + details, false, true);
+            }
+            catch { }
+#endif
+        }
+
+        [System.Diagnostics.Conditional("S7O_AUTOLOOT_URSHI_DIAGNOSTICS")]
+        private void TraceAutoUrshiHandoffPickup(IItem item)
+        {
+#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
+            if (item == null || (!_autoUrshiHandoffCommitted && !_autoUrshiLootReopened))
+                return;
+
+            try
+            {
+                int seed = item.Seed;
+                if (_lastAutoUrshiHandoffPickupSeed == seed) return;
+                _lastAutoUrshiHandoffPickupSeed = seed;
+                string category;
+                if (IsUnownedLegendaryGem(item)) category = "unowned-legendary-gem";
+                else if (IsGem(item)) category = "gem";
+                else if (IsProtectedAutoUrshiLoot(item))
+                    category = item.AncientRank >= 2 ? "primal" : item.AncientRank == 1 ? "ancient" : "protected-special";
+                else category = IsLegendaryLike(item) ? "ordinary-legendary" : "other";
+
+                TraceAutoUrshiHandoff("pickup-selected", " category=" + category + " item=" + item.AcdId
+                    + " yards=" + item.CentralXyDistanceToMe.ToString("0.0")
+                    + " reopened=" + _autoUrshiLootReopened + " talkDone=" + _autoUrshiTalkDone);
+            }
+            catch { }
+#endif
         }
 
         private int PostRiftLootRangeYards()
@@ -5491,6 +5628,11 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
                 return false;
 
             _autoUrshiHandoffCommitted = true;
+#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
+            _autoUrshiLootReopened = false;
+            _lastAutoUrshiHandoffPickupSeed = null;
+#endif
+            TraceAutoUrshiHandoff("committed");
             StopDhStrafeForUrshiHandoff();
             return true;
         }
@@ -6326,6 +6468,7 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
 
         private void CompleteAutoUrshiGemHandoff()
         {
+            TraceAutoUrshiHandoff("gem-pane-open");
             ClearAccidentalUrshiRecoveryState();
             CacheAccidentalUrshiClickPoint(GetUrshiActor());
             _autoUrshiActorPathActive = false;
