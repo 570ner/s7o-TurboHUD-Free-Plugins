@@ -23,7 +23,7 @@ namespace Turbo.Plugins.s7o
     public class s7o_HUD_MENU : BasePlugin, IKeyEventHandler, IAfterCollectHandler, IInGameWorldPainter, IInGameTopPainter, IMouseClickHandler, IMouseClickBlocker, INewAreaHandler
     {
         // Update this to the new GitHub release version when packaging the plugin pack.
-        private const string DefaultS7oVersion = "1.6.4";
+        private const string DefaultS7oVersion = "1.6.5";
 
         public bool MouseWheelScrollingEnabled = true;
         // Consume vertical wheel input over the HUD window. Set false to use the DirectInput-only reader.
@@ -1107,6 +1107,7 @@ namespace Turbo.Plugins.s7o
         private float _tipsAncientTextSize = 9.0f;
         private int _tipsAncientDurationSec = 5;
         private bool _tipsHealthGlobes = true;
+        private int _riftInfoOffsetY;
         private bool _tipsProgressOrbs = true;
         private bool _tipsBloodIsPowerTracker = true;
         private float _tipsHealthDotSize = 0.80f;
@@ -4946,6 +4947,7 @@ namespace Turbo.Plugins.s7o
                     _plugins.Add(row);
                 }
 
+                SetPluginFloatProperty(FindPluginByTypeName("s7o_RiftInfo"), "NearbyRpOffsetY", _riftInfoOffsetY);
                 ReconcileFavoritesWithPlugins();
                 ApplyPersistedPluginStates();
                 ApplyDefaultPluginPerformancePolicy();
@@ -20583,6 +20585,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 lines.Add(string.Empty);
                 lines.Add("VISIBLE=False"); // start closed after HUD restart
                 lines.Add("SHOW_DOT=" + _showDot);
+                lines.Add("RIFT_INFO_OFFSET_Y=" + _riftInfoOffsetY.ToString(CultureInfo.InvariantCulture));
                 lines.Add("XP_TRACKER_ENABLED=" + _xpTrackerEnabled);
                 lines.Add("MINIMAP_EXPANDED=" + _minimapExpanded);
                 lines.Add("XP_TRACKER_EXPANDED=" + _xpTrackerExpanded);
@@ -21128,6 +21131,8 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
         {
             bool settingsMigrationApplied = false;
             bool s7oVersionSettingFound = false;
+            bool riftInfoOffsetFound = false;
+            _riftInfoOffsetY = 0;
             bool updateSavedS7oVersion = false;
             Version bundledVersion = Version.Parse(DefaultS7oVersion);
             _s7oInstalledVersion = DefaultS7oVersion;
@@ -21188,6 +21193,13 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                         }
                     }
                     else if (key == "SHOW_DOT") _showDot = ParseBool(val, _showDot);
+                    else if (key == "RIFT_INFO_OFFSET_Y")
+                    {
+                        riftInfoOffsetFound = true;
+                        int offset;
+                        if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out offset))
+                            _riftInfoOffsetY = ViClamp(offset, 0, 500);
+                    }
                     else if (key == "XP_TRACKER_ENABLED") _xpTrackerEnabled = ParseBool(val, _xpTrackerEnabled);
                     else if (key == "MINIMAP_EXPANDED") _minimapExpanded = ParseBool(val, _minimapExpanded);
                     else if (key == "XP_TRACKER_EXPANDED") _xpTrackerExpanded = ParseBool(val, _xpTrackerExpanded);
@@ -22080,7 +22092,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
 
                 try
                 {
-                    if (settingsMigrationApplied || !SamePath(readPath, officialPath) || !s7oVersionSettingFound)
+                    if (settingsMigrationApplied || !SamePath(readPath, officialPath) || !s7oVersionSettingFound || !riftInfoOffsetFound)
                     {
                         SaveSettings();
 
