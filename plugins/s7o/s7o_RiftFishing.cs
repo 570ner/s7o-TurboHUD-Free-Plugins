@@ -37,7 +37,7 @@ namespace Turbo.Plugins.s7o
         public int CloseRiftAfterButtonGoneDelayMs { get; set; } = 1200;
         public int StepDelayMs { get; set; } = 80;
         public int PostEnterMapReadDelayMs { get; set; } = 0;
-        public int MapReadMaxWaitMs { get; set; } = 50;
+        public int MapReadMaxWaitMs { get; set; } = 750;
         // Good-map TTS now intentionally plays before ESC, matching LightningMOD's safer order.
         // If AnnounceMapName is false, GoodMapPauseDelayMs remains the direct delay before ESC.
         public int GoodMapPauseDelayMs { get; set; } = 500;
@@ -194,7 +194,9 @@ namespace Turbo.Plugins.s7o
         private bool _capturingHotkey;
         private RectangleF _hotkeyButtonRect = RectangleF.Empty;
         private bool _blockedMouseDown;
-        private bool _enteredRiftThisCycle;
+        private string _candidateScene;
+        private uint _candidateWorld;
+        private int _candidateTick;
         private string _status = string.Empty;
         private string _lastFoundMapName = string.Empty;
         private bool _goodMapAnnounced;
@@ -487,7 +489,6 @@ namespace Turbo.Plugins.s7o
 
             Running = true;
             _capturingHotkey = false;
-            _enteredRiftThisCycle = false;
             _lastFoundMapName = string.Empty;
             SetState(FishState.Armed, "OpenGR started");
         }
@@ -687,7 +688,6 @@ namespace Turbo.Plugins.s7o
                 if (UiClickReady())
                 {
                     if (!TryLeftClickUi(uiAcceptButton)) return;
-                    _enteredRiftThisCycle = false;
                     if (_postEnterWatch != null) _postEnterWatch.Stop();
                     MarkStep();
                     SetState(FishState.WaitForRift, "Entering Greater Rift");
@@ -703,10 +703,8 @@ namespace Turbo.Plugins.s7o
         {
             if (IsInGreaterRift() && !IsInTown())
             {
-                _enteredRiftThisCycle = true;
 
-                if (_postEnterWatch != null)
-                    _postEnterWatch.Stop();
+                _candidateScene = null;
 
                 SetState(FishState.CheckMap, "Checking map");
                 RunCheckMapState();
@@ -735,41 +733,82 @@ namespace Turbo.Plugins.s7o
             }
         }
 
-        private void RunCheckMapState()
+        // Resolve overlapping families before applying user selections.
+        private FishMap ClassifyMap(string scene)
         {
-            string scene = GetCurrentSceneCode();
-            string orekName;
+            FishMap best = null;
+            foreach (var map in MapList.Values)
+                if (map.Match(scene) && (best == null || map.ScenePrefix.Length + map.SceneSuffix.Length >
+                    best.ScenePrefix.Length + best.SceneSuffix.Length))
+                    best = map;
+            return best;
+        }
 
-            if (IsOrekDream(out orekName))
+        // True only while a confirmed rejection is still safe to act on.
+        private bool RunCheckMapState()
+        {
+            var me = Hud.Game.Me;
+            IScene current = null;
+            string scene = null;
+            try { current = me.Scene; scene = current?.SnoScene?.Code; }
+            catch { /* A missing scene is never evidence of a bad map. */ }
+            uint world = me.WorldId;
+            int tick = Hud.Game.CurrentGameTick;
+            bool returning = _state == FishState.BadMapReturnToTown;
+            bool inRift = IsInGreaterRift() && !IsInTown();
+            bool readable = inRift && world != 0 && me.WorldSno != 0 &&
+                current != null && current.WorldSno == me.WorldSno &&
+                !string.IsNullOrWhiteSpace(scene) && !IsKnownTownScene(scene);
+            var map = readable ? ClassifyMap(scene) : null;
+            string name = null;
+            bool dream = inRift && IsOrekDream(out name);
+            bool accept = dream || (map != null && map.Enabled);
+            bool same = readable && _candidateWorld == world && _candidateScene == scene;
+            if (returning)
             {
-                _lastFoundMapName = string.IsNullOrEmpty(orekName) ? "Orek's Dream" : orekName;
-                SetState(FishState.GoodMap, "Good map found: " + _lastFoundMapName);
-                return;
+                if (!accept && same) return true;
+                // A sent click may clear scene data before the town flag arrives.
+                if (!accept && !readable && _portalClickWatch.IsRunning &&
+                    _portalClickWatch.ElapsedMilliseconds < 1500) return false;
+                // Cancel pending closure and any outstanding portal hover.
+                _badMapNeedsClose = _closeRiftClickedThisCycle = false;
+                ResetReturnPortalRuntimeState();
+                _candidateScene = null;
+                SetState(FishState.CheckMap, "Checking map");
             }
 
-            if (string.IsNullOrEmpty(scene))
+            if (accept)
             {
-                if (_stateWatch != null &&
-                    _stateWatch.IsRunning &&
-                    _stateWatch.ElapsedMilliseconds < MapReadMaxWaitMs)
-                {
-                    _status = "Reading map";
-                    return;
-                }
+                _lastFoundMapName = dream ? name : map.Name;
+                SetState(FishState.GoodMap, "Good map found: " + _lastFoundMapName);
+                return false;
+            }
 
+            if (!readable)
+            {
+                _candidateScene = null;
+            }
+            else if (!same)
+            {
+                _candidateScene = scene;
+                _candidateWorld = world;
+                _candidateTick = tick;
+                _postEnterWatch.Restart();
+            }
+            else if (tick > _candidateTick && _postEnterWatch.ElapsedMilliseconds >=
+                Math.Max(PostEnterMapReadDelayMs, map == null ? 300 : 100))
+            {
+                // A consistent, readable GR scene outside the list is still an unwanted map.
                 BeginBadMapReset();
-                return;
+                return false;
             }
 
-            FishMap match = MapList.Values.FirstOrDefault(m => m.Enabled && m.Match(scene));
-            if (match != null)
+            _status = "Reading map";
+            if (_stateWatch.ElapsedMilliseconds >= Math.Max(MapReadMaxWaitMs, PostEnterMapReadDelayMs + 350))
             {
-                _lastFoundMapName = match.Name;
-                SetState(FishState.GoodMap, "Good map found: " + _lastFoundMapName);
-                return;
+                StopWithStatus("OpenGR stopped - map unconfirmed");
             }
-
-            BeginBadMapReset();
+            return false;
         }
 
         private void RunGoodMapState()
@@ -973,6 +1012,7 @@ namespace Turbo.Plugins.s7o
         }
         private void BeginBadMapReset()
         {
+            _portalClickWatch.Stop();
             _badMapNeedsClose = true;
             _closeRiftClickedThisCycle = false;
 
@@ -1012,12 +1052,14 @@ namespace Turbo.Plugins.s7o
                 return;
             }
 
-            if (IsTownContext())
+            if (IsInTown() || (!IsInGreaterRift() && IsTownContext()))
             {
                 ResetReturnPortalRuntimeState();
                 SetState(FishState.BadMapFindOrek, "Closing bad GR");
                 return;
             }
+
+            if (!RunCheckMapState()) return;
 
             if (IsCurrentScopedNativeReturnScene())
                 LogFortressDebug("RunBadMapReturnToTownState " + GetScopedNativeReturnLabel());
@@ -1291,7 +1333,6 @@ namespace Turbo.Plugins.s7o
         }
         private void StopTimersAndFlags()
         {
-            _enteredRiftThisCycle = false;
             _goodMapAnnounced = false;
             _goodMapEscapeSent = false;
             _goodMapTtsSent = false;
@@ -1301,6 +1342,7 @@ namespace Turbo.Plugins.s7o
             _closeRiftClickedThisCycle = false;
             if (_stepWatch != null) _stepWatch.Stop();
             if (_stateWatch != null) _stateWatch.Stop();
+            _candidateScene = null;
             if (_postEnterWatch != null) _postEnterWatch.Stop();
             if (_closeClickWatch != null) _closeClickWatch.Stop();
             if (_closeConfirmWatch != null) _closeConfirmWatch.Stop();
