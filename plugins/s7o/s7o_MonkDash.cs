@@ -25,14 +25,17 @@ namespace Turbo.Plugins.User
             public float X, Y, Z;
             public int Tick;       // HUD가 값을 읽은 시각(NowMs)
             public int Charges;    // 진격타 충전 수
-            public float SpiritCost;
+            public float SpiritCost, MaxSpirit, PassiveRegenRate;
+            public int StopRegen;
             public bool HasShenlong, SpiritDraining, RecoveryDrainCleared, Channeling, FlyingDragon, InTown, WatchRecoveryWalls;
             public int SpiritX100; // 공력 x100
             public TravelPosition TravelLocation => new TravelPosition(X, Y, Z);
         }
         private Snapshot snapshot;
         private volatile bool protectionArmed;
-        private int lastDrainAt = int.MinValue;
+        private const int DrainObservationMs = 320;
+        private const float ShenlongDrainStep = 13f;
+        private int lastDrainAt = int.MinValue, passiveRegenAt = int.MinValue;
         private int lastAnimationId = int.MinValue;
         private byte lastDashAnimation;
 
@@ -54,8 +57,8 @@ namespace Turbo.Plugins.User
         // None은 자동 감지입니다. 감지에 실패하면 Keys.RButton(우클릭) 또는 Keys.D1(숫자 1)을 지정하세요.
         public Keys DashBindingOverride { get; set; } = Keys.None;
 
-        // Minimum Spirit for held Dash. The cutoff rises with cast cost and HUD delay.
-        // 진격타를 계속 누를 때의 최소 공력입니다. 시전 비용과 HUD 지연에 따라 기준이 높아집니다.
+        // Minimum Spirit for continuous native hold, not single recovery Dashes.
+        // 연속 진격타 유지 기준이며, 단일 회복 시전에는 적용되지 않습니다.
         public int MinimumHeldSpirit { get; set; } = 20;
 
         public int SnapshotMaxAgeMs { get; set; } = 100;
@@ -259,14 +262,40 @@ namespace Turbo.Plugins.User
                 || (Hud.Game.SelectedMonster2 != null && Hud.Game.SelectedMonster2.IsAlive);
         }
 
-        private static bool RecoveryDrainClearedAfterSample(bool wasCleared, float spirit, float maxSpirit, bool observedDrain)
+        private bool RecoveryDrainClearedAfterSample(Snapshot previous, float spirit, float maxSpirit,
+            int spiritX100, float passiveRate, int stopRegen, bool observedDrain, int gameTick, int now)
         {
-            if (!(maxSpirit > 0f) || float.IsInfinity(maxSpirit) || !(spirit >= 0f) || float.IsInfinity(spirit))
-                return false;
-
-            // Zero Spirit ends Shenlong drain. A quiet sample by itself cannot clear the risk.
-            // Reaching full Spirit can restart drain before the next observed drop.
-            return spirit == 0f || (wasCleared && !observedDrain && spirit < maxSpirit - 0.5f);
+            bool valid = maxSpirit > 0f && !float.IsInfinity(maxSpirit) && spirit >= 0f && !float.IsInfinity(spirit);
+            bool continuous = previous != null && previous.HasShenlong && previous.MaxSpirit == maxSpirit
+                && unchecked(gameTick - previous.GameTick) > 0 && unchecked(gameTick - previous.GameTick) <= 8
+                && unchecked(now - previous.Tick) >= 0 && unchecked(now - previous.Tick) <= 65;
+            // A missed sample may conceal a full-Spirit activation. Never clear on quiet samples alone.
+            if (!valid || stopRegen > 0 || observedDrain || spirit >= maxSpirit - ShenlongDrainStep - 0.5f)
+            {
+                passiveRegenAt = int.MinValue;
+                return valid && spirit == 0f && stopRegen <= 0;
+            }
+            if (spirit == 0f || (continuous && previous.RecoveryDrainCleared))
+            {
+                passiveRegenAt = int.MinValue;
+                return true;
+            }
+            // Corroborate passive regeneration with actual small gains, not generator bursts.
+            // Shenlong disables passive regeneration while draining.
+            if (continuous && passiveRate > 0f && previous.PassiveRegenRate == passiveRate
+                && previous.StopRegen == stopRegen && previous.SpiritX100 < (maxSpirit - ShenlongDrainStep - 0.5f) * 100f
+                && (lastDrainAt == int.MinValue || unchecked(now - lastDrainAt) > DrainObservationMs))
+            {
+                float expected = passiveRate * unchecked(gameTick - previous.GameTick) / 60f;
+                float gain = (spiritX100 - previous.SpiritX100) / 100f;
+                if (gain > 0f && Math.Abs(gain - expected) <= Math.Max(0.06f, expected * 0.25f))
+                {
+                    if (passiveRegenAt == int.MinValue) passiveRegenAt = previous.Tick;
+                    return unchecked(now - passiveRegenAt) >= DrainObservationMs;
+                }
+            }
+            passiveRegenAt = int.MinValue;
+            return false;
         }
 
         private static bool IsShenlongDrainStep(int dropX100)
@@ -319,7 +348,7 @@ namespace Turbo.Plugins.User
                 if (!protectionArmed)
                 {
                     Volatile.Write(ref snapshot, null);
-                    lastDrainAt = int.MinValue;
+                    lastDrainAt = passiveRegenAt = int.MinValue;
                     KeyboardHookWorker offHook = keyboardHook;
                     if (offHook != null)
                     {
@@ -337,7 +366,7 @@ namespace Turbo.Plugins.User
                 if (previous != null && previous.World != world)
                 {
                     previous = null;
-                    lastDrainAt = int.MinValue;
+                    lastDrainAt = passiveRegenAt = int.MinValue;
                     if (keyboardHook != null) keyboardHook.ResetHud(preservePortal: Hud.Window?.IsForeground == true);
                 }
                 if (previous != null && previous.GameTick == gameTick) return;
@@ -358,14 +387,31 @@ namespace Turbo.Plugins.User
                 int spirit = (int)(spiritAmount * 100f);
                 bool hasShenlong = me.GetSetItemCount(ShenlongSet) >= 2;
                 if (!hasShenlong || previous?.HasShenlong != hasShenlong)
-                    lastDrainAt = int.MinValue;
+                    lastDrainAt = passiveRegenAt = int.MinValue;
                 if (previous?.HasShenlong != hasShenlong)
                     TravelLog("build raiment-four-piece=True shenlong=" + hasShenlong
                         + " area=" + me.SnoArea?.Code + " doors=" + OpenTravelDoors
                         + " doorArea=" + IsTravelArea(me.SnoArea));
                 bool observedDrain = false;
-                bool recoveryDrainCleared = previous != null && previous.HasShenlong == hasShenlong
-                    && previous.RecoveryDrainCleared;
+                int stopRegen = -1;
+                float passiveRate = 0f;
+                if (hasShenlong)
+                {
+                    try
+                    {
+                        int resource = me.GetAttributeValueAsInt(Hud.Sno.Attributes.Resource_Type_Primary, 0u, -1);
+                        if (resource >= 0)
+                            stopRegen = me.GetAttributeValueAsInt(Hud.Sno.Attributes.Resource_Regen_Stop_Regen, (uint)resource, -1);
+                    }
+                    catch { stopRegen = -1; }
+                    // If the native flag is unavailable, only corroborate regeneration outside combat.
+                    if (stopRegen <= 0 && (stopRegen == 0 || !me.InCombat)
+                        && (me.AnimationState == AcdAnimationState.Idle || me.AnimationState == AcdAnimationState.Running))
+                    {
+                        float rate = me.Stats.ResourceRegSpirit;
+                        if (rate > 0f && !float.IsInfinity(rate)) passiveRate = rate;
+                    }
+                }
                 if (previous != null)
                 {
                     int ticks = unchecked(gameTick - previous.GameTick);
@@ -382,8 +428,7 @@ namespace Turbo.Plugins.User
                     }
                     else if (ticks < 0)
                     {
-                        lastDrainAt = int.MinValue;
-                        recoveryDrainCleared = false;
+                        lastDrainAt = passiveRegenAt = int.MinValue;
                         if (keyboardHook != null) keyboardHook.ResetHud(preservePortal: Hud.Window?.IsForeground == true);
                     }
                 }
@@ -408,11 +453,13 @@ namespace Turbo.Plugins.User
                     InTown = Hud.Game.IsInTown,
                     Charges = dash.Charges,
                     SpiritCost = cost,
+                    MaxSpirit = maxSpirit, PassiveRegenRate = passiveRate, StopRegen = stopRegen,
                     Channeling = channelingPylon,
                     WatchRecoveryWalls = TravelAssistMode != 0 && !Hud.Game.IsInTown && !channelingPylon,
                     HasShenlong = hasShenlong,
-                    SpiritDraining = hasShenlong && lastDrainAt != int.MinValue && unchecked(now - lastDrainAt) <= 320,
-                    RecoveryDrainCleared = !hasShenlong || RecoveryDrainClearedAfterSample(recoveryDrainCleared, spiritAmount, maxSpirit, observedDrain),
+                    SpiritDraining = hasShenlong && (stopRegen > 0 || (lastDrainAt != int.MinValue && unchecked(now - lastDrainAt) <= DrainObservationMs)),
+                    RecoveryDrainCleared = !hasShenlong || RecoveryDrainClearedAfterSample(previous, spiritAmount, maxSpirit,
+                        spirit, passiveRate, stopRegen, observedDrain, gameTick, now),
                     SpiritX100 = spirit
                 };
                 Volatile.Write(ref snapshot, snap);
@@ -460,8 +507,9 @@ namespace Turbo.Plugins.User
         private const int TravelClaim = -7123;
         private static readonly Func<bool> ClaimCursor = () => true;
         private const int TravelSettleMs = 250, RecoveryWallAimTolerancePx = 6;
-        private const float DashRange = 49.5f, PortalClickRange = 20f, PortalEngageRange = 48f, DoorWalkRange = 32f;
-        private const float PortalBroadAimRange = 40f, PortalCloseAcquireRange = PortalClickRange, PortalReclickRange = 6f;
+        private const float DashRange = 49.5f, PortalClickRange = 20f, PortalEngageRange = 65f, DoorWalkRange = 32f;
+        private const float PortalBroadAimRange = 48f, PortalCloseAcquireRange = PortalClickRange, PortalReclickRange = 6f;
+        private const float PortalRetentionRange = PortalEngageRange + DashRange;
         private const float PortalEliteRange = 30f;
         private const int PortalMotionWindowMs = 350;
         private const float PortalStairElevation = 1.5f;
@@ -470,9 +518,9 @@ namespace Turbo.Plugins.User
         private const int PortalProbeMs = 520, PortalProbeRestageMs = 45, PortalStableRestageLimit = 2, PortalCarryMs = 2500, PortalWalkCarryMs = 8000;
         private const int PortalClickStartMs = 300, PortalWalkStartMs = 500, PortalClickProgressMs = 450, WalkProgressMs = 1250;
         private const int PortalArrivalSettleMs = 160, PortalProbeRetryMs = 120;
-        // Retain the selected actor across one full probe and its retry. This never delays input.
+        private const int PortalStationaryMs = 200, PortalRouteFallbackMs = 180, PortalWarmMs = 100;
+        // Grace for a temporarily missing actor, not a deadline for an owned portal.
         private const int PortalStageGraceMs = PortalProbeMs + PortalProbeRetryMs + 260;
-        private const int PortalRetryIntentMs = PortalStageGraceMs;
         private const int PortalActorScanMs = 100;
         private static readonly Point[] PortalRetryHoverOffsets =
         {
@@ -489,7 +537,6 @@ namespace Turbo.Plugins.User
             new Point(0, 0), new Point(0, -14), new Point(-10, -8),
             new Point(10, -8), new Point(0, -25)
         };
-
 
         private struct TravelPosition
         {
@@ -528,7 +575,7 @@ namespace Turbo.Plugins.User
             private int calmFrames, portalIdleFrames, lastActivityAt, lastPortalDashAt;
             private bool sawMovement, sawCast;
             private Point? recoveryAim;
-            private bool recoveryDebit, recoveryBlockReviewed;
+            private bool recoveryDebit, recoveryBlockReviewed, paidSpirit, spentCharge;
 
             public TravelRelease(Snapshot before, int acceptedAt)
             {
@@ -538,6 +585,8 @@ namespace Turbo.Plugins.User
             }
 
             public bool Ready { get; private set; }
+            public bool RecoveryPaid(Snapshot snap) => paidSpirit && !spentCharge && snap != null
+                && IsFor(snap) && ReferenceEquals(previous, snap);
             public Point? RecoveryBlockAim => Ready && recoveryDebit && !sawMovement && !recoveryBlockReviewed
                 && TravelPositionNear(previous.TravelLocation, origin.TravelLocation, 2f, 1f)
                 ? recoveryAim : null;
@@ -597,13 +646,14 @@ namespace Turbo.Plugins.User
                     || Math.Abs(position.Z - last.Z) >= 0.75f);
                 sawMovement |= position.Known && start.Known && (position.DistanceTo(start) >= 2
                     || (recoveryAim.HasValue && Math.Abs(position.Z - start.Z) >= 1f));
+                bool draining = origin.SpiritDraining || previous.SpiritDraining || snap.SpiritDraining;
+                bool exactDebit = IsExactDebit(drop, origin.SpiritCost)
+                    && (!draining || (drop > 125 * ticks + 50 && !IsShenlongDrainStep(drop)));
+                spentCharge |= snap.Charges < previous.Charges || snap.Charges < origin.Charges;
+                // A 13-Spirit drop alone is ambiguous. Do not use it to bypass the gain guard.
+                paidSpirit |= exactDebit && !IsShenlongDrainStep(drop) && snap.Charges == previous.Charges;
                 if (recoveryAim.HasValue && !recoveryDebit)
-                {
-                    bool draining = origin.SpiritDraining || previous.SpiritDraining || snap.SpiritDraining;
-                    recoveryDebit = snap.Charges < previous.Charges
-                        || (IsExactDebit(drop, origin.SpiritCost)
-                            && (!draining || (drop > 125 * ticks + 50 && !IsShenlongDrainStep(drop))));
-                }
+                    recoveryDebit = snap.Charges < previous.Charges || exactDebit;
                 sawCast |= snap.DashAnimation != 0 || debit || recoveryDebit;
                 // Walking can move the camera during portal probing. Only Dash activity
                 // resets click readiness. Geometry-based Dash corrections still need a settled position.
@@ -642,7 +692,7 @@ namespace Turbo.Plugins.User
         }
 
         private enum TravelAction { Dash, Open, Punch, Portal, Walk }
-        private enum PortalSourceYield { None, NoMovement, InClickRange }
+        private enum PortalSourceYield { None, StalledOutsideRange, InClickRange, DashAvailable }
 
         private struct PortalLocation
         {
@@ -658,7 +708,7 @@ namespace Turbo.Plugins.User
         private sealed class TravelCommand
         {
             public int Id, Press, Tick, Code, HoverGameTick;
-            public bool ReadyDoorHover, PortalWalk;
+            public bool ReadyDoorHover, PortalWalk, PortalDirect;
             public TravelPosition PortalGoal;
             public uint World, Area;
             public PortalLocation PortalDestination;
@@ -681,7 +731,9 @@ namespace Turbo.Plugins.User
         {
             public TravelAction Action;
             public IWorldCoordinate Landing;
-            public bool PortalApproach, PortalProximity, PortalWalk, PortalArrivalClick, DoorStrike, DoorWalk;
+            public bool PortalApproach, PortalOwned, PortalWalk, DoorStrike, DoorWalk;
+            public bool PortalEscape, PortalDirect;
+            public float PortalClearance;
             public IActor Actor;
             public List<Point> PortalHints;
             public int Code;
@@ -689,24 +741,28 @@ namespace Turbo.Plugins.User
 
         private sealed class CursorLease
         {
-            public Point Original, Staged, PortalAnchor, PortalScanOrigin;
+            public Point Original, Staged, PortalAnchor;
             public Rectangle Client;
             public IntPtr Window;
-            public int Press, Tick, Started, Id, Probe, PortalProbeStart, PortalAimAt, PortalProbeRestagedAt, PortalStableRestages;
+            public int Press, Tick, Started, Id, Probe, PortalProbeStart, PortalProbeRestagedAt, PortalStableRestages;
             public uint World, Area;
             public TravelAim Aim;
             public TravelPosition Origin, Goal;
             public bool CursorMovedByUs, PortalProbeRestaged;
+            public int ApproachReprojects;
             public HashSet<Point> MissedPortalProbes;
         }
 
-        private CursorLease travelCursor;
+        private CursorLease travelCursor, deferredPortalProbe;
         private int travelPress, travelId, travelTick, lastPlanAt;
         private int portalActorScanAt = int.MinValue, portalHintScanAt = int.MinValue, portalApproachScanAt = int.MinValue;
 #if MONKDASH_TRAVEL_DIAGNOSTIC
         private readonly HashSet<uint> reportedPortals = new HashSet<uint>();
         private string lastTravelDecision, lastTravelWait, lastPortalDecision;
         private int portalCandidatePress, lastTravelWaitPress, portalSourcePress;
+        private int portalSnapshotAt, portalRouteReportAt, portalAccessReportAt, portalScanReportAt;
+        private uint portalSnapshotActor, portalRouteReportActor;
+        private string portalRouteReportPhase;
         private uint portalSourceActor;
         private readonly Dictionary<uint, string> portalCandidateReasons = new Dictionary<uint, string>();
 #endif
@@ -715,27 +771,42 @@ namespace Turbo.Plugins.User
         private TravelPosition failedDoorFrom;
         private Point failedDoorAim;
         private bool doorDashFunded, travelWasConfigured;
-        private uint landingPortal, committedPortal, portalDashUsed, portalWalkUsed, guidedApproachPortal;
-        private int portalClickAttempts, portalIntentAt = int.MinValue, portalStageIntentAt = int.MinValue;
-        private Point portalClickPointer, portalClickAnchor, committedPortalAim;
-        private bool portalRetryPending, portalRetryNoMovement;
-        private int portalArrivalClickAt = int.MinValue;
+        private enum PortalPhase { Evaluate, Route, Hover }
+
+        private sealed class PortalRouteState
+        {
+            public uint Actor;
+            public int Hops, Candidate, Started, WarmAt = int.MinValue;
+            public PortalPhase Phase;
+            public bool Blocked, Alternate, EscapeTried, Narrow, ClickWalk, DirectTried;
+            public IWorldCoordinate Basis, Goal, StagingEntrance;
+            public string WaitReason;
+            public float ProgressDistance = float.PositiveInfinity;
+            public TravelPosition? StallPosition, EscapeGoal;
+            public readonly List<TravelPosition> Rejected = new List<TravelPosition>();
+            public readonly List<TravelPosition> EscapeVisited = new List<TravelPosition>();
+        }
+
+        private PortalRouteState portalRoute;
+        private uint landingPortal, committedPortal;
+        private int portalClickAttempts, portalSeenAt = int.MinValue;
+        private Point portalClickPointer, portalClickAnchor;
+        private bool portalRetryPending, portalRetryStalled;
         private Point previousWallPointer;
         private bool haveWallPointer, wallAimSteady, recoveryWallBlock;
         private float doorHealthBefore;
         private int doorPunches, doorActedAt;
         private TravelAim walkingAim;
         private bool portalCommittedFromClick;
-        private TravelPosition walkGoal, walkPosition;
+        private TravelPosition walkGoal, walkOrigin, walkPosition;
         private Point walkAimPointer;
         private int walkProgressAt, walkStarted;
-        private uint portalClickedActor, portalClickWorld, portalClickArea, stalledPortal;
+        private uint portalClickedActor, portalClickWorld, portalClickArea;
         private TravelPosition portalMotionOrigin;
         private float portalMotionX, portalMotionY;
         private int portalMotionAt = int.MinValue;
         private bool portalOutcomeReported;
-        private Point failedPortalAim;
-        private TravelPosition failedPortalFrom;
+        private TravelPosition failedPortalFrom, portalClickFrom;
         private int failedPortalAt, failedPortalDelay, failedPortalProbe;
         private readonly Dictionary<uint, int> travelDoorHops = new Dictionary<uint, int>();
         private IWorldCoordinate failedSteerFrom;
@@ -874,15 +945,27 @@ namespace Turbo.Plugins.User
             return !reserveLocked && (!sent || travelOnly);
         }
 
+        private const string RiftFloorPrefix = "X1_LR_Level_";
 
         private static ISnoArea RiftFloorArea(ISnoArea area)
         {
             for (int i = 0; area != null && i < 4; i++, area = area.HostSnoArea)
             {
                 if (area.IsTown) return null;
-                if (area.Code != null && area.Code.StartsWith("X1_LR_Level_", StringComparison.OrdinalIgnoreCase)) return area;
+                if (area.Code != null && area.Code.StartsWith(RiftFloorPrefix, StringComparison.OrdinalIgnoreCase)) return area;
             }
             return null;
+        }
+
+        private static int RiftFloorNumber(ISnoArea area)
+        {
+            var floor = RiftFloorArea(area);
+            if (floor == null || floor.Sno == 0) return 0;
+            int offset = RiftFloorPrefix.Length;
+            string code = floor.Code;
+            if (code.Length != offset + 2) return 0;
+            int tens = code[offset] - '0', units = code[offset + 1] - '0';
+            return tens >= 0 && tens <= 9 && units >= 0 && units <= 9 ? 10 * tens + units : 0;
         }
 
         private static bool IsTravelArea(ISnoArea area)
@@ -913,23 +996,25 @@ namespace Turbo.Plugins.User
             Point raw, Rectangle client, PortalLocation returnFloor, int diagnosticPress = 0, bool proximityOnly = false,
             float proximityRange = PortalCloseAcquireRange)
         {
-            if (!UseAimedLevelPortals || !client.Contains(raw) || !IsTravelArea(me.SnoArea)) return null;
+            if (!UseAimedLevelPortals || !IsTravelArea(me.SnoArea)) return null;
+            proximityOnly |= !client.Contains(raw);
 
             var selected = Hud.Game.SelectedActor;
             var monster = Hud.Game.SelectedMonster2;
             bool item = Hud.Inventory.HoveredItem != null;
             var hoveredPortal = selected as IPortal;
-            if (CanTargetPortal(hoveredPortal, me, from, returnFloor) && hoveredPortal.AcdId != stalledPortal &&
-                (!proximityOnly || PortalWithinProximity(hoveredPortal, from, proximityRange)) && PortalHoverMatches(hoveredPortal, selected, monster, item))
-            {
-                ReportPortalSource(diagnosticPress, hoveredPortal.AcdId, "native-hover");
-                return hoveredPortal;
-            }
+            bool nativeHover = !proximityOnly && CanTargetPortal(hoveredPortal, me, from, returnFloor)
+                && PortalHoverMatches(hoveredPortal, selected, monster, item);
             // An item at the starting cursor only vetoes the distant, cursor-aimed path.
             proximityOnly |= item;
             var portal = SelectAimedPortal(Hud.Game.Portals, me, from, aim, raw, client, returnFloor,
                 diagnosticPress, out bool listed, out bool ambiguous, proximityOnly, proximityRange);
             if (portal != null || ambiguous) return portal;
+            if (nativeHover)
+            {
+                ReportPortalSource(diagnosticPress, hoveredPortal.AcdId, "native-hover");
+                return hoveredPortal;
+            }
 
             // An unrelated entry in the dedicated list does not rule out a portal in the actor list.
             int now = NowMs();
@@ -948,7 +1033,7 @@ namespace Turbo.Plugins.User
             IWorldCoordinate aim, Point raw, Rectangle client, PortalLocation returnFloor, int diagnosticPress,
             out bool listed, out bool ambiguous, bool proximityOnly, float proximityRange)
         {
-            IPortal match = null, directional = null, committed = null, close = null;
+            IPortal match = null, directional = null, close = null, nativeHover = null;
             listed = ambiguous = false;
             bool directionAmbiguous = false, closeAmbiguous = false;
             var selected = Hud.Game.SelectedActor;
@@ -957,20 +1042,20 @@ namespace Turbo.Plugins.User
             bool otherActorHovered = selected != null && !SameActor(selected, hoveredMonster);
             int aimRadius = PortalAimRadius(client.Width);
             var playerScreen = proximityOnly ? Point.Empty : ProjectTravel(from, client);
-            uint retainedPortal = NearPointer(raw, committedPortalAim, aimRadius) ? committedPortal : 0;
 
             foreach (var portal in portals ?? Array.Empty<IPortal>())
             {
-                if (portal == null || (stalledPortal != 0 && portal.AcdId == stalledPortal)) continue;
+                if (portal == null) continue;
                 listed = true;
 #if MONKDASH_TRAVEL_DIAGNOSTIC
                 if (portal.AcdId != 0 && portal.WorldId == me.WorldId &&
-                    portal.CentralXyDistanceToMe <= PortalEngageRange && reportedPortals.Count < 64 && reportedPortals.Add(portal.AcdId))
+                    ValidTravelPoint(portal.FloorCoordinate) && from.XYDistanceTo(portal.FloorCoordinate) <= PortalEngageRange
+                    && reportedPortals.Count < 64 && reportedPortals.Add(portal.AcdId))
                 {
                     TravelLog("portal-seen actor=" + portal.AcdId + " kind=" + portal.GizmoType
                         + " available=" + portal.ActorAvailable + " clickable=" + portal.IsClickable
                         + " target=" + (portal.TargetArea == null ? "(unknown)" : portal.TargetArea.Code)
-                        + " world=" + portal.TargetWorldId + " yards=" + portal.CentralXyDistanceToMe.ToString("0.0")
+                        + " world=" + portal.TargetWorldId + " yards=" + from.XYDistanceTo(portal.FloorCoordinate).ToString("0.0")
                         + " actorSno=" + portal.SnoActor?.Sno + " actorCode=" + portal.SnoActor?.Code
                         + " eligible=" + IsFloorLink(portal, me));
                 }
@@ -978,23 +1063,23 @@ namespace Turbo.Plugins.User
                 if (!CanTargetPortal(portal, me, from, returnFloor))
                 {
 #if MONKDASH_TRAVEL_DIAGNOSTIC
-                    if (diagnosticPress != 0 && portal.WorldId == me.WorldId && portal.CentralXyDistanceToMe <= PortalEngageRange)
+                    if (diagnosticPress != 0 && portal.WorldId == me.WorldId && ValidTravelPoint(portal.FloorCoordinate)
+                        && from.XYDistanceTo(portal.FloorCoordinate) <= PortalEngageRange)
                         ReportPortalCandidate(diagnosticPress, portal, raw, !IsFloorLink(portal, me) ? "link-ineligible"
                             : IsReturnPortal(portal, me, returnFloor) ? "return-link" : "out-of-range");
 #endif
                     continue;
                 }
                 var position = portal.FloorCoordinate;
-                if (!proximityOnly && PortalHoverMatches(portal, selected, monster, false)) return portal;
+                if (!proximityOnly && PortalHoverMatches(portal, selected, monster, false)) nativeHover = portal;
                 float distance = from.XYDistanceTo(position);
                 if (proximityOnly && distance > proximityRange) continue;
                 var floorScreen = ProjectTravel(position, client);
                 var targetScreen = ProjectTravel(position.Offset(0, 0, 1.25f), client);
                 var actorScreen = ProjectScreen(portal.ScreenCoordinate, client);
                 bool inViewport = PortalInViewport(client, floorScreen, targetScreen, actorScreen);
-                if (distance <= proximityRange && inViewport && client.Contains(raw)
-                    && (portal.AcdId == committedPortal || !PortalMotionIsRecent(NowMs())
-                        || IsForwardPortalMotion(position.X - from.X, position.Y - from.Y, portalMotionX, portalMotionY)))
+                // A unique nearby portal can take over even after a Dash passes its center.
+                if (distance <= proximityRange && inViewport)
                 {
                     closeAmbiguous |= close != null && !SameActor(close, portal);
                     close = portal;
@@ -1013,6 +1098,12 @@ namespace Turbo.Plugins.User
                     && (PortalOnScreenLine(playerScreen, raw, actorScreen, client, aimRadius, true)
                         || PortalOnScreenLine(playerScreen, raw, targetScreen, client, aimRadius, true)
                         || PortalOnScreenLine(playerScreen, raw, floorScreen, client, aimRadius, true));
+                // Extended zoom exposes portals beyond one Dash. Require a visible, intentional target there.
+                if (distance > PortalBroadAimRange && (!inViewport || (!pointerMatch && !forward)))
+                {
+                    ReportPortalCandidate(diagnosticPress, portal, raw, "lookahead-not-aligned");
+                    continue;
+                }
                 // Acquire a uniquely aimed offscreen actor for a verified approach only.
                 if (!inViewport && !PortalEligibleForHiddenApproach(distance, worldLine, otherActorHovered))
                 {
@@ -1024,7 +1115,6 @@ namespace Turbo.Plugins.User
                     ReportPortalCandidate(diagnosticPress, portal, raw, "other-gizmo-hover");
                     continue;
                 }
-                if (portal.AcdId == retainedPortal) committed = portal;
                 if (pointerMatch)
                 {
                     ambiguous |= match != null && !SameActor(match, portal);
@@ -1037,7 +1127,7 @@ namespace Turbo.Plugins.User
                     if (stairsAim && !nearIntent && !forward)
                         ReportPortalSource(diagnosticPress, portal.AcdId, "stair-screen-aim");
                 }
-                else if (!SameActor(close, portal) && portal.AcdId != retainedPortal)
+                else if (!SameActor(close, portal))
                     ReportPortalCandidate(diagnosticPress, portal, raw, ValidTravelPoint(aim) ? "off-aim" : "no-world-aim");
             }
             if (close != null && !closeAmbiguous)
@@ -1046,13 +1136,18 @@ namespace Turbo.Plugins.User
                 ReportPortalSource(diagnosticPress, close.AcdId, "close-proximity");
                 return close;
             }
-            ambiguous |= match == null && committed == null && (directionAmbiguous || (directional == null && closeAmbiguous));
+            if (nativeHover != null)
+            {
+                ambiguous = false;
+                return nativeHover;
+            }
+            ambiguous |= match == null && (directionAmbiguous || (directional == null && closeAmbiguous));
             if (ambiguous)
             {
                 ReportPortalCandidate(diagnosticPress, null, raw, "ambiguous");
                 return null;
             }
-            return match ?? committed ?? directional;
+            return match ?? directional;
         }
 
         private static bool PortalHintModel(ISnoActor actor)
@@ -1069,7 +1164,7 @@ namespace Turbo.Plugins.User
         {
             if (!IsTravelArea(me.SnoArea) || !SafeTravelPointer(raw, client)
                 || Hud.Inventory.HoveredItem != null || Hud.Game.SelectedActor is IPortal
-                || (portalHintScanAt != int.MinValue && unchecked((uint)(now - portalHintScanAt)) < PortalRetryIntentMs))
+                || (portalHintScanAt != int.MinValue && unchecked((uint)(now - portalHintScanAt)) < PortalStageGraceMs))
                 return null;
 
             portalHintScanAt = now;
@@ -1115,7 +1210,7 @@ namespace Turbo.Plugins.User
         private static bool PortalHintMatchesAim(IWorldCoordinate from, IWorldCoordinate aim, Point raw,
             Rectangle client, IWorldCoordinate point, IScreenCoordinate actorPoint)
         {
-            if (!ValidTravelPoint(point) || from.XYDistanceTo(point) > PortalEngageRange) return false;
+            if (!ValidTravelPoint(point) || from.XYDistanceTo(point) > PortalBroadAimRange) return false;
             var floor = ProjectScreen(point.ToScreenCoordinate(false, true), client);
             var screen = ProjectScreen(actorPoint, client);
             int radius = PortalAimRadius(client.Width);
@@ -1142,7 +1237,7 @@ namespace Turbo.Plugins.User
             if (selected == null || Hud.Game.SelectedMonster2 != null || Hud.Inventory.HoveredItem != null) return null;
             if (hint.Actor != null && !SameActor(hint.Actor, selected)) return null;
             var portal = selected as IPortal ?? LivePortal(selected, me);
-            return CanTargetPortal(portal, me, me.FloorCoordinate, returnFloor) && portal.AcdId != stalledPortal
+            return CanTargetPortal(portal, me, me.FloorCoordinate, returnFloor) 
                 && portal.FloorCoordinate.XYDistanceTo(hint.Landing) <= 5f
                 && Math.Abs(portal.FloorCoordinate.ZDiffTo(hint.Landing)) <= 4f ? portal : null;
         }
@@ -1165,7 +1260,10 @@ namespace Turbo.Plugins.User
                 var portal = ConfirmPortalHint(lease.Aim, me, status.ArrivalReturn);
                 if (portal != null)
                 {
+                    if (!keyboardHook.BeginPortalMouseHold(lease.Press, lease.Id, lease.Window, lease.Staged,
+                        unchecked(lease.Started + PortalProbeMs))) return false;
                     lease.Aim.Actor = portal;
+                    lease.Aim.PortalOwned = true;
                     lease.Aim.Landing = portal.FloorCoordinate;
                     lease.Aim.PortalHints = null;
                     lease.Aim.PortalWalk = !PortalReady(portal, me, me.FloorCoordinate)
@@ -1173,11 +1271,9 @@ namespace Turbo.Plugins.User
                     lease.Probe = 0;
                     lease.PortalProbeRestaged = false;
                     lease.PortalAnchor = ProjectTravel(portal.FloorCoordinate, lease.Client);
-                    keyboardHook.BeginPortalMouseHold(lease.Press, lease.Id, lease.Window, lease.Staged,
-                        unchecked(lease.Started + PortalProbeMs));
                     committedPortal = portal.AcdId;
-                    committedPortalAim = lease.Original;
-                    portalIntentAt = portalStageIntentAt = NowMs();
+
+                    portalSeenAt = NowMs();
                     TravelLog("portal-hint-confirmed press=" + lease.Press + " actor=" + portal.AcdId);
                     return true;
                 }
@@ -1202,38 +1298,23 @@ namespace Turbo.Plugins.User
             return false;
         }
 
-        private IPortal FindPendingPortalStage(IPlayer me, IWorldCoordinate from, IWorldCoordinate aim,
-            Point raw, Rectangle client, PortalLocation returnFloor, int now, bool proximityOnly)
+        private IPortal FindPendingPortalStage(IPlayer me, IWorldCoordinate from, PortalLocation returnFloor, int now)
         {
-            if (committedPortal == 0 || committedPortal == stalledPortal || !client.Contains(raw)) return null;
-            if (portalRetryPending && committedPortal == portalClickedActor)
-            {
-                var target = FindClickedPortalForRetry(me, from, returnFloor);
-                if (portalArrivalClickAt == int.MinValue || CanClickPortalOnArrival(target, from, now)) return target;
-                EndClickedPortalRetry(true);
-                return null;
-            }
-            if (!PortalStageIntentIsRecent(now, portalStageIntentAt)) return null;
-            var selected = Hud.Game.SelectedActor as IPortal;
-            if (selected != null && selected.AcdId != committedPortal) return null;
-            bool allowAim = !proximityOnly && SafeTravelPointer(raw, client) && Hud.Inventory.HoveredItem == null;
+            if (committedPortal == 0) return null;
             foreach (var portal in TravelPortals())
-                if (portal.AcdId == committedPortal && CanTargetPortal(portal, me, from, returnFloor)
-                    && ((PortalWithinOwnedRange(portal, from) && (portal.AcdId == guidedApproachPortal
-                            || PortalClickTargetInView(portal, me, from, client)))
-                        || (allowAim && PortalContinuationFits(portal, from, aim, raw, client)))) return portal;
+                if (portal.AcdId == committedPortal && CanTargetPortal(portal, me, from, returnFloor, PortalRetentionRange))
+                {
+                    portalSeenAt = now;
+                    return portal;
+                }
+            var hovered = Hud.Game.SelectedActor as IPortal;
+            if (hovered != null && hovered.AcdId == committedPortal && CanTargetPortal(hovered, me, from, returnFloor, PortalRetentionRange))
+            {
+                portalSeenAt = now;
+                return hovered;
+            }
+            if (!PortalStageIntentIsRecent(now, portalSeenAt)) ClearPortalCommitment();
             return null;
-        }
-
-        private bool PortalContinuationFits(IPortal portal, IWorldCoordinate from, IWorldCoordinate aim,
-            Point pointer, Rectangle client)
-        {
-            if (NearPointer(pointer, committedPortalAim, PortalAimRadius(client.Width) * 2)
-                || (PortalPointerMatchesHud(pointer, client) && CurrentPortalHover(portal))) return true;
-            if (!ValidTravelPoint(aim)) return false;
-            var goal = portal.FloorCoordinate;
-            return ForwardTravel(goal.X - from.X, goal.Y - from.Y,
-                aim.X - from.X, aim.Y - from.Y, 1f, 0.65f);
         }
 
         private static bool PortalEligibleForHiddenApproach(float distance, bool worldLine, bool otherActorHovered)
@@ -1249,98 +1330,176 @@ namespace Turbo.Plugins.User
         private bool TravelStagePointerReady(Point planned, Point current, Rectangle client, bool portalClick,
             bool portalProximity)
         {
-            // The borrowed cursor position can be anywhere in the game client. The staged point is checked separately.
-            if (portalProximity) return client.Contains(current);
-            return current == planned || (portalClick && client.Contains(current) && SafeTravelPointer(current, client)
-                && NearPointer(planned, current, PortalAimRadius(client.Width) * 2));
-        }
-
-        private IPortal FindPortalRetryTarget(IPlayer me, IWorldCoordinate from, Point raw, Rectangle client, PortalLocation returnFloor)
-        {
-            bool retryProbe = failedPortal != 0 && committedPortal == failedPortal;
-            uint target = retryProbe ? failedPortal : 0;
-            if (target == 0 || target == stalledPortal || !SafeTravelPointer(raw, client) || Hud.Inventory.HoveredItem != null)
-                return null;
-            var selected = Hud.Game.SelectedActor as IPortal;
-            if (selected != null && selected.AcdId != target) return null;
-            bool expectedAim = NearPointer(raw, committedPortalAim, PortalAimRadius(client.Width))
-                || PortalRetryIntentIsRecent(NowMs(), portalIntentAt);
-            foreach (var portal in TravelPortals())
-                if (portal.AcdId == target && CanTargetPortal(portal, me, from, returnFloor)
-                    && expectedAim
-                    && PortalClickTargetInView(portal, me, from, client))
-                    return portal;
-            return null;
+            return portalProximity || current == planned || (portalClick && client.Contains(current)
+                && SafeTravelPointer(current, client) && NearPointer(planned, current, PortalAimRadius(client.Width) * 2));
         }
 
         private IPortal FindClickedPortalForRetry(IPlayer me, IWorldCoordinate from, PortalLocation previous)
         {
-            if (portalClickedActor == 0 || portalClickedActor == stalledPortal) return null;
+            if (portalClickedActor == 0) return null;
             foreach (var portal in TravelPortals())
-                if (portal.AcdId == portalClickedActor && CanTargetPortal(portal, me, from, previous))
-                    return portal;
-            return null;
+                if (portal.AcdId == portalClickedActor && CanTargetPortal(portal, me, from, previous, PortalRetentionRange)) return portal;
+            var hovered = Hud.Game.SelectedActor as IPortal;
+            return hovered != null && hovered.AcdId == portalClickedActor && CanTargetPortal(hovered, me, from, previous, PortalRetentionRange) ? hovered : null;
         }
 
         private bool TryRearmClickedPortal(IPlayer me, IWorldCoordinate from, PortalLocation previous,
-            Point pointer, int now, PortalSourceYield sourceYield)
+            int now, PortalSourceYield sourceYield)
         {
-            // A second walk which got us into reach earns one direct click, never another approach.
-            bool finalClick = portalClickAttempts == 2 && sourceYield == PortalSourceYield.InClickRange;
-            if ((portalClickAttempts != 1 && !finalClick) || FindClickedPortalForRetry(me, from, previous) == null)
-                return false;
-            portalRetryPending = true;
-            portalRetryNoMovement = portalClickAttempts == 1 && sourceYield == PortalSourceYield.NoMovement;
-            committedPortal = guidedApproachPortal = portalClickedActor;
-            committedPortalAim = pointer;
-            portalIntentAt = portalStageIntentAt = now;
-            portalArrivalClickAt = finalClick ? now : int.MinValue;
-            TravelLog("portal-result actor=" + portalClickedActor
-                + (finalClick ? " state=arrival-click nextAttempt=3" : " state=retry nextAttempt=2"));
+            var portal = FindClickedPortalForRetry(me, from, previous);
+            // Temporary actor loss is handled by the ownership lookup, not a retry blacklist.
+            if (portalClickedActor == 0) return false;
+            var position = SampleTravelPosition(from);
+            var goal = SampleTravelPosition(portal?.FloorCoordinate);
+            if (portal != null && PortalRecoveryPositionChanged(portalClickFrom, position, goal)
+                && PortalBudgetProgress(position, goal))
+            {
+                ResetPortalRecoveryBudget(portal.AcdId);
+                TravelLog("portal-recovery-budget-reset actor=" + portal.AcdId + " press=" + travelPress
+                    + " from=" + portalClickFrom + " position=" + position);
+            }
+            bool dashAvailable = sourceYield == PortalSourceYield.DashAvailable;
+            portalRetryPending = !dashAvailable;
+            portalRetryStalled = !dashAvailable && (sourceYield != PortalSourceYield.InClickRange || portalClickAttempts >= 2);
+            if (dashAvailable && portalRoute?.Actor == portalClickedActor)
+                portalRoute.Phase = PortalPhase.Evaluate;
+            if (portalRoute?.Actor == portalClickedActor)
+                portalRoute.StallPosition = portalRetryStalled ? (TravelPosition?)SampleTravelPosition(from) : null;
+            committedPortal = portalClickedActor;
+            portalSeenAt = now;
+            TravelLog("portal-result actor=" + portalClickedActor + " state=retry outcome=" + sourceYield
+                + " nextAttempt=" + (portalClickAttempts + 1) + " route=" + portalRetryStalled);
             return true;
         }
 
-        private bool CanClickPortalOnArrival(IPortal portal, IWorldCoordinate from, int now)
+        private bool ExactPortalHoverAt(IPortal portal, Point pointer, Rectangle client)
         {
-            return PortalStageIntentIsRecent(now, portalArrivalClickAt) && portal != null
-                && portal.AcdId == portalClickedActor
-                && TravelPositionNear(SampleTravelPosition(from), SampleTravelPosition(portal.FloorCoordinate), PortalReclickRange, 4f);
+            return portal != null && SafeTravelPointer(pointer, client)
+                && PortalPointerMatchesHud(pointer, client) && CurrentPortalHover(portal);
         }
 
-        private void EndClickedPortalRetry(bool stalled)
+        private static bool PortalProbeWithinTime(int now, int started)
         {
-            if (stalled) stalledPortal = portalClickedActor;
-            if (committedPortal == portalClickedActor) committedPortal = 0;
-            if (failedPortal == portalClickedActor) failedPortal = 0;
-            portalRetryPending = portalRetryNoMovement = false;
-            portalArrivalClickAt = int.MinValue;
+            return unchecked((uint)(now - started)) < PortalProbeMs;
+        }
+
+        private bool CanResumePortalProbe(CursorLease lease, IPlayer me, Snapshot snap,
+            TravelStatus status, Rectangle client, int now)
+        {
+            if (lease == null || lease.Aim.Action != TravelAction.Portal || !(lease.Aim.Actor is IPortal target)
+                || status.Press == 0 || status.Press != lease.Press || lease.World != snap.World
+                || lease.Area != snap.Area || client != lease.Client
+                || committedPortal != target.AcdId || !PortalProbeWithinTime(now, lease.Started))
+                return false;
+
+            var portal = LivePortal(target, me);
+            return CanTargetPortal(portal, me, me.FloorCoordinate, status.ArrivalReturn);
+        }
+
+        private void ClearPortalCommitment()
+        {
+            if (committedPortal != 0 && failedPortal == committedPortal) failedPortal = 0;
+            committedPortal = 0;
+            portalSeenAt = int.MinValue;
+            portalRoute = null;
+            portalRetryPending = portalRetryStalled = false;
+            deferredPortalProbe = null;
+        }
+
+        private void ResetPortalRecoveryBudget(uint actor)
+        {
+            if (portalClickedActor == actor) portalClickAttempts = 0;
+            if (failedPortal == actor) failedPortal = 0;
+        }
+
+        private bool PortalBudgetProgress(TravelPosition current, TravelPosition goal)
+        {
+            return PortalPositionNear(current, goal, PortalReclickRange) || portalRoute == null
+                || current.DistanceTo(goal) + 2f < portalRoute.ProgressDistance;
+        }
+
+        private static bool PortalRecoveryPositionChanged(TravelPosition previous, TravelPosition current, TravelPosition goal)
+        {
+            if (!previous.Known || !current.Known || !goal.Known) return false;
+            bool arrived = PortalPositionNear(current, goal, PortalReclickRange)
+                && !PortalPositionNear(previous, goal, PortalReclickRange);
+            return arrived || (current.DistanceTo(previous) > 3f
+                && current.DistanceTo(goal) + 2f < previous.DistanceTo(goal));
+        }
+
+        private static bool PortalInteractionPositionChanged(TravelPosition previous, TravelPosition current, TravelPosition goal)
+        {
+            return PortalRecoveryPositionChanged(previous, current, goal)
+                || (previous.Known && PortalPositionNear(current, goal, PortalClickRange)
+                    && !TravelPositionNear(current, previous, 3f, 1.5f));
+        }
+
+        private static bool PortalPositionNear(TravelPosition current, TravelPosition goal, float radial)
+        {
+            return current.Known && goal.Known && current.DistanceTo(goal) <= radial;
         }
 
         private bool IsStalledPortalRetry(IActor portal)
         {
-            return portalRetryPending && portalRetryNoMovement && portal != null && portal.AcdId == portalClickedActor;
+            return portalRetryPending && portalRetryStalled && portal != null && portal.AcdId == portalClickedActor;
         }
 
-        private void RecordPortalApproach(TravelAim aim)
+        private void FinishPortalApproach(uint actor, TravelPosition goal, bool arrived)
         {
-            if (aim.Action == TravelAction.Walk || IsStalledPortalRetry(aim.Actor)) portalWalkUsed = aim.Actor.AcdId;
-            if (aim.Action == TravelAction.Dash) portalDashUsed = aim.Actor.AcdId;
+            var route = portalRoute;
+            if (route == null || route.Actor != actor) return;
+            route.Hops++;
+            bool escape = route.EscapeGoal.HasValue && TravelPositionNear(goal, route.EscapeGoal.Value, 2.5f, 2f);
+            route.EscapeGoal = null;
+            if (arrived)
+            {
+                // A detour is valid movement, but revisiting the same escape is not recovery progress.
+                if (escape)
+                {
+                    if (route.EscapeVisited.Count >= 8) route.EscapeVisited.RemoveAt(0);
+                    route.EscapeVisited.Add(goal);
+                }
+                else
+                {
+                    route.EscapeTried = route.DirectTried = false;
+                    portalRetryStalled = false;
+                    route.StallPosition = null;
+                    route.Started = NowMs();
+                }
+                if (route.Goal != null && TravelPositionNear(goal, SampleTravelPosition(route.Goal), 2.5f, 2f))
+                    AdvancePortalRouteGoal(route);
+            }
+            else
+            {
+                if (goal.Known)
+                {
+                    if (route.Rejected.Count >= 12) route.Rejected.RemoveAt(0);
+                    route.Rejected.Add(goal);
+                }
+                route.Blocked = route.Alternate = true;
+                route.Started = NowMs();
+                route.Basis = route.Goal = route.StagingEntrance = null;
+                route.Candidate = 0;
+                route.Narrow = route.EscapeTried = false;
+            }
+            route.Phase = PortalPhase.Route;
+            committedPortal = actor;
+            portalSeenAt = NowMs();
+            TravelLog("portal-route-result actor=" + actor + " arrived=" + arrived + " hop=" + route.Hops
+                + " goal=" + goal + " rejected=" + route.Rejected.Count);
         }
 
-        private static bool PortalWithinProximity(IPortal portal, IWorldCoordinate from, float range)
+        private static void AdvancePortalRouteGoal(PortalRouteState route)
         {
-            return portal != null && from.XYDistanceTo(portal.FloorCoordinate) <= range;
-        }
-
-        private bool PortalWithinOwnedRange(IPortal portal, IWorldCoordinate from)
-        {
-            return portal != null && PortalWithinProximity(portal, from,
-                portal.AcdId == guidedApproachPortal ? PortalBroadAimRange : PortalCloseAcquireRange);
-        }
-
-        private static bool PortalRetryIntentIsRecent(int now, int intent)
-        {
-            return intent != int.MinValue && unchecked((uint)(now - intent)) < PortalRetryIntentMs;
+            if (route.StagingEntrance != null && !ReferenceEquals(route.Goal, route.StagingEntrance))
+            {
+                route.Goal = route.StagingEntrance;
+                route.Narrow = false;
+                return;
+            }
+            route.Goal = route.Basis = route.StagingEntrance = null;
+            route.Alternate = route.Narrow = false;
+            route.Candidate = 0;
         }
 
         private static bool PortalAheadForInteraction(IWorldCoordinate from, IWorldCoordinate aim, IWorldCoordinate portal)
@@ -1392,7 +1551,15 @@ namespace Turbo.Plugins.User
                 || !ValidTravelPoint(portal.FloorCoordinate))
                 return false;
 
-            string code = portal.SnoActor?.Code;
+            var actor = portal.SnoActor;
+            // Hell Rift can use the red Town Portal model for its authored exit.
+            // Its destination must be the next real Rift floor before it can be aimed at.
+            if (actor?.Sno == ActorSnoEnum._g_portal_townportal_red)
+            {
+                int sourceFloor = RiftFloorNumber(me.SnoArea);
+                return sourceFloor > 0 && RiftFloorNumber(portal.TargetArea) == sourceFloor + 1;
+            }
+            string code = actor?.Code;
             if (code != null && code.IndexOf("TownPortal", StringComparison.OrdinalIgnoreCase) >= 0)
                 return false;
 
@@ -1404,16 +1571,17 @@ namespace Turbo.Plugins.User
         private static bool IsReturnPortal(IPortal portal, IPlayer me, PortalLocation previous)
         {
             uint targetArea = PortalAreaId(portal.TargetArea);
+            // The destination area can lag behind the live world instance after a transition.
             if (previous.Area != 0 && targetArea == previous.Area)
-                return targetArea != PortalAreaId(me.SnoArea)
-                    || portal.TargetWorldId == 0 || portal.TargetWorldId == previous.World;
+                return true;
             return targetArea == 0 && previous.World != 0 && portal.TargetWorldId == previous.World;
         }
 
-        private static bool CanTargetPortal(IPortal portal, IPlayer me, IWorldCoordinate from, PortalLocation previous)
+        private static bool CanTargetPortal(IPortal portal, IPlayer me, IWorldCoordinate from, PortalLocation previous,
+            float range = PortalEngageRange)
         {
             return IsFloorLink(portal, me) && !IsReturnPortal(portal, me, previous)
-                && from.XYDistanceTo(portal.FloorCoordinate) <= PortalEngageRange;
+                && from.XYDistanceTo(portal.FloorCoordinate) <= range;
         }
 
         private static bool ArrivedAtPortalDestination(PortalLocation source, PortalLocation target, PortalLocation current)
@@ -1457,7 +1625,6 @@ namespace Turbo.Plugins.User
             return SameActor(hovered, target) && IsFloorLink(hovered, me) ? hovered : null;
         }
 
-
         private static bool PortalHoverMatches(IPortal portal, IActor selected, IMonster monster, bool item)
         {
             return portal != null && monster == null && !item &&
@@ -1473,20 +1640,6 @@ namespace Turbo.Plugins.User
         private bool PortalPointerMatchesHud(Point pointer, Rectangle client)
         {
             return Hud.Window.CursorX == pointer.X - client.X && Hud.Window.CursorY == pointer.Y - client.Y;
-        }
-
-        private bool PortalProbeSteeringAllowed(CursorLease lease, IPortal portal, Point pointer, bool sameHover,
-            bool portalProximity)
-        {
-            if (portalProximity) return lease.Client.Contains(pointer);
-            if (!SafeTravelPointer(pointer, lease.Client)) return false;
-            if (sameHover) return true;
-            if (PortalPointerMatchesHud(pointer, lease.Client) && Hud.Game.SelectedActor is IPortal selected
-                && !SameActor(portal, selected)) return false;
-
-            int radius = PortalAimRadius(lease.Client.Width) * 2;
-            return NearPointer(pointer, lease.Staged, radius) || NearPointer(pointer, lease.PortalScanOrigin, radius)
-                || (lease.Client.Contains(lease.PortalAnchor) && NearPointer(pointer, lease.PortalAnchor, radius));
         }
 
         private static bool PortalProbeCanRestage(CursorLease lease, int now)
@@ -1592,145 +1745,436 @@ namespace Turbo.Plugins.User
         }
 
         private TravelAim PlanPortalTravel(IPortal portal, IPlayer me, IWorldCoordinate from,
-            Snapshot snap, bool funded, Rectangle client)
+            Snapshot snap, bool funded, bool budgeted, bool geometryReady, Rectangle client)
         {
-            bool clickInView = PortalClickTargetInView(portal, me, from, client);
-            if (portalRetryPending && portalArrivalClickAt != int.MinValue && portal.AcdId == portalClickedActor)
-                return clickInView ? new TravelAim
-                    { Action = TravelAction.Portal, Actor = portal, Code = (int)Keys.LButton, PortalArrivalClick = true } : null;
-            float distance = from.XYDistanceTo(portal.FloorCoordinate);
-            bool near = PortalReady(portal, me, from);
-            float elevation = Math.Abs(from.ZDiffTo(portal.FloorCoordinate));
-            bool stairs = elevation >= PortalStairElevation;
-            bool retryingClick = portalRetryPending && portalClickedActor == portal.AcdId;
-            bool retrying = failedPortal == portal.AcdId || retryingClick;
-            bool stalledWalk = IsStalledPortalRetry(portal);
-            bool closeLevelClick = clickInView && !stairs && distance <= PortalCloseAcquireRange;
-            // A close, level portal gets a hover probe before any mapped Dash.
-            if (closeLevelClick && !retrying)
-                return new TravelAim { Action = TravelAction.Portal, Actor = portal, Code = (int)Keys.LButton };
-            bool walk = !near || elevation > 4f;
-            if ((!near || retrying || !CurrentPortalHover(portal)) &&
-                distance <= PortalBroadAimRange && distance >= Math.Max(4f, PortalRadius(portal) + 2f) &&
-                TryTravelMap(snap.GameTick, portal.WorldId))
+            if (portalRoute == null || portalRoute.Actor != portal.AcdId)
+                portalRoute = new PortalRouteState { Actor = portal.AcdId };
+            var route = portalRoute;
+            var center = portal.FloorCoordinate;
+            float distance = from.XYDistanceTo(center);
+            bool inView = PortalClickTargetInView(portal, me, from, client);
+            bool near = distance <= PortalClickRange;
+            // Keep the selected interaction while waiting for key-up, cursor ownership or a HUD sample.
+            if (route.Phase == PortalPhase.Hover)
             {
-                var front = PortalNearSide(portal, from);
-                var corridor = TravelLine("corridor", from, front, 0.75f);
-                bool clearFront = MapTrue(corridor, "ok");
-                walk |= !clearFront;
-                bool unusedRecovery = portalWalkUsed != portal.AcdId;
-                bool tryDash = funded && (!retryingClick || (stalledWalk && unusedRecovery))
-                    && portalDashUsed != portal.AcdId;
-                bool tryWalk = retryingClick && unusedRecovery;
-                if ((tryDash || tryWalk) && (!near || !clearFront || stairs || retrying))
+                if (inView) return PortalClickAim(portal, route.ClickWalk);
+                route.Phase = PortalPhase.Evaluate;
+            }
+            var position = SampleTravelPosition(from);
+            var goal = SampleTravelPosition(center);
+            if (distance + 8f < route.ProgressDistance)
+            {
+                if (!float.IsPositiveInfinity(route.ProgressDistance)) ResetPortalRecoveryBudget(portal.AcdId);
+                route.ProgressDistance = distance;
+                route.Rejected.Clear();
+                route.EscapeVisited.Clear();
+                route.Hops = 0;
+                route.Started = NowMs();
+            }
+            if (route.StallPosition.HasValue && PortalInteractionPositionChanged(route.StallPosition.Value, position, goal))
+            {
+                if (PortalRecoveryPositionChanged(route.StallPosition.Value, position, goal) && PortalBudgetProgress(position, goal))
+                    ResetPortalRecoveryBudget(portal.AcdId);
+                route.StallPosition = null;
+                portalRetryStalled = false;
+            }
+            if (failedPortal == portal.AcdId && PortalInteractionPositionChanged(failedPortalFrom, position, goal))
+                failedPortal = 0;
+            bool stalled = IsStalledPortalRetry(portal);
+            bool hoverFailed = failedPortal == portal.AcdId;
+            bool freshHover = inView && ExactPortalHoverAt(portal, Cursor.Position, client);
+            bool close = distance <= PortalReclickRange;
+            bool shortStep = distance < PortalRadius(portal) + 7f;
+            // Click at the entrance, or when Spirit cannot fund another Dash. Settlement is not a resource shortage.
+            if (inView && !stalled && (close || shortStep || !budgeted) && (!hoverFailed || !geometryReady)
+                && (route.StagingEntrance == null || close || freshHover))
+                return PortalClickAim(portal, !close);
+            if (freshHover && (close || shortStep || !budgeted) && (hoverFailed || Cursor.Position != portalClickPointer))
+                return PortalClickAim(portal, stalled || !close);
+
+            bool mapped = TryTravelMap(snap.GameTick, portal.WorldId);
+            var front = PortalNearSide(portal, from);
+            if (mapped) front = PortalFloor(front) ?? PortalFloor(front.Offset(0, 0, from.Z - front.Z)) ?? front;
+            var access = mapped ? PortalAccess(portal, from) : null;
+            bool blocked = Equals(TravelValue(access, "state"), "BlockedCandidate");
+            bool clear = MapTrue(access, "ok");
+            route.Blocked |= blocked;
+            if (blocked) ReportPortalRoute(portal, from, front, access, "access-blocked");
+            if (route.Phase != PortalPhase.Route)
+            {
+                route.Phase = PortalPhase.Route;
+                route.Started = NowMs();
+            }
+            int routeAge = unchecked(NowMs() - route.Started);
+            route.WaitReason = "route-await-geometry";
+            if (route.Hops >= 12 || routeAge >= PortalCarryMs)
+                return CyclePortalRecovery(portal, from, inView, "route-budget");
+
+            if (budgeted && (!geometryReady || !funded))
+            {
+                if (mapped) WarmPortalRoute(portal, from, route);
+                // Normally the previous Dash settles in a few samples. Do not turn that into walking.
+                if (routeAge < TravelSettleMs || !geometryReady && !inView) return null;
+                if (inView && !stalled && !hoverFailed) return PortalClickAim(portal, true);
+            }
+            if (!geometryReady)
+            {
+                if (mapped) WarmPortalRoute(portal, from, route);
+                return inView && !stalled && !hoverFailed ? PortalClickAim(portal, true) : null;
+            }
+
+            if (funded && !route.Alternate && !stalled && !hoverFailed && !close && !blocked)
+            {
+                var direct = PortalDirectAim(portal, from, snap, client, route, mapped, true);
+                if (direct != null)
                 {
-                    bool confirmedFootprint = stalledWalk && Equals(TravelValue(corridor, "reason"), "ObstacleFootprint");
-                    uint door = clearFront ? 0u : PortalRouteBlocker(front, from, confirmedFootprint);
-                    if (door != 0)
-                    {
-                        var doorAim = PlanTravelDoor(me, from, door, snap.InputCode);
-                        if (doorAim != null) return doorAim;
-                    }
-                    if (door == 0 || stalledWalk)
-                    {
-                        var step = clearFront ? front : null;
-                        if (!clearFront && (stairs || retryingClick))
-                        {
-                            // A level doorway can have a blocked straight line too. Require a clear route leg.
-                            var route = TravelLine("path", from, front, 0.75f);
-                            if (MapTrue(route, "requiresDoor") && TravelValue(route, "doorAcd") is uint pathDoor)
-                            {
-                                var doorAim = PlanTravelDoor(me, from, pathDoor, snap.InputCode);
-                                if (doorAim != null) return doorAim;
-                            }
-                            var waypoint = TravelWaypoint(route);
-                            if (waypoint != null && !MapTrue(route, "requiresDoor")
-                                && waypoint.XYDistanceTo(portal.FloorCoordinate) >= PortalRadius(portal) + 2f
-                                && MapTrue(TravelLine("corridor", from, waypoint, 0.75f), "ok"))
-                                step = waypoint;
-                        }
-                        var landing = tryDash && step != null ? VerifiedPortalFrontStep(from, step, client) : null;
-                        if (tryDash && landing == null && elevation <= 4f)
-                            landing = PortalSideApproach(portal, from, front, client, true);
-                        bool routed = step != null && !clearFront;
-                        if (landing != null)
-                        {
-                            TravelLog("portal-approach actor=" + portal.AcdId + " yards=" + distance.ToString("0.0")
-                                + " landingYards=" + from.XYDistanceTo(landing).ToString("0.0")
-                                + " remainingYards=" + landing.XYDistanceTo(portal.FloorCoordinate).ToString("0.0")
-                                + " inView=" + clickInView + " route=" + routed);
-                            return new TravelAim { Action = TravelAction.Dash, Actor = portal,
-                                Landing = landing, Code = snap.InputCode, PortalApproach = true };
-                        }
-                        if (tryWalk && stalledWalk && !CanWalkToPortalStep(from, step, client) && elevation <= 4f)
-                        {
-                            step = PortalSideApproach(portal, from, front, client, false);
-                            routed = step != null;
-                        }
-                        if (tryWalk && (!near || !clearFront || stairs || stalledWalk) && CanWalkToPortalStep(from, step, client))
-                        {
-                            TravelLog("portal-approach actor=" + portal.AcdId + " mode=walk route=" + routed);
-                            return new TravelAim { Action = TravelAction.Walk, Actor = portal,
-                                Landing = step, Code = (int)Keys.LButton, PortalApproach = true };
-                        }
-                    }
+                    if (mapped) WarmPortalRoute(portal, from, route);
+                    return direct;
                 }
             }
+            // A known obstruction uses the existing verified routes. Unknown geometry is not a wall.
+            if (!mapped)
+                return inView ? PortalClickAim(portal, !close) : null;
+            bool nativeFallback = inView && !stalled && !hoverFailed && routeAge >= PortalRouteFallbackMs;
+            if (!budgeted && inView && !stalled && !hoverFailed)
+                return PortalClickAim(portal, !close);
 
-            // Stairs and missing map data can still use a verified native hover to walk into the portal.
-            return clickInView
-                ? new TravelAim { Action = TravelAction.Portal, Actor = portal, Code = (int)Keys.LButton, PortalWalk = walk }
-                : null;
+            if (!route.Alternate)
+            {
+                var result = RequestPortalApproach(portal, from, route);
+                string state = TravelValue(result, "state") as string;
+                route.WaitReason = "route-" + (state ?? "unavailable");
+                ReportPortalRoute(portal, from, front, result, route.WaitReason);
+                if (state == "Pending") return nativeFallback ? PortalClickAim(portal, !close) : null;
+                if (state == "AtApproach" && MapTrue(result, "ok") && inView && !stalled && !hoverFailed)
+                    return PortalClickAim(portal, false);
+                if (MapTrue(result, "requiresDoor") && TravelValue(result, "doorAcd") is uint approachDoor)
+                {
+                    var doorAim = PlanTravelDoor(me, from, approachDoor, snap.InputCode);
+                    if (doorAim != null) return doorAim;
+                }
+                else
+                {
+                    var move = PortalMoveAim(portal, from, TravelWaypoint(result), snap, funded, client, route);
+                    if (move != null) return move;
+                }
+                if (!route.EscapeTried && (state == "NativeRecovery" || Equals(TravelValue(result, "reason"), "NoConnectedStart")))
+                {
+                    route.Blocked = route.EscapeTried = true;
+                    var escape = PortalEscapeAim(portal, from, snap, funded, client, route);
+                    if (escape != null) return escape;
+                }
+                if (nativeFallback) return PortalClickAim(portal, !close);
+                if (!route.Narrow && (state == "NoRoute" || state == "NativeRecovery"))
+                {
+                    route.Narrow = true;
+                    return null;
+                }
+                route.Alternate = true;
+                route.Narrow = false;
+                route.Basis = PortalNearSide(portal, from);
+            }
+
+            // Keep a stable destination until the asynchronous path query resolves.
+            if (route.Goal == null)
+            {
+                route.Basis = route.Basis ?? PortalNearSide(portal, from);
+                route.Goal = NextPortalEntrance(portal, from, route);
+                route.Narrow = false;
+            }
+            if (route.Goal != null)
+            {
+                if (TravelPositionNear(SampleTravelPosition(from), SampleTravelPosition(route.Goal), 2.5f, 2f))
+                {
+                    AdvancePortalRouteGoal(route);
+                    if (route.Goal == null && inView && near && clear) return PortalClickAim(portal, false);
+                    return null;
+                }
+                var move = PortalMoveAim(portal, from, route.Goal, snap, funded, client, route);
+                if (move != null) return move;
+                var result = TravelLine("path", from, route.Goal, route.Narrow ? 0.35f : 0.75f);
+                string state = TravelValue(result, "state") as string;
+                route.WaitReason = "route-alternate-" + (state ?? "unavailable");
+                ReportPortalRoute(portal, from, route.Goal, result, route.WaitReason);
+                if (state == "Pending") return nativeFallback ? PortalClickAim(portal, !close) : null;
+                if (MapTrue(result, "requiresDoor") && TravelValue(result, "doorAcd") is uint pathDoor)
+                {
+                    var doorAim = PlanTravelDoor(me, from, pathDoor, snap.InputCode);
+                    if (doorAim != null) return doorAim;
+                    if (OpenTravelDoors && pathDoor != 0 && pathDoor != failedDoor && pathDoor != triedDoor) return null;
+                }
+                else
+                {
+                    move = PortalMoveAim(portal, from, TravelWaypoint(result), snap, funded, client, route);
+                    if (move != null) return move;
+                }
+                if (!route.Narrow && (state == "NoRoute" || state == "NativeRecovery"))
+                {
+                    route.Narrow = true;
+                    return null;
+                }
+                route.Goal = route.StagingEntrance = null;
+                return nativeFallback ? PortalClickAim(portal, !close) : null;
+            }
+
+            if (route.Candidate < 24) return nativeFallback ? PortalClickAim(portal, !close) : null;
+            uint door = blocked ? PortalRouteBlocker(front, from, stalled) : 0u;
+            if (door != 0)
+            {
+                var doorAim = PlanTravelDoor(me, from, door, snap.InputCode);
+                if (doorAim != null) return doorAim;
+            }
+            route.Blocked |= stalled;
+            if (!route.EscapeTried)
+            {
+                route.EscapeTried = true;
+                var escape = PortalEscapeAim(portal, from, snap, funded, client, route);
+                if (escape != null) return escape;
+            }
+            return CyclePortalRecovery(portal, from, inView, "route-no-verified-step");
         }
 
-        private IWorldCoordinate VerifiedPortalFrontStep(IWorldCoordinate from, IWorldCoordinate front, Rectangle client)
+        private Dictionary<string, object> RequestPortalApproach(IPortal portal, IWorldCoordinate from, PortalRouteState route)
         {
-            if (VerifiedPortalDashLanding(from, front, client)) return front;
+            float width = route.Narrow ? 0.35f : 0.75f;
+            var result = travelMap("approach", new object[] { travelEpoch, from.X, from.Y, from.Z,
+                portal.AcdId, Math.Max(PortalReclickRange, PortalRadius(portal) + 3f), width }) as Dictionary<string, object>;
+            if (!Equals(TravelValue(result, "reason"), "ApproachActorUnknown")) return result;
+            var front = PortalNearSide(portal, from);
+            front = PortalFloor(front) ?? PortalFloor(front.Offset(0, 0, from.Z - front.Z));
+            return ValidTravelPoint(front) ? TravelLine("path", from, front, width) : result;
+        }
 
-            // The front route is clear. Fit one approach Dash inside the viewport without crossing the opening.
-            for (int step = 3; step >= 2; step--)
-            {
-                float fraction = step / 4f;
-                var lead = from.Offset((front.X - from.X) * fraction, (front.Y - from.Y) * fraction,
-                    (front.Z - from.Z) * fraction);
-                if (VerifiedPortalDashLanding(from, lead, client)) return lead;
-            }
+        private void WarmPortalRoute(IPortal portal, IWorldCoordinate from, PortalRouteState route)
+        {
+            int now = NowMs();
+            if (route == null || route.Alternate || route.Actor != portal.AcdId
+                || (route.WarmAt != int.MinValue && unchecked(now - route.WarmAt) < PortalWarmMs)) return;
+            route.WarmAt = now;
+            RequestPortalApproach(portal, from, route);
+        }
+
+        private TravelAim PortalClickAim(IPortal portal, bool walk)
+        {
+            portalRoute.Phase = PortalPhase.Hover;
+            portalRoute.ClickWalk = walk;
+            portalRoute.Goal = portalRoute.Basis = portalRoute.StagingEntrance = null;
+            portalRoute.Alternate = portalRoute.Narrow = false;
+            portalRoute.Candidate = 0;
+            portalRoute.WaitReason = null;
+            return new TravelAim { Action = TravelAction.Portal, Actor = portal, Code = (int)Keys.LButton, PortalWalk = walk };
+        }
+
+        private TravelAim CyclePortalRecovery(IPortal portal, IWorldCoordinate from, bool inView, string reason)
+        {
+            var route = portalRoute;
+            // The action budget is exhausted, not the portal. Try native interaction, or refresh the route.
+            route.Hops = route.Candidate = 0;
+            route.Goal = route.Basis = route.StagingEntrance = null;
+            route.Alternate = route.Narrow = route.EscapeTried = false;
+            route.EscapeGoal = null;
+            route.Phase = PortalPhase.Evaluate;
+            route.WaitReason = reason;
+            TravelLog("portal-recovery-cycle actor=" + portal.AcdId + " reason=" + reason
+                + " nativeFallback=" + inView + " position=" + SampleTravelPosition(from));
+            if (inView) return PortalClickAim(portal, true);
+            SchedulePortalRetry(portal.AcdId, SampleTravelPosition(from),
+                failedPortal == portal.AcdId ? failedPortalProbe : 0, PortalProbeRetryMs, NowMs());
             return null;
         }
 
-        private bool CanWalkToPortalStep(IWorldCoordinate from, IWorldCoordinate step, Rectangle client)
-        {
-            if (!ValidTravelPoint(step)) return false;
-            float distance = from.XYDistanceTo(step);
-            return distance >= 3f && distance <= DashRange && SafeTravelPointer(ProjectTravel(step, client), client);
-        }
-
-        private IWorldCoordinate PortalSideApproach(IPortal portal, IWorldCoordinate from,
-            IWorldCoordinate front, Rectangle client, bool dash)
+        private Dictionary<string, object> PortalAccess(IPortal portal, IWorldCoordinate from)
         {
             var center = portal.FloorCoordinate;
-            float dx = front.X - center.X, dy = front.Y - center.Y;
-            const float cos45 = 0.7071068f;
-            for (int side = -1; side <= 1; side += 2)
+            float distance = from.XYDistanceTo(center);
+            float fraction = distance < 0.1f ? 1f : Math.Min(1f, (PortalRadius(portal) + 1f) / distance);
+            var edge = center.Offset((from.X - center.X) * fraction, (from.Y - center.Y) * fraction, 0);
+            edge = PortalFloor(edge) ?? PortalFloor(edge.Offset(0, 0, from.Z - edge.Z)) ?? edge;
+            var result = TravelLine("corridor", from, edge, 0.75f);
+            if (Equals(TravelValue(result, "state"), "BlockedCandidate"))
             {
-                var landing = center.Offset((dx - dy * side) * cos45, (dy + dx * side) * cos45, 0);
-                if (!MapTrue(TravelLine("corridor", from, landing, 0.75f), "ok")) continue;
+                var tight = TravelLine("corridor", from, edge, 0.35f);
+                if (MapTrue(tight, "ok")) return tight;
+            }
+            return result;
+        }
 
-                // Verify the last step toward the opening, stopping short of the portal actor itself.
-                float face = (PortalRadius(portal) + 1f) / (PortalRadius(portal) + 3f);
-                var edge = center.Offset((landing.X - center.X) * face, (landing.Y - center.Y) * face, 0);
-                if (MapTrue(TravelLine("corridor", landing, edge, 0.75f), "ok")
-                    && (dash ? VerifiedPortalDashLanding(from, landing, client) : CanWalkToPortalStep(from, landing, client)))
-                    return landing;
+        private static bool RejectedPortalStep(PortalRouteState route, IWorldCoordinate point)
+        {
+            var position = SampleTravelPosition(point);
+            foreach (var rejected in route.Rejected)
+                if (TravelPositionNear(position, rejected, 2.5f, 2f)) return true;
+            return false;
+        }
+
+        private IWorldCoordinate PortalFloor(IWorldCoordinate point)
+        {
+            if (!ValidTravelPoint(point)) return null;
+            var height = travelMap("height", new object[] { travelEpoch, point.X, point.Y, point.Z }) as Dictionary<string, object>;
+            if (!MapTrue(height, "ok") || !(TravelValue(height, "height") is float z)
+                || Math.Abs(z - point.Z) > 4f) return null;
+            return point.Offset(0, 0, z - point.Z);
+        }
+
+        private static bool PortalStepInRange(IPortal portal, IWorldCoordinate from, IWorldCoordinate step)
+        {
+            float distance = step.XYDistanceTo(portal.FloorCoordinate);
+            return distance <= PortalEngageRange || (distance <= PortalRetentionRange
+                && distance < from.XYDistanceTo(portal.FloorCoordinate));
+        }
+
+        private TravelAim PortalDirectAim(IPortal portal, IWorldCoordinate from, Snapshot snap,
+            Rectangle client, PortalRouteState route, bool mapped, bool allowUnknown)
+        {
+            var front = PortalNearSide(portal, from);
+            float length = from.XYDistanceTo(front);
+            if (length < 4f) return null;
+            float scale = Math.Min(1f, DashRange / length);
+            for (int part = 4; part >= 1; part--)
+            {
+                float fraction = scale * part / 4f;
+                var point = from.Offset((front.X - from.X) * fraction, (front.Y - from.Y) * fraction,
+                    (front.Z - from.Z) * fraction);
+                if (!ValidTravelPoint(point)) continue;
+                if (mapped) point = PortalFloor(point) ?? point;
+                if (from.XYDistanceTo(point) < 4f) break;
+                if (!SafeTravelPointer(ProjectTravel(point, client), client) || RejectedPortalStep(route, point)) continue;
+                if (mapped)
+                {
+                    var verified = PortalMoveAim(portal, from, point, snap, true, client, route);
+                    if (verified?.Action == TravelAction.Dash) return verified;
+                    if (!allowUnknown || route.DirectTried || route.Blocked) return null;
+                }
+                if (!allowUnknown || route.DirectTried || route.Blocked
+                    || !PortalDirectAllowed(portal, from, point, mapped)) return null;
+                return new TravelAim { Action = TravelAction.Dash, Actor = portal, Landing = point,
+                    Code = snap.InputCode, PortalApproach = true, PortalDirect = true, PortalClearance = 0.75f };
             }
             return null;
         }
 
-        private bool VerifiedPortalDashLanding(IWorldCoordinate from, IWorldCoordinate landing, Rectangle client)
+        private bool PortalDirectAllowed(IPortal portal, IWorldCoordinate from, IWorldCoordinate point, bool mapped)
         {
-            float distance = from.XYDistanceTo(landing);
-            return distance >= 4f && distance <= DashRange && SafeTravelPointer(ProjectTravel(landing, client), client)
-                && ExactTravelLanding(TravelWaypoint(TravelLine("dash", from, landing, 0.8f)), landing);
+            if (!ValidTravelPoint(point) || !ValidTravelPoint(from) || portal == null
+                || Math.Abs(from.ZDiffTo(point)) > 2.5f
+                || Math.Abs(from.ZDiffTo(portal.FloorCoordinate)) > 2.5f
+                || from.XYDistanceTo(point) < 3f || from.XYDistanceTo(point) > DashRange + 0.01f
+                || point.XYDistanceTo(portal.FloorCoordinate) >= from.XYDistanceTo(portal.FloorCoordinate)
+                || !PortalStepInRange(portal, from, point)) return false;
+            if (!mapped) return true;
+            var corridor = TravelLine("corridor", from, point, 0.75f);
+            var landing = TravelLine("corridor", point, point, 0.75f);
+            if (Equals(TravelValue(corridor, "state"), "BlockedCandidate")
+                || Equals(TravelValue(landing, "state"), "BlockedCandidate")) return false;
+            // Missing coverage permits one direct attempt, never a known blocked corridor or landing.
+            bool knownLanding = MapTrue(landing, "ok");
+            if (knownLanding && !ExactTravelLanding(TravelWaypoint(TravelLine("dash", from, point, 0.75f)), point))
+                return false;
+            return true;
+        }
+
+        private TravelAim PortalMoveAim(IPortal portal, IWorldCoordinate from, IWorldCoordinate target,
+            Snapshot snap, bool funded, Rectangle client, PortalRouteState route, bool wideOnly = false)
+        {
+            var step = PortalFloor(target);
+            if (!ValidTravelPoint(step) || RejectedPortalStep(route, step)
+                || !MapTrue(TravelLine("corridor", from, step, 0.35f), "ok")) return null;
+            // Clip only a verified route leg to the viewport, not a blocked ray toward a wall.
+            for (int part = 4; part >= 1; part--)
+            {
+                float fraction = part / 4f;
+                var point = part == 4 ? step : PortalFloor(from.Offset((step.X - from.X) * fraction,
+                    (step.Y - from.Y) * fraction, (step.Z - from.Z) * fraction));
+                if (!ValidTravelPoint(point)) continue;
+                float distance = from.XYDistanceTo(point);
+                if (distance < 3f) return null;
+                if (distance > DashRange || !PortalStepInRange(portal, from, point)
+                    || !SafeTravelPointer(ProjectTravel(point, client), client)) continue;
+                if (RejectedPortalStep(route, point)) return null;
+                TravelAim walk = null;
+                for (int width = 0; width < 3; width++)
+                {
+                    float radius = width == 0 ? 2f : width == 1 ? 0.75f : 0.35f;
+                    float landingRadius = wideOnly ? 2f : radius;
+                    if (!MapTrue(TravelLine("corridor", from, point, radius), "ok")
+                        || !MapTrue(TravelLine("corridor", point, point, landingRadius), "ok")) continue;
+                    walk = walk ?? new TravelAim { Action = TravelAction.Walk, Actor = portal, Landing = point,
+                        Code = (int)Keys.LButton, PortalApproach = true, PortalClearance = radius };
+                    if (!funded || distance < 4f) return walk;
+                    var landing = TravelWaypoint(TravelLine("dash", from, point, landingRadius));
+                    if (!ExactTravelLanding(landing, point) || RejectedPortalStep(route, landing)
+                        || !PortalStepInRange(portal, from, landing)
+                        || !SafeTravelPointer(ProjectTravel(landing, client), client)
+                        || !MapTrue(TravelLine("corridor", from, landing, radius), "ok")
+                        || !MapTrue(TravelLine("corridor", landing, landing, landingRadius), "ok")) continue;
+                    return new TravelAim { Action = TravelAction.Dash, Actor = portal, Landing = landing,
+                        Code = snap.InputCode, PortalApproach = true, PortalClearance = radius };
+                }
+                return walk;
+            }
+            return null;
+        }
+
+        private IWorldCoordinate NextPortalEntrance(IPortal portal, IWorldCoordinate from, PortalRouteState route)
+        {
+            var center = portal.FloorCoordinate;
+            var basis = route.Basis ?? PortalNearSide(portal, from);
+            float dx = basis.X - center.X, dy = basis.Y - center.Y;
+            float length = (float)Math.Sqrt(dx * dx + dy * dy);
+            if (length < 0.1f) { dx = 1; dy = 0; }
+            else { dx /= length; dy /= length; }
+            float reach = Math.Max(5f, PortalRadius(portal) + 3f);
+            for (int checkedAngles = 0; route.Candidate < 24 && checkedAngles < 4; checkedAngles++)
+            {
+                int index = route.Candidate++;
+                int turn = index % 8;
+                double angle = ((turn + 1) / 2) * (turn % 2 == 0 ? 1 : -1) * Math.PI / 4;
+                float c = (float)Math.Cos(angle), s = (float)Math.Sin(angle);
+                float x = dx * c - dy * s, y = dy * c + dx * s;
+                var innerPoint = center.Offset(x * reach, y * reach, 0);
+                var inner = PortalFloor(innerPoint) ?? PortalFloor(innerPoint.Offset(0, 0, from.Z - innerPoint.Z));
+                if (!ValidTravelPoint(inner) || !MapTrue(PortalAccess(portal, inner), "ok")) continue;
+                bool staging = index >= 16;
+                // A staging point must have a clear forward ray to the inner entrance, not merely a safe landing.
+                var goal = staging ? PortalFloor(center.Offset(x * 20f, y * 20f, from.Z - center.Z))
+                    ?? PortalFloor(center.Offset(x * 20f, y * 20f, 0)) : inner;
+                if (!ValidTravelPoint(goal) || from.XYDistanceTo(goal) < 2.5f || RejectedPortalStep(route, goal)
+                    || !MapTrue(TravelLine("corridor", goal, goal, index < 8 || staging ? 2f : 0.35f), "ok")
+                    || (staging && !MapTrue(TravelLine("corridor", goal, inner, 0.75f), "ok"))) continue;
+                route.StagingEntrance = staging ? inner : null;
+                TravelLog("portal-entrance actor=" + portal.AcdId + " candidate=" + index
+                    + " staging=" + staging + " goal=" + SampleTravelPosition(goal) + " inner=" + SampleTravelPosition(inner));
+                return goal;
+            }
+            return null;
+        }
+
+        private TravelAim PortalEscapeAim(IPortal portal, IWorldCoordinate from, Snapshot snap,
+            bool funded, Rectangle client, PortalRouteState route)
+        {
+            if (!route.Blocked || MapTrue(TravelLine("corridor", from, from, 2f), "ok")) return null;
+            TravelAim best = null;
+            float score = float.MaxValue;
+            for (int i = 0; i < 8; i++)
+            {
+                double angle = i * Math.PI / 4;
+                var target = from.Offset((float)Math.Cos(angle) * 6f, (float)Math.Sin(angle) * 6f, 0);
+                var move = PortalMoveAim(portal, from, target, snap, funded, client, route, true);
+                if (move == null || route.EscapeVisited.Exists(p => TravelPositionNear(p,
+                    SampleTravelPosition(move.Landing), 3f, 2f))) continue;
+                float distance = move.Landing.XYDistanceTo(portal.FloorCoordinate);
+                if (distance >= score) continue;
+                best = move; score = distance;
+            }
+            if (best != null)
+            {
+                route.Alternate = route.Narrow = false;
+                route.Candidate = 0;
+                route.Goal = route.Basis = route.StagingEntrance = null;
+                best.PortalEscape = true;
+                route.EscapeGoal = SampleTravelPosition(best.Landing);
+            }
+            return best;
         }
 
         private static bool SameActor(IActor a, IActor b)
@@ -1808,7 +2252,6 @@ namespace Turbo.Plugins.User
             return ValidTravelPoint(landing) && ValidTravelPoint(goal) && landing.XYDistanceTo(goal) <= 1f
                 && Math.Abs(landing.ZDiffTo(goal)) <= 2.5f;
         }
-
 
         private static bool TravelBridgeSwitch(ActorSnoEnum sno)
         {
@@ -2126,7 +2569,6 @@ namespace Turbo.Plugins.User
                 ? new TravelAim { Action = TravelAction.Dash, Landing = approach, Actor = door, Code = dashCode } : null;
         }
 
-
         private TravelAim MapTravelAim(IPlayer me, IWorldCoordinate from, IWorldCoordinate target,
             Rectangle client, int dashCode, bool observedBlock, out bool blocked, out bool nearWall)
         {
@@ -2283,47 +2725,50 @@ namespace Turbo.Plugins.User
                 mapWallFrom = null;
 
             doorDashFunded = status.Funded || (status.DashDown && status.DashBudgeted);
-            bool portalIntent = UseAimedLevelPortals && (status.HeldMs >= PortalIntentHoldMs || status.TravelCommitted);
+            bool portalIntent = UseAimedLevelPortals && (committedPortal != 0 || status.HeldMs >= PortalIntentHoldMs || status.TravelCommitted);
             bool proximityOnly = pointerMode == TravelPointerMode.Blocked;
             bool navigation = pointerMode == TravelPointerMode.Assist && (TravelAssistMode != 0 || OpenTravelDoors);
-            var aim = !proximityOnly && (portalIntent || navigation)
-                ? Hud.Window.CreateScreenCoordinate(raw.X - client.X, raw.Y - client.Y)?.ToWorldCoordinate() : null;
-            var portal = portalIntent
-                ? FindPendingPortalStage(me, from, aim, raw, client, status.ArrivalReturn, now, proximityOnly) : null;
+            var portal = portalIntent ? FindPendingPortalStage(me, from, status.ArrivalReturn, now) : null;
             bool pendingStage = portal != null;
+            if (portalIntent && !pendingStage && committedPortal != 0)
+            {
+                planAim = null;
+                planBlocked = true;
+                lastPlanFrom = null;
+                ReportPortalDecision(status.Press, committedPortal, "portal-await-actor");
+                return;
+            }
+            var aim = !pendingStage && pointerMode == TravelPointerMode.Assist && (portalIntent || navigation)
+                ? Hud.Window.CreateScreenCoordinate(raw.X - client.X, raw.Y - client.Y)?.ToWorldCoordinate() : null;
             if (portalIntent && !pendingStage)
             {
                 portal = AimedPortal(me, from, aim, raw, client, status.ArrivalReturn, status.Press, proximityOnly);
-                if (portal == null && !proximityOnly)
-                    portal = FindPortalRetryTarget(me, from, raw, client, status.ArrivalReturn);
                 if (portal == null)
                 {
-                    portal = FindForwardPortal(me, from, raw, client, status.ArrivalReturn, now);
+                    portal = FindForwardPortal(me, from, client, status.ArrivalReturn, now);
                     if (portal != null)
                     {
-                        guidedApproachPortal = portal.AcdId;
                         ReportPortalSource(status.Press, portal.AcdId, "forward-travel");
                     }
                 }
                 if (portal != null)
                 {
-                    portalIntentAt = portalStageIntentAt = now;
-                    committedPortalAim = raw;
+                    portalSeenAt = now;
                     committedPortal = portal.AcdId;
                 }
             }
-            if (portal != null && !PortalApproachRangeAllowed(from.XYDistanceTo(portal.FloorCoordinate), me.WorldId))
+            if (portal != null && !pendingStage && !PortalApproachRangeAllowed(from.XYDistanceTo(portal.FloorCoordinate), me.WorldId))
             {
                 ReportPortalCandidate(status.Press, portal, raw, "portal-range-or-nearby-elite");
-                committedPortal = guidedApproachPortal = 0;
-                portalStageIntentAt = int.MinValue;
+                ClearPortalCommitment();
                 portal = null;
             }
             var position = SampleTravelPosition(from);
             if (portal != null)
             {
-                bool byProximity = PortalWithinOwnedRange(portal, from) && PortalClickTargetInView(portal, me, from, client);
-                if (PortalRetryCoolingDown(portal.AcdId, raw, position, now, byProximity))
+                keyboardHook.SetTravelCommand(status.Press, true, null);
+                ReportPortalSnapshot(portal, from, raw, client, pointerMode, status, snap, now);
+                if (PortalRetryCoolingDown(portal.AcdId, position, now) && !ExactPortalHoverAt(portal, raw, client))
                 {
                     planAim = null;
                     planBlocked = true;
@@ -2331,34 +2776,29 @@ namespace Turbo.Plugins.User
                     ReportPortalDecision(status.Press, portal.AcdId, "retry-cooldown");
                     return;
                 }
-                var portalAim = PlanPortalTravel(portal, me, from, snap, doorDashFunded, client);
+                var portalAim = deferredPortalProbe != null && SameActor(portal, deferredPortalProbe.Aim.Actor)
+                    ? deferredPortalProbe.Aim : PlanPortalTravel(portal, me, from, snap, status.Funded, status.DashBudgeted,
+                        status.GeometryReady && !status.DashDown, client);
                 if (portalAim != null)
                 {
-                    if (portalAim.PortalApproach && PortalWithinProximity(portal, from, PortalBroadAimRange)
-                        && PortalClickTargetInView(portal, me, from, client))
-                    {
-                        guidedApproachPortal = portal.AcdId;
-                        byProximity = true;
-                    }
-                    portalAim.PortalProximity = byProximity && (portalAim.Action == TravelAction.Portal || portalAim.PortalApproach);
-                }
-                if (portalAim != null && (!proximityOnly || portalAim.PortalProximity))
-                {
-                    // Release the native hold as soon as a specific approach or a probe is ready.
-                    keyboardHook.SetTravelCommand(status.Press, true, null);
+                    portalAim.PortalOwned = true;
                     planAim = portalAim;
-                    ObserveTravelBlock(me, from, aim, raw, status, now);
                     planBlocked = true;
                     lastPlanFrom = null;
                     ReportPortalDecision(status.Press, portal.AcdId, pendingStage ? "pending-stage-" + portalAim.Action : portalAim.Action.ToString());
                     return;
                 }
-                // Keep the actor across camera changes. Unusable geometry does not hold native travel hostage.
-                ReportPortalDecision(status.Press, portal.AcdId, "portal-await-view");
+                // A pending or failed strategy must not release a live committed target.
+                planAim = null;
+                planBlocked = true;
+                lastPlanFrom = null;
+                ReportPortalDecision(status.Press, portal.AcdId, portalRoute?.WaitReason ?? "portal-await-view");
+                return;
             }
 
             if (proximityOnly)
             {
+                if (portalIntent && !doorDashFunded) ReportUnfundedPortalScan(status, snap, from, raw, pointerMode, now);
                 planAim = null;
                 planBlocked = true;
                 lastPlanFrom = null;
@@ -2367,10 +2807,7 @@ namespace Turbo.Plugins.User
 
             if (portal == null && portalIntent)
             {
-                committedPortal = guidedApproachPortal = 0;
-                portalStageIntentAt = int.MinValue;
-                portalRetryPending = portalRetryNoMovement = false;
-                portalArrivalClickAt = int.MinValue;
+                ClearPortalCommitment();
                 var hint = PlanPortalHint(me, from, aim, raw, client, now);
                 if (hint != null)
                 {
@@ -2381,6 +2818,7 @@ namespace Turbo.Plugins.User
                     return;
                 }
                 ReportPortalDecision(status.Press, 0, "no-qualified-aim");
+                if (!doorDashFunded) ReportUnfundedPortalScan(status, snap, from, raw, pointerMode, now);
             }
             var aimedDoor = status.HeldMs >= ManualTapMaxMs || status.TravelCommitted
                 ? AimedTravelDoor(me, from, raw, client, snap.InputCode, approachedDoor) : null;
@@ -2459,13 +2897,14 @@ namespace Turbo.Plugins.User
 
         private static bool IsForwardPortalMotion(float x, float y, float motionX, float motionY)
         {
-            return ForwardTravel(x, y, motionX, motionY, 0.5f, 0.70f);
+            float cosine = x * x + y * y > PortalBroadAimRange * PortalBroadAimRange ? 0.90f : 0.70f;
+            return ForwardTravel(x, y, motionX, motionY, 0.5f, cosine);
         }
 
-        private IPortal FindForwardPortal(IPlayer me, IWorldCoordinate from, Point raw, Rectangle client,
+        private IPortal FindForwardPortal(IPlayer me, IWorldCoordinate from, Rectangle client,
             PortalLocation previous, int now)
         {
-            if (!PortalMotionIsRecent(now) || !client.Contains(raw)
+            if (!PortalMotionIsRecent(now)
                 || (portalApproachScanAt != int.MinValue && unchecked((uint)(now - portalApproachScanAt)) < 50))
                 return null;
             portalApproachScanAt = now;
@@ -2473,10 +2912,16 @@ namespace Turbo.Plugins.User
             IPortal unique = null;
             foreach (var portal in TravelPortals())
             {
-                if (portal.AcdId == stalledPortal || !CanTargetPortal(portal, me, from, previous)) continue;
+                if (!CanTargetPortal(portal, me, from, previous)) continue;
                 var center = portal.FloorCoordinate;
-                if (from.XYDistanceTo(center) > PortalBroadAimRange
-                    || !IsForwardPortalMotion(center.X - from.X, center.Y - from.Y, portalMotionX, portalMotionY)
+                float dx = center.X - from.X, dy = center.Y - from.Y;
+                float lengthSquared = portalMotionX * portalMotionX + portalMotionY * portalMotionY;
+                float along = dx * portalMotionX + dy * portalMotionY;
+                bool passed = lengthSquared >= 144f && lengthSquared <= 65f * 65f
+                    && along <= 0f && along >= -lengthSquared
+                    && Math.Abs(dx * portalMotionY - dy * portalMotionX) <= 12f * Math.Sqrt(lengthSquared);
+                if (from.XYDistanceTo(center) > PortalEngageRange
+                    || (!passed && !IsForwardPortalMotion(dx, dy, portalMotionX, portalMotionY))
                     || !PortalClickTargetInView(portal, me, from, client))
                     continue;
                 if (unique != null && !SameActor(unique, portal)) return null;
@@ -2488,7 +2933,7 @@ namespace Turbo.Plugins.User
         private bool PortalApproachRangeAllowed(float distance, uint world)
         {
             if (distance <= PortalCloseAcquireRange) return true;
-            if (distance > PortalBroadAimRange) return false;
+            if (distance > PortalEngageRange) return false;
             foreach (var monster in Hud.Game.AliveMonsters ?? Array.Empty<IMonster>())
             {
                 if (monster == null || monster.WorldId != world || monster.Illusion
@@ -2500,34 +2945,12 @@ namespace Turbo.Plugins.User
             return true;
         }
 
-        private void RearmPortalAfterApproachCancel(IPortal portal, IPlayer me, CursorLease lease,
-            Point pointer, PortalLocation returnFloor, int now)
+        private void RearmPortalAfterApproachCancel(IPortal portal, IPlayer me, PortalLocation returnFloor, int now)
         {
-            if (!CanTargetPortal(portal, me, me.FloorCoordinate, returnFloor)) return;
-
-            // A displaced approach gets one chance. Same-portal corrections go through click probing next.
-            portalDashUsed = portal.AcdId;
-            if (IsStalledPortalRetry(portal)) RecordPortalApproach(lease.Aim);
-            if (lease.Aim.PortalProximity && PortalWithinOwnedRange(portal, me.FloorCoordinate) && lease.Client.Contains(pointer))
-            {
-                committedPortal = portal.AcdId;
-                committedPortalAim = pointer;
-                portalStageIntentAt = now;
-                return;
-            }
-            if (!SafeTravelPointer(pointer, lease.Client) || Hud.Inventory.HoveredItem != null) return;
-
-            bool sampled = PortalPointerMatchesHud(pointer, lease.Client);
-            var selected = sampled ? Hud.Game.SelectedActor as IPortal : null;
-            if (selected != null && !SameActor(portal, selected)) return;
-            int radius = PortalAimRadius(lease.Client.Width);
-            if (!(sampled && CurrentPortalHover(portal)) && !NearPointer(pointer, lease.Staged, radius)
-                && !NearPointer(pointer, lease.Original, radius)) return;
-
+            if (!CanTargetPortal(portal, me, me.FloorCoordinate, returnFloor, PortalRetentionRange)) return;
             committedPortal = portal.AcdId;
-            committedPortalAim = pointer;
-            portalStageIntentAt = now;
-            TravelLog("portal-approach-fallback press=" + lease.Press + " actor=" + portal.AcdId + " reason=pointer-moved");
+            portalSeenAt = now;
+            TravelLog("portal-approach-fallback press=" + travelPress + " actor=" + portal.AcdId + " reason=replan");
         }
 
         private void AdvanceTravelCursor(IPlayer me, Snapshot snap, TravelStatus status, CursorLease lease)
@@ -2540,11 +2963,11 @@ namespace Turbo.Plugins.User
                 {
                     if (status.Sent)
                     {
-                        RecordPortalApproach(lease.Aim);
                         if (lease.Aim.Action == TravelAction.Walk) BeginTravelWalk(lease);
+                        if (lease.Aim.PortalEscape && portalRoute?.Actor == lease.Aim.Actor.AcdId)
+                            portalRoute.EscapeGoal = lease.Goal;
                         committedPortal = lease.Aim.Actor.AcdId;
-                        committedPortalAim = lease.Original;
-                        portalIntentAt = portalStageIntentAt = NowMs();
+                        portalSeenAt = NowMs();
                         TravelLog("portal-stage-rearm press=" + lease.Press + " actor=" + committedPortal + " reason=approach-sent");
                     }
                     else RememberFailedTravelHover(lease);
@@ -2592,6 +3015,8 @@ namespace Turbo.Plugins.User
                         }
                     }
                 }
+                if (status.Sent && lease.Aim.PortalOwned && !lease.Aim.PortalApproach)
+                    portalSeenAt = NowMs();
                 if (status.Sent && lease.Aim.Action == TravelAction.Dash && !lease.Aim.DoorStrike)
                 {
                     lastTravelOrigin = lease.Origin;
@@ -2611,20 +3036,17 @@ namespace Turbo.Plugins.User
             bool doorInteraction = lease.Aim.Action == TravelAction.Open || lease.Aim.Action == TravelAction.Punch;
             var portal = portalClick || lease.Aim.PortalApproach ? LivePortal(lease.Aim.Actor, me) : null;
             var origin = SampleTravelPosition(me.FloorCoordinate);
-            if (lease.Aim.PortalArrivalClick && !CanClickPortalOnArrival(portal, me.FloorCoordinate, NowMs()))
-            {
-                EndClickedPortalRetry(true);
-                keyboardHook.SetTravelCommand(status.Press, true, null);
-                FinishTravelCursor(true);
-                lastPlanFrom = null;
-                return;
-            }
             bool moved = !origin.Known || lease.Origin.DistanceTo(origin) > 2.5;
             bool portalInReach = portalClick && PortalClickTargetInView(portal, me, me.FloorCoordinate, lease.Client);
             var pointer = Cursor.Position;
             bool pointerMoved = pointer != lease.Staged;
             int now = NowMs();
             bool expired = unchecked(now - lease.Started) > (portalClick ? PortalProbeMs : doorInteraction ? DoorHoverMs : 160);
+            if (!expired && lease.Aim.PortalOwned && KeyboardHookWorker.IsInputDown((int)Keys.LButton))
+            {
+                keyboardHook.SetTravelCommand(status.Press, true, null);
+                return;
+            }
             if (!expired && doorInteraction && pointerMoved && !moved
                 && DoorInEngageRange(lease.Aim.Actor, me, me.FloorCoordinate)
                 && SafeTravelPointer(pointer, lease.Client) && SafeTravelPointer(lease.Staged, lease.Client)
@@ -2648,9 +3070,9 @@ namespace Turbo.Plugins.User
             }
             bool displacedPortal = pointerMoved && portalInReach;
             bool sameHover = displacedPortal && PortalPointerMatchesHud(pointer, lease.Client) && CurrentPortalHover(portal);
-            bool proximityOwner = lease.Aim.PortalProximity && PortalWithinOwnedRange(portal, me.FloorCoordinate);
+            bool proximityOwner = lease.Aim.PortalOwned && portal != null && committedPortal == portal.AcdId;
             if (!expired && lease.Aim.PortalApproach && proximityOwner && pointerMoved && !moved
-                && lease.Client.Contains(pointer) && SafeTravelPointer(lease.Staged, lease.Client)
+                && SafeTravelPointer(lease.Staged, lease.Client)
                 && !KeyboardHookWorker.IsInputDown((int)Keys.LButton))
             {
                 // Keep the verified landing if mouse motion reached the HUD before the cursor lease began.
@@ -2659,8 +3081,7 @@ namespace Turbo.Plugins.User
                 MoveTravelProbe(lease, lease.Staged, snap.GameTick);
                 return;
             }
-            bool portalSteeredAway = displacedPortal && (!PortalProbeSteeringAllowed(lease, portal, pointer, sameHover, proximityOwner)
-                || KeyboardHookWorker.IsInputDown((int)Keys.LButton));
+            bool portalSteeredAway = displacedPortal && !proximityOwner;
             bool movedWithinPortal = false;
             if (!expired && displacedPortal && !portalSteeredAway)
             {
@@ -2670,11 +3091,11 @@ namespace Turbo.Plugins.User
                     keyboardHook.SetTravelCommand(status.Press, true, null);
                     if (snap.GameTick == lease.Tick) return;
                     committedPortal = portal.AcdId;
-                    committedPortalAim = lease.Original = lease.Staged = pointer;
+                    lease.Original = lease.Staged = pointer;
                     keyboardHook.SetPortalMouseTarget(lease.Id, pointer);
                     lease.CursorMovedByUs = false;
                     lease.PortalProbeRestaged = false;
-                    lease.PortalAimAt = portalIntentAt = portalStageIntentAt = now;
+                    portalSeenAt = now;
                     movedWithinPortal = true;
                     TravelLog("portal-steer-hover press=" + lease.Press + " actor=" + portal.AcdId);
                 }
@@ -2715,30 +3136,24 @@ namespace Turbo.Plugins.User
             if (expired || (pointerMoved && !movedWithinPortal) || stalePosition || (portalClick && !portalInReach))
             {
                 bool projectionLost = portalClick && !portalInReach && !expired
-                    && PortalStageIntentIsRecent(now, lease.PortalAimAt)
-                    && (proximityOwner ? lease.Client.Contains(pointer) : SafeTravelPointer(pointer, lease.Client))
+                    && proximityOwner
                     && CanTargetPortal(portal, me, me.FloorCoordinate, status.ArrivalReturn)
                     && !KeyboardHookWorker.IsInputDown((int)Keys.LButton);
                 if (portalSteeredAway)
                 {
-                    if (committedPortal == portal.AcdId)
-                    {
-                        committedPortal = 0;
-                        portalStageIntentAt = int.MinValue;
-                    }
+                    if (committedPortal == portal.AcdId) ClearPortalCommitment();
                     if (failedPortal == portal.AcdId) failedPortal = 0;
                     if (portalClickedActor == portal.AcdId) portalRetryPending = false;
                 }
                 else if (projectionLost)
                 {
                     // Keep the original deadline and continue from the next probe when the camera catches up.
-                    portalStageIntentAt = lease.PortalAimAt;
                     if (pointerMoved) lease.Original = pointer;
                     RememberFailedTravelHover(lease, 0);
                 }
-                else if (!expired && pointerMoved && lease.Aim.PortalApproach && !KeyboardHookWorker.IsInputDown((int)Keys.LButton))
+                else if (!expired && (pointerMoved || stalePosition) && lease.Aim.PortalApproach)
                 {
-                    RearmPortalAfterApproachCancel(portal, me, lease, pointer, status.ArrivalReturn, now);
+                    RearmPortalAfterApproachCancel(portal, me, status.ArrivalReturn, now);
                 }
                 else if (pointerMoved && lease.Aim.Actor == null)
                 {
@@ -2746,8 +3161,7 @@ namespace Turbo.Plugins.User
                     failedSteerAim = pointer;
                 }
                 else if ((!pointerMoved && !stalePosition && (!portalClick || portalInReach))
-                    || (portalInReach && SafeTravelPointer(pointer, lease.Client)
-                        && !KeyboardHookWorker.IsInputDown((int)Keys.LButton)))
+                    || (portalInReach && proximityOwner))
                 {
                     bool resumeProbe = portalClick && pointerMoved;
                     if (resumeProbe) lease.Original = pointer;
@@ -2758,10 +3172,12 @@ namespace Turbo.Plugins.User
                     (expired ? "hover-timeout" : pointerMoved ? "pointer-moved" : stalePosition ? "position-changed"
                         : portalClick && !portalInReach ? "portal-out-of-reach" : "hover-timeout"));
                 FinishTravelCursor(!pointerMoved);
-                // A moved pointer needs a fresh aim decision before native Dash can resume.
-                // Replanning on the next HUD sample lets a correction keep the same portal.
-                bool recheckPortalAim = pointerMoved && (portalClick || lease.Aim.PortalApproach);
-                keyboardHook.SetTravelCommand(status.Press, projectionLost || recheckPortalAim || (planBlocked && !pointerMoved && !stalePosition), null);
+                // Replan a displaced portal approach before allowing another native Dash.
+                bool recheckPortalAim = (pointerMoved && (portalClick || lease.Aim.PortalApproach))
+                    || (!expired && stalePosition && lease.Aim.PortalApproach
+                        && portal != null && committedPortal == portal.AcdId);
+                keyboardHook.SetTravelCommand(status.Press, proximityOwner || projectionLost || recheckPortalAim
+                    || (planBlocked && !pointerMoved && !stalePosition), null);
                 lastPlanFrom = null;
                 return;
             }
@@ -2776,7 +3192,13 @@ namespace Turbo.Plugins.User
             bool portalHover = portalInReach && (movedWithinPortal || (sampledPortal && CurrentPortalHover(portal)));
             if (portalClick && !portalHover)
             {
-                if (sampledPortal) lease.MissedPortalProbes?.Add(lease.Staged);
+                if (sampledPortal)
+                {
+                    lease.MissedPortalProbes?.Add(lease.Staged);
+                    TravelLog("portal-probe-miss actor=" + portal?.AcdId + " point=" + lease.Staged
+                        + " selected=" + Hud.Game.SelectedActor?.AcdId + " monster=" + Hud.Game.SelectedMonster2?.AcdId
+                        + " item=" + (Hud.Inventory.HoveredItem != null));
+                }
                 if (RefreshPortalProbe(lease, portal, pointer, snap.GameTick, now, false)) return;
                 if (!sampledPortal)
                 {
@@ -2784,9 +3206,10 @@ namespace Turbo.Plugins.User
                     return;
                 }
             }
-            if ((doorInteraction || lease.Aim.DoorStrike) && !PortalPointerMatchesHud(lease.Staged, lease.Client))
+            if ((doorInteraction || lease.Aim.DoorStrike || lease.Aim.PortalApproach)
+                && !PortalPointerMatchesHud(lease.Staged, lease.Client))
             {
-                ReportTravelWait(lease.Press, "door-await-hud-sample");
+                ReportTravelWait(lease.Press, lease.Aim.PortalApproach ? "portal-approach-await-hud-sample" : "door-await-hud-sample");
                 return;
             }
             var target = lease.Aim.Actor;
@@ -2794,22 +3217,41 @@ namespace Turbo.Plugins.User
             var monster = Hud.Game.SelectedMonster2;
             bool item = Hud.Inventory.HoveredItem != null;
             bool ground = (lease.Aim.Action == TravelAction.Dash && !lease.Aim.DoorStrike) || lease.Aim.Action == TravelAction.Walk;
+            var hoveredMonster = monster ?? selected as IMonster;
             bool valid = ground
-                ? GroundTravelHoverAllowed(lease.Aim.Action == TravelAction.Dash, selected, monster, item, lease.Origin, lease.Goal, lease.World)
+                ? GroundTravelHoverAllowed(lease.Aim.Action == TravelAction.Dash, lease.Aim.PortalApproach,
+                    selected, hoveredMonster, item, lease.Origin, lease.Goal, lease.World)
                 : portalClick ? portalHover
                 : SameActor(target, selected) && IsClosedTravelDoor(selected, me.WorldId)
                     && !item;
             if (ground && target != null)
                 valid = lease.Aim.PortalApproach
-                    ? portal != null && (valid || (lease.Aim.Action == TravelAction.Dash && PortalHoverMatches(portal, selected, monster, item)))
+                    ? portal != null && valid
                     : valid && IsClosedTravelDoor(target, me.WorldId);
             if (valid && lease.Aim.DoorStrike)
                 valid = status.Funded && CanStrikeTravelDoor(selected, me.FloorCoordinate);
             if (!valid)
             {
+                bool walkMonsterHover = lease.Aim.Action == TravelAction.Walk && !item && hoveredMonster != null
+                    && hoveredMonster.IsAlive && hoveredMonster.WorldId == lease.World
+                    && (selected == null || SameActor(selected, hoveredMonster));
+                if (lease.Aim.PortalApproach && PortalClickTargetInView(portal, me, me.FloorCoordinate, lease.Client)
+                    && (ExactPortalHoverAt(portal, lease.Staged, lease.Client)
+                        || (walkMonsterHover && !IsStalledPortalRetry(portal) && failedPortal != portal.AcdId)))
+                {
+                    PortalClickAim(portal, me.FloorCoordinate.XYDistanceTo(portal.FloorCoordinate) > PortalReclickRange);
+                    TravelLog("portal-approach-hover actor=" + portal.AcdId + " reason="
+                        + (walkMonsterHover ? "walk-monster-use-native-interaction" : "use-native-interaction"));
+                    keyboardHook.SetTravelCommand(status.Press, true, null);
+                    FinishTravelCursor(true);
+                    lastPlanFrom = null;
+                    return;
+                }
                 if (!ground && (!portalClick || portalInReach) && StageTravelProbe(lease, portal, snap.GameTick))
                     return;
-                TravelLog("hover-rejected press=" + lease.Press + " action=" + lease.Aim.Action + " probes=" + lease.Probe);
+                TravelLog("hover-rejected press=" + lease.Press + " action=" + lease.Aim.Action + " probes=" + lease.Probe
+                    + " selected=" + selected?.AcdId + " monster=" + monster?.AcdId + " item=" + item
+                    + " origin=" + origin + " goal=" + lease.Goal);
                 RememberFailedTravelHover(lease);
                 keyboardHook.SetTravelCommand(status.Press, true, null);
                 FinishTravelCursor(true);
@@ -2818,6 +3260,64 @@ namespace Turbo.Plugins.User
                 return;
             }
 
+            if (lease.Aim.PortalApproach)
+            {
+                if (!status.GeometryReady || status.Busy) return;
+                var destination = lease.Aim.Landing;
+                var projected = ProjectTravel(destination, lease.Client);
+                if (!NearPointer(projected, lease.Staged, 7))
+                {
+                    if (lease.ApproachReprojects < 2 && NearPointer(projected, lease.Staged, 24)
+                        && SafeTravelPointer(projected, lease.Client))
+                    {
+                        lease.ApproachReprojects++;
+                        keyboardHook.SetTravelCommand(status.Press, true, null);
+                        MoveTravelProbe(lease, projected, snap.GameTick);
+                        TravelLog("portal-approach-restaged actor=" + portal?.AcdId + " cursor=" + projected);
+                        return;
+                    }
+                    TravelLog("portal-approach-reproject actor=" + portal?.AcdId + " expected=" + lease.Staged
+                        + " actual=" + projected);
+                    RearmPortalAfterApproachCancel(portal, me, status.ArrivalReturn, now);
+                    keyboardHook.SetTravelCommand(status.Press, true, null);
+                    FinishTravelCursor(true);
+                    lastPlanFrom = null;
+                    return;
+                }
+                // Monsters are passable; a targeted Dash may land at the monster rather than the projected floor point.
+                bool monsterDash = lease.Aim.Action == TravelAction.Dash && hoveredMonster != null;
+                var from = me.FloorCoordinate;
+                if (monsterDash) destination = hoveredMonster.FloorCoordinate;
+                var route = portalRoute;
+                bool targetAllowed = ValidTravelPoint(destination) && (!monsterDash || (
+                    from.XYDistanceTo(destination) >= 3f && from.XYDistanceTo(destination) <= DashRange + 0.01f
+                    && destination.XYDistanceTo(lease.Aim.Landing) < from.XYDistanceTo(lease.Aim.Landing)
+                    && PortalStepInRange(portal, from, destination)
+                    && route != null && route.Actor == portal.AcdId && !RejectedPortalStep(route, destination)
+                    && (!lease.Aim.PortalEscape || !route.EscapeVisited.Exists(p =>
+                        TravelPositionNear(p, SampleTravelPosition(destination), 3f, 2f)))));
+                float width = lease.Aim.PortalClearance;
+                bool mapped = targetAllowed && TryTravelMap(snap.GameTick, snap.World);
+                bool pathAllowed = targetAllowed && (lease.Aim.PortalDirect
+                    ? PortalDirectAllowed(portal, from, destination, mapped)
+                    : mapped && MapTrue(TravelLine("corridor", from, destination, width), "ok")
+                        && MapTrue(TravelLine("corridor", destination, destination, lease.Aim.PortalEscape ? 2f : width), "ok")
+                        && (lease.Aim.Action != TravelAction.Dash || ExactTravelLanding(
+                            TravelWaypoint(TravelLine("dash", from, destination, lease.Aim.PortalEscape ? 2f : width)), destination)));
+                if (!pathAllowed)
+                {
+                    if (monsterDash) TravelLog("portal-monster-dash actor=" + portal.AcdId + " monster=" + hoveredMonster.AcdId
+                        + " state=rejected reason=" + (targetAllowed ? "terrain" : "route-target") + " goal=" + SampleTravelPosition(destination));
+                    RememberFailedTravelHover(lease);
+                    keyboardHook.SetTravelCommand(status.Press, true, null);
+                    FinishTravelCursor(true);
+                    lastPlanFrom = null;
+                    return;
+                }
+                lease.Goal = SampleTravelPosition(destination);
+                if (monsterDash) TravelLog("portal-monster-dash actor=" + portal.AcdId + " monster=" + hoveredMonster.AcdId
+                    + " state=ready planned=" + SampleTravelPosition(lease.Aim.Landing) + " goal=" + lease.Goal);
+            }
             if (portalClick)
             {
                 if (!status.PortalClickReady || status.DashDown || status.Busy)
@@ -2840,20 +3340,20 @@ namespace Turbo.Plugins.User
                     : default(PortalLocation),
                 PortalGoal = portalClick ? SampleTravelPosition(portal.FloorCoordinate) : default(TravelPosition),
                 ReadyDoorHover = doorInteraction && DoorInEngageRange(selected, me, me.FloorCoordinate), PortalWalk = lease.Aim.PortalWalk,
+                PortalDirect = lease.Aim.PortalDirect,
                 Cursor = lease.Staged, Client = lease.Client, Window = lease.Window
             });
         }
 
-
-        private static bool GroundTravelHoverAllowed(bool guided, IActor selected, IMonster monster,
+        private static bool GroundTravelHoverAllowed(bool dash, bool portalApproach, IActor selected, IMonster monster,
             bool item, TravelPosition origin, TravelPosition landing, uint world)
         {
             if (item) return false;
             if (selected == null && monster == null) return true;
-            if (!guided) return false;
-            if (monster == null) monster = selected as IMonster;
-            if (monster == null || !monster.IsAlive || monster.WorldId != world ||
+            // LButton on a monster can attack instead of walking; use native portal interaction when available.
+            if (!dash || monster == null || !monster.IsAlive || monster.WorldId != world ||
                 (selected != null && !SameActor(selected, monster))) return false;
+            if (portalApproach) return ValidTravelPoint(monster.FloorCoordinate);
 
             var occupied = SampleTravelPosition(monster.FloorCoordinate);
             return occupied.Known && landing.Known && origin.Known && occupied.DistanceTo(landing) <= 4f
@@ -2952,10 +3452,13 @@ namespace Turbo.Plugins.User
         {
             if (lease.Aim.Actor is IPortal portal && (lease.Aim.PortalApproach || lease.Aim.Action == TravelAction.Portal))
             {
-                // A rejected approach also consumes the one approach attempt. Retry the click, not the Dash.
-                if (lease.Aim.PortalApproach) RecordPortalApproach(lease.Aim);
-                int nextProbe = lease.Aim.PortalApproach ? 0 : PortalProbeIndex(portal, lease.PortalProbeStart, lease.Probe + 1);
-                SchedulePortalRetry(portal.AcdId, lease.Original, lease.Origin, nextProbe, portalDelay, NowMs());
+                if (lease.Aim.PortalApproach)
+                {
+                    FinishPortalApproach(portal.AcdId, lease.Goal, false);
+                    return;
+                }
+                int nextProbe = PortalProbeIndex(portal, lease.PortalProbeStart, lease.Probe + 1);
+                SchedulePortalRetry(portal.AcdId, lease.Origin, nextProbe, portalDelay, NowMs());
             }
             else if (lease.Aim.DoorStrike) struckDoor = lease.Aim.Actor.AcdId;
             else if (lease.Aim.Actor != null) MarkTravelDoorFailed(lease.Aim.Actor.AcdId, lease.Origin, lease.Original);
@@ -2966,10 +3469,11 @@ namespace Turbo.Plugins.User
             }
         }
 
-        private void SchedulePortalRetry(uint portal, Point aim, TravelPosition from, int probe, int delay, int now)
+        private void SchedulePortalRetry(uint portal, TravelPosition from, int probe, int delay, int now)
         {
+            if (portalRoute != null && portalRoute.Actor == portal && portalRoute.Phase == PortalPhase.Hover)
+                portalRoute.Phase = PortalPhase.Evaluate;
             failedPortal = portal;
-            failedPortalAim = aim;
             failedPortalFrom = from;
             failedPortalProbe = probe;
             failedPortalAt = now;
@@ -2977,10 +3481,9 @@ namespace Turbo.Plugins.User
             TravelLog("portal-retry-scheduled actor=" + portal + " probe=" + probe + " delayMs=" + delay);
         }
 
-        private bool PortalRetryCoolingDown(uint portal, Point aim, TravelPosition from, int now, bool byProximity)
+        private bool PortalRetryCoolingDown(uint portal, TravelPosition from, int now)
         {
             return portal == failedPortal && unchecked(now - failedPortalAt) < failedPortalDelay
-                && (byProximity || NearPointer(aim, failedPortalAim, 18))
                 && TravelPositionNear(from, failedPortalFrom, 3f, 1.5f);
         }
 
@@ -2997,14 +3500,15 @@ namespace Turbo.Plugins.User
                         if (portalClickedActor != portal.AcdId) portalClickAttempts = 0;
                         portalClickedActor = portal.AcdId;
                         portalClickAttempts++;
+                        portalClickFrom = travelCursor.Origin;
                         if (failedPortal == portal.AcdId) failedPortal = 0;
-                        portalRetryPending = portalRetryNoMovement = false;
-                        portalArrivalClickAt = int.MinValue;
+                        portalRetryPending = portalRetryStalled = false;
+                        if (portalRoute != null && portalRoute.Actor == portal.AcdId) portalRoute.Phase = PortalPhase.Evaluate;
                         portalClickWorld = travelCursor.World;
                         portalClickArea = travelCursor.Area;
                         portalClickPointer = travelCursor.Staged;
                         portalClickAnchor = travelCursor.PortalAnchor;
-                        if (portalClickAttempts == 1) portalIntentAt = portalStageIntentAt = NowMs();
+                        portalSeenAt = NowMs();
                         portalCommittedFromClick = true;
                         portalOutcomeReported = false;
                     }
@@ -3037,13 +3541,13 @@ namespace Turbo.Plugins.User
         {
             walkingAim = lease.Aim;
             walkGoal = lease.Goal;
-            walkPosition = lease.Origin;
+            walkPosition = walkOrigin = lease.Origin;
             walkAimPointer = lease.Original;
             walkProgressAt = walkStarted = NowMs();
         }
 
         private bool TravelWalkOwnsMovement(IPlayer me, IWorldCoordinate from, Point raw, Rectangle client, int now,
-            out IActor approachedDoor)
+            Snapshot snap, TravelStatus status, out IActor approachedDoor)
         {
             approachedDoor = null;
             var walk = walkingAim;
@@ -3053,20 +3557,32 @@ namespace Turbo.Plugins.User
             if (walk.PortalApproach)
             {
                 var portal = LivePortal(walk.Actor, me);
-                bool keepWalking = UseAimedLevelPortals && client.Contains(raw) && portal != null
-                    && !TravelPositionNear(position, walkGoal, 2.5f, 2f);
-                if (keepWalking && ObserveTravelWalkProgress(position, now)) return true;
+                bool live = UseAimedLevelPortals && portal != null;
+                bool arrived = TravelPositionNear(position, walkGoal, 2.5f, 2f)
+                    && walkOrigin.Known && walkOrigin.DistanceTo(position) >= 2f;
+                if (live && !arrived && portalRoute?.Actor == acd && status.Funded && status.GeometryReady
+                    && from.XYDistanceTo(walk.Landing) >= 8f && TryTravelMap(snap.GameTick, snap.World)
+                    && PortalMoveAim(portal, from, walk.Landing, snap, true, client, portalRoute)?.Action == TravelAction.Dash)
+                {
+                    portalRoute.Goal = walk.Landing;
+                    portalRoute.Alternate = true;
+                    walkingAim = null;
+                    lastPlanFrom = null;
+                    TravelLog("portal-walk-upgrade actor=" + acd + " state=dash-ready");
+                    return false;
+                }
+                if (live && !arrived && ObserveTravelWalkProgress(position, now)) return true;
                 walkingAim = null;
                 lastPlanFrom = null;
-                portalStageIntentAt = now;
-                TravelLog("portal-walk-result actor=" + acd + " reason=" + (keepWalking ? "stalled" : "finished"));
+                if (live) FinishPortalApproach(acd, walkGoal, arrived);
+                TravelLog("portal-walk-result actor=" + acd + " reason=" + (!live ? "cancelled" : arrived ? "finished" : "stalled"));
                 return false;
             }
             IActor door = null;
             foreach (var actor in Hud.Game.Actors)
                 if (actor != null && actor.AcdId == acd && IsClosedTravelDoor(actor, me.WorldId))
                 { door = actor; break; }
-            bool keepsAim = OpenTravelDoors && door != null && NearPointer(raw, walkAimPointer, PortalAimRadius(client.Width));
+            bool keepsAim = OpenTravelDoors && door != null && (walk.PortalOwned || NearPointer(raw, walkAimPointer, PortalAimRadius(client.Width)));
             bool inReach = keepsAim && DoorInEngageRange(door, me, from)
                 && from.XYDistanceTo(door.FloorCoordinate) <= DoorReach(door);
             if (inReach && walk.Action == TravelAction.Walk) approachedDoor = door;
@@ -3076,6 +3592,7 @@ namespace Turbo.Plugins.User
             if (!finished) MarkTravelDoorFailed(acd, position, raw);
             walkingAim = null;
             lastPlanFrom = null;
+            if (walk.PortalOwned) portalSeenAt = now;
             return false;
         }
 
@@ -3083,7 +3600,8 @@ namespace Turbo.Plugins.User
         {
             if (position.DistanceTo(walkPosition) >= 0.8f || Math.Abs(position.Z - walkPosition.Z) >= 0.75f)
             {
-                walkProgressAt = now;
+                if (!walkingAim.PortalApproach || position.DistanceTo(walkGoal) < walkPosition.DistanceTo(walkGoal)
+                    || Math.Abs(position.Z - walkGoal.Z) < Math.Abs(walkPosition.Z - walkGoal.Z)) walkProgressAt = now;
                 walkPosition = position;
             }
             return unchecked(now - walkProgressAt) < WalkProgressMs && unchecked(now - walkStarted) < 6500;
@@ -3127,9 +3645,26 @@ namespace Turbo.Plugins.User
                 || (OpenTravelDoors && IsTravelArea(me.SnoArea)))) hook.PreparePortalMouse();
             if (status.Consumed && travelCursor == null && !status.Busy)
             {
-                bool safeSource = safeTravel && !inTown && !ownerBusy
-                    && client.Contains(Cursor.Position);
-                if (hook.UpdatePortalCarry(snap, safeSource, UseAimedLevelPortals, out PortalSourceYield sourceYield) || safeSource || inTown)
+                bool safeSource = safeTravel && !inTown && !ownerBusy;
+                bool dashReady = false;
+                int warmNow = NowMs();
+                if (safeSource && UseAimedLevelPortals && portalCommittedFromClick && travelWorld == snap.World
+                    && travelFloor == snap.PortalArea && status.Press == travelPress && portalRoute != null
+                    && (portalRoute.WarmAt == int.MinValue || unchecked(warmNow - portalRoute.WarmAt) >= PortalWarmMs)
+                    && !KeyboardHookWorker.IsInputDown((int)Keys.LButton))
+                {
+                    var portal = FindClickedPortalForRetry(me, from, status.ArrivalReturn);
+                    if (portal != null && portalRoute?.Actor == portal.AcdId && TryTravelMap(snap.GameTick, snap.World))
+                    {
+                        WarmPortalRoute(portal, from, portalRoute);
+                        if (status.DashBudgeted && status.PortalClickReady && snap.DashAnimation == 0
+                            && from.XYDistanceTo(portal.FloorCoordinate) > PortalClickRange
+                            && MapTrue(PortalAccess(portal, from), "ok"))
+                            dashReady = PortalDirectAim(portal, from, snap, client, portalRoute, true, false) != null;
+                    }
+                    else portalRoute.WarmAt = warmNow;
+                }
+                if (hook.UpdatePortalCarry(snap, safeSource, UseAimedLevelPortals, dashReady, out PortalSourceYield sourceYield) || safeSource || inTown)
                 {
                     if (!safeSource) planBlocked = true;
                     status = hook.ReadTravel();
@@ -3138,18 +3673,52 @@ namespace Turbo.Plugins.User
                         if (travelWorld == snap.World && travelFloor == snap.PortalArea)
                         {
                             bool sameHold = status.Press != 0 && status.Press == travelPress;
-                            if (!safeSource || !UseAimedLevelPortals || !sameHold ||
-                                !TryRearmClickedPortal(me, from, status.ArrivalReturn, Cursor.Position, NowMs(), sourceYield))
-                                EndClickedPortalRetry(sameHold && portalClickAttempts > 1);
+                            if (!safeTravel || inTown || !UseAimedLevelPortals || !sameHold ||
+                                !TryRearmClickedPortal(me, from, status.ArrivalReturn, NowMs(), sourceYield))
+                                ClearPortalCommitment();
                         }
                         portalCommittedFromClick = false;
                     }
                 }
             }
+            bool safePortalProbe = safeTravel && !inTown && UseAimedLevelPortals && !status.Consumed;
+            if (deferredPortalProbe != null || (ownerBusy && travelCursor?.Aim.Action == TravelAction.Portal))
+            {
+                int probeNow = NowMs();
+                safePortalProbe &= !KeyboardHookWorker.IsInputDown((int)Keys.LButton);
+                if (deferredPortalProbe != null && (!safePortalProbe
+                    || !CanResumePortalProbe(deferredPortalProbe, me, snap, status, client, probeNow)))
+                {
+                    if (safePortalProbe && status.Press == deferredPortalProbe.Press && snap.World == deferredPortalProbe.World
+                        && snap.Area == deferredPortalProbe.Area)
+                        RememberFailedTravelHover(deferredPortalProbe, 0);
+                    deferredPortalProbe = null;
+                }
+                if (safePortalProbe && ownerBusy && !status.Busy
+                    && CanResumePortalProbe(travelCursor, me, snap, status, client, probeNow))
+                {
+                    hook.SetTravelCommand(status.Press, true, null);
+                    status = hook.ReadTravel();
+                    if (!status.Busy && status.Issued != travelCursor.Id && status.Press == travelCursor.Press)
+                    {
+                        deferredPortalProbe = travelCursor;
+                        TravelLog("portal-probe-yield press=" + status.Press + " actor=" + travelCursor.Aim.Actor.AcdId
+                            + " probe=" + travelCursor.Probe);
+                        FinishTravelCursor(true);
+                    }
+                    return;
+                }
+                if (ownerBusy && deferredPortalProbe != null)
+                {
+                    hook.SetTravelCommand(status.Press, true, null);
+                    return;
+                }
+            }
             bool active = available && status.Press != 0 && !status.Consumed;
             if (!active)
             {
-                portalStageIntentAt = int.MinValue;
+                if (!safeTravel || inTown || !UseAimedLevelPortals || status.Press == 0)
+                    ClearPortalCommitment();
                 if (inTown)
                 {
                     planBlocked = false;
@@ -3170,17 +3739,17 @@ namespace Turbo.Plugins.User
             {
                 if (status.Busy) return;
                 FinishTravelCursor(true);
+                deferredPortalProbe = null;
                 watchedFrom = blockedFrom = mapWallFrom = lastPlanFrom = null;
                 recoveryWallBlock = false;
                 triedDoor = failedDoor = failedPortal = struckDoor = retriedDoor = punchDoor = 0;
-                landingPortal = committedPortal = portalDashUsed = portalWalkUsed = portalClickedActor = guidedApproachPortal = 0;
+                landingPortal = committedPortal = portalClickedActor = 0;
+                portalRoute = null;
                 portalClickAttempts = 0;
-                portalArrivalClickAt = int.MinValue;
-                stalledPortal = 0;
                 portalMotionOrigin = SampleTravelPosition(null);
                 portalMotionAt = int.MinValue;
-                portalIntentAt = portalStageIntentAt = portalActorScanAt = portalHintScanAt = portalApproachScanAt = int.MinValue;
-                portalRetryPending = portalRetryNoMovement = false;
+                portalSeenAt = portalActorScanAt = portalHintScanAt = portalApproachScanAt = int.MinValue;
+                portalRetryPending = portalRetryStalled = false;
                 portalCommittedFromClick = false;
                 haveWallPointer = wallAimSteady = false;
                 doorPunches = 0;
@@ -3225,14 +3794,9 @@ namespace Turbo.Plugins.User
             previousWallPointer = raw;
             haveWallPointer = true;
             var pointerMode = GetTravelPointerMode(raw, client, snap.InputCode);
-            if (pointerMode == TravelPointerMode.Blocked && (!UseAimedLevelPortals || !client.Contains(raw)))
+            if (pointerMode == TravelPointerMode.Blocked && !UseAimedLevelPortals)
             {
-                if (portalArrivalClickAt != int.MinValue) EndClickedPortalRetry(true);
-                if (portalStageIntentAt != int.MinValue)
-                {
-                    committedPortal = 0;
-                    portalStageIntentAt = int.MinValue;
-                }
+                ClearPortalCommitment();
                 ReportTravelWait(status.Press, "raw-pointer-blocked");
                 hook.SetTravelCommand(status.Press, true, null);
                 return;
@@ -3249,25 +3813,37 @@ namespace Turbo.Plugins.User
                 lastPlanFrom = null;
             }
 
+            if (travelLandingPending && landingPortal != 0 && !status.GeometryReady)
+            {
+                var portal = FindPendingPortalStage(me, from, status.ArrivalReturn, NowMs());
+                if (portal != null && portalRoute?.Actor == portal.AcdId && TryTravelMap(snap.GameTick, snap.World))
+                    WarmPortalRoute(portal, from, portalRoute);
+                hook.SetTravelCommand(status.Press, true, null);
+                ReportTravelWait(status.Press, "portal-await-landing");
+                return;
+            }
             if (travelLandingPending && status.GeometryReady)
             {
                 var current = SampleTravelPosition(from);
                 bool arrived = TravelArrived(lastTravelOrigin, lastTravelLanding, current);
-                if (!arrived)
+                if (landingPortal != 0)
+                    FinishPortalApproach(landingPortal, lastTravelLanding, arrived);
+                else if (!arrived)
                 {
                     if (lastTravelDoor != 0) MarkTravelDoorFailed(lastTravelDoor, current, raw);
                     else if (current.DistanceTo(lastTravelOrigin) <= 3f)
                     {
-                        if (landingPortal == 0 && NearPointer(raw, failedSteerAim, 18))
+                        if (NearPointer(raw, failedSteerAim, 18))
                             failedSteerFrom = from.Offset(0, 0, 0);
                     }
                 }
                 TravelLog("landing press=" + status.Press + " arrived=" + arrived + " door=" + lastTravelDoor
                     + " origin=" + lastTravelOrigin + " current=" + current + " expected=" + lastTravelLanding);
                 travelLandingPending = false;
+                landingPortal = 0;
                 lastPlanFrom = null;
             }
-            if (TravelWalkOwnsMovement(me, from, raw, client, NowMs(), out IActor approachedDoor))
+            if (TravelWalkOwnsMovement(me, from, raw, client, NowMs(), snap, status, out IActor approachedDoor))
             {
                 ReportTravelWait(status.Press, walkingAim.PortalApproach ? "portal-walk-approach" : "door-walk");
                 hook.SetTravelCommand(status.Press, true, null);
@@ -3330,7 +3906,7 @@ namespace Turbo.Plugins.User
             bool existingDoorHover = doorInteraction && SameActor(aim.Actor, Hud.Game.SelectedActor)
                 && Hud.Game.SelectedMonster2 == null && Hud.Inventory.HoveredItem == null && SafeTravelPointer(raw, client);
             bool portalProbe = aim.Action == TravelAction.Portal;
-            bool keepPortalPause = planBlocked && (portalProbe || aim.PortalApproach);
+            bool keepPortalPause = planBlocked && (portalProbe || aim.PortalApproach || aim.PortalOwned);
             if (aim.Action == TravelAction.Dash && aim.Actor == null && !wallAimSteady)
             {
                 hook.SetTravelCommand(status.Press, planBlocked, null);
@@ -3355,32 +3931,29 @@ namespace Turbo.Plugins.User
             var staged = ProjectTravel(pos, client);
             var aimedPortal = aim.Action == TravelAction.Portal ? aim.Actor as IPortal : null;
             if (aim.PortalHints != null) staged = aim.PortalHints[0];
-            bool retryPortal = aimedPortal != null && portalRetryPending && portalClickedActor == aimedPortal.AcdId;
-            int probeStart = aimedPortal != null && failedPortal == aimedPortal.AcdId
-                ? PortalProbeIndex(aimedPortal, failedPortalProbe, 0)
-                : retryPortal && !aim.PortalArrivalClick ? PortalBaseProbeCount(aimedPortal) : 0;
-            bool existingPortalHover = aimedPortal != null && (!retryPortal || aim.PortalArrivalClick) && SafeTravelPointer(raw, client)
-                && PortalPointerMatchesHud(raw, client) && CurrentPortalHover(aimedPortal);
+            var resumeProbe = aimedPortal != null && SameActor(aimedPortal, deferredPortalProbe?.Aim.Actor)
+                ? deferredPortalProbe : null;
+            bool existingPortalHover = ExactPortalHoverAt(aimedPortal, raw, client);
+            int probeStart = resumeProbe != null
+                ? PortalProbeIndex(aimedPortal, resumeProbe.PortalProbeStart, resumeProbe.Probe)
+                : aimedPortal != null && failedPortal == aimedPortal.AcdId
+                    ? PortalProbeIndex(aimedPortal, failedPortalProbe, 0)
+                    : aimedPortal != null && portalRetryPending && portalClickedActor == aimedPortal.AcdId
+                        ? PortalProbeCount(aimedPortal) - 1 : 0;
             if (aimedPortal != null)
             {
                 staged = existingPortalHover ? raw : PortalProbe(aimedPortal, client, probeStart);
                 int count = PortalProbeCount(aimedPortal);
-                while ((!SafeTravelPointer(staged, client) || (retryPortal && !existingPortalHover && staged == portalClickPointer))
-                    && ++probe < count)
+                while (!SafeTravelPointer(staged, client) && ++probe < count)
                     staged = PortalProbe(aimedPortal, client, PortalProbeIndex(aimedPortal, probeStart, probe));
                 if (probe >= count)
                 {
-                    // The previous confirmed point is still a valid last resort on a thin portal.
-                    if (!retryPortal || !SafeTravelPointer(portalClickPointer, client))
-                    {
-                        SchedulePortalRetry(aimedPortal.AcdId, raw, SampleTravelPosition(from),
-                            PortalProbeIndex(aimedPortal, probeStart, 1), PortalProbeRetryMs, now);
-                        hook.SetTravelCommand(status.Press, true, null);
-                        ReportTravelWait(status.Press, "portal-stage-no-safe-probe");
-                        return;
-                    }
-                    probe = 0;
-                    staged = portalClickPointer;
+                    SchedulePortalRetry(aimedPortal.AcdId, SampleTravelPosition(from),
+                        PortalProbeIndex(aimedPortal, probeStart, 1), PortalProbeRetryMs, now);
+                    deferredPortalProbe = null;
+                    hook.SetTravelCommand(status.Press, true, null);
+                    ReportTravelWait(status.Press, "portal-stage-no-safe-probe");
+                    return;
                 }
             }
             else if (doorInteraction || aim.DoorStrike)
@@ -3394,7 +3967,7 @@ namespace Turbo.Plugins.User
             Point currentPointer = Cursor.Position;
             bool safeStaged = client.Contains(staged) && SafeTravelPointer(staged, client);
             bool matchingClient = safeStaged && KeyboardHookWorker.ClientMatches(window, client);
-            if (!safeStaged || !matchingClient || !TravelStagePointerReady(raw, currentPointer, client, portalProbe, aim.PortalProximity))
+            if (!safeStaged || !matchingClient || !TravelStagePointerReady(raw, currentPointer, client, portalProbe, aim.PortalOwned))
             {
                 hook.SetTravelCommand(status.Press, keepPortalPause || (planBlocked && currentPointer == raw), null);
                 ReportTravelWait(status.Press, !keepPortalPause ? "viewport-or-pointer-moved" :
@@ -3415,7 +3988,7 @@ namespace Turbo.Plugins.User
             hook.SetTravelCommand(status.Press, true, null);
             status = hook.ReadTravel();
             currentPointer = Cursor.Position;
-            bool pointerReady = TravelStagePointerReady(raw, currentPointer, client, portalProbe, aim.PortalProximity);
+            bool pointerReady = TravelStagePointerReady(raw, currentPointer, client, portalProbe, aim.PortalOwned);
             if (status.Press != travelPress || status.DashDown || status.Busy || !pointerReady
                 || (portalProbe && KeyboardHookWorker.IsInputDown((int)Keys.LButton)))
             {
@@ -3423,23 +3996,47 @@ namespace Turbo.Plugins.User
                 if (!pointerReady) hook.SetTravelCommand(status.Press, keepPortalPause, null);
                 return;
             }
+            if (resumeProbe != null && !PortalProbeWithinTime(NowMs(), resumeProbe.Started))
+            {
+                if (releaseTravelCursor != null) releaseTravelCursor(TravelOwner, TravelClaim, ClaimCursor);
+                RememberFailedTravelHover(resumeProbe, 0);
+                deferredPortalProbe = null;
+                hook.SetTravelCommand(status.Press, true, null);
+                return;
+            }
             // A borrowed point must earn a fresh hover when the user moved during staging.
             existingPortalHover &= currentPointer == raw;
             bool existingActionHover = existingPortalHover || existingDoorHover;
             if (aim.Action == TravelAction.Punch || aim.DoorStrike) doorHealthBefore = aim.Actor.Hitpoints;
+            if (aim.PortalDirect && portalRoute?.Actor == aim.Actor.AcdId) portalRoute.DirectTried = true;
             travelCursor = new CursorLease
             {
                 Aim = aim, Client = client, Window = window, Original = currentPointer, Staged = staged, Press = status.Press,
                 Origin = SampleTravelPosition(from), Goal = SampleTravelPosition(pos), CursorMovedByUs = staged != currentPointer,
                 Tick = existingActionHover ? unchecked(snap.GameTick - 1) : snap.GameTick,
                 PortalAnchor = aimedPortal == null ? Point.Empty : ProjectTravel(pos, client),
-                PortalScanOrigin = currentPointer,
                 MissedPortalProbes = portalProbe ? new HashSet<Point>() : null,
-                Started = now, PortalAimAt = now, Id = ++travelId, World = snap.World, Area = area, Probe = probe, PortalProbeStart = probeStart
+                Started = resumeProbe?.Started ?? now, Id = ++travelId,
+                World = snap.World, Area = area, Probe = probe, PortalProbeStart = probeStart
             };
-            if (aimedPortal != null || (aim.PortalApproach && aim.PortalProximity) || doorInteraction)
-                hook.BeginPortalMouseHold(status.Press, travelCursor.Id, window, staged,
-                    unchecked(now + (aimedPortal != null ? PortalProbeMs : doorInteraction ? DoorHoverMs : 160)));
+            if (aimedPortal != null || aim.PortalApproach || doorInteraction)
+            {
+                bool mouseHeld = hook.BeginPortalMouseHold(status.Press, travelCursor.Id, window, staged,
+                    unchecked(travelCursor.Started + (aimedPortal != null ? PortalProbeMs : doorInteraction ? DoorHoverMs : 160)));
+                if (!mouseHeld && (aimedPortal != null || aim.PortalApproach || aim.PortalOwned))
+                {
+                    FinishTravelCursor(false);
+                    hook.SetTravelCommand(status.Press, true, null);
+                    ReportTravelWait(status.Press, "portal-mouse-await-owner");
+                    return;
+                }
+            }
+            if (resumeProbe != null)
+            {
+                deferredPortalProbe = null;
+                TravelLog("portal-probe-resumed press=" + status.Press + " actor=" + aimedPortal.AcdId
+                    + " probe=" + PortalProbeIndex(aimedPortal, probeStart, probe) + " existingHover=" + existingPortalHover);
+            }
             if (staged != currentPointer)
             {
                 Cursor.Position = staged;
@@ -3452,9 +4049,72 @@ namespace Turbo.Plugins.User
             TravelLog("stage press=" + status.Press + " action=" + aim.Action + " spirit=" + snap.SpiritX100 / 100f
                 + " charges=" + snap.Charges + " actor=" + (aim.Actor == null ? 0 : aim.Actor.AcdId)
                 + " origin=" + from.ToStringCompact() + " goal=" + pos.ToStringCompact() + " raw=" + currentPointer + " staged=" + staged
+                + (aim.PortalApproach ? " route-clearance=" + aim.PortalClearance + " escape=" + aim.PortalEscape
+                    + " directUnknown=" + aim.PortalDirect : string.Empty)
                 + (aimedPortal == null ? string.Empty : " attempt=" + (aimedPortal.AcdId == portalClickedActor ? portalClickAttempts + 1 : 1)
                     + " probe=" + PortalProbeIndex(aimedPortal, probeStart, probe) + " existingHover=" + existingPortalHover));
             if (existingActionHover) AdvanceTravelCursor(me, snap, status, travelCursor);
+        }
+
+        [Conditional("MONKDASH_TRAVEL_DIAGNOSTIC")]
+        private void ReportUnfundedPortalScan(TravelStatus status, Snapshot snap, IWorldCoordinate from,
+            Point raw, TravelPointerMode mode, int now)
+        {
+#if MONKDASH_TRAVEL_DIAGNOSTIC
+            if (unchecked(now - portalScanReportAt) < 350) return;
+            portalScanReportAt = now;
+            TravelLog("portal-scan press=" + status.Press + " heldMs=" + status.HeldMs
+                + " charges=" + snap.Charges + " spirit=" + (snap.SpiritX100 / 100f).ToString("F2")
+                + " from=" + SampleTravelPosition(from) + " cursor=" + raw + " pointerMode=" + mode
+                + " geometryReady=" + status.GeometryReady + " clickReady=" + status.PortalClickReady);
+#endif
+        }
+
+        [Conditional("MONKDASH_TRAVEL_DIAGNOSTIC")]
+        private void ReportPortalSnapshot(IPortal portal, IWorldCoordinate from, Point raw, Rectangle client,
+            TravelPointerMode pointerMode, TravelStatus status, Snapshot snap, int now)
+        {
+#if MONKDASH_TRAVEL_DIAGNOSTIC
+            if (portalSnapshotActor == portal.AcdId && unchecked(now - portalSnapshotAt) < 200) return;
+            portalSnapshotActor = portal.AcdId;
+            portalSnapshotAt = now;
+            var center = portal.FloorCoordinate;
+            TravelLog("portal-snapshot press=" + status.Press + " actor=" + portal.AcdId + " from=" + SampleTravelPosition(from)
+                + " goal=" + SampleTravelPosition(center) + " xy=" + from.XYDistanceTo(center).ToString("F2")
+                + " dz=" + from.ZDiffTo(center).ToString("F2") + " cursor=" + raw + " pointerMode=" + pointerMode
+                + " model=" + PortalModelPoint(portal, client) + " floor=" + ProjectTravel(center, client)
+                + " collision=" + (ValidTravelPoint(portal.CollisionCoordinate) ? ProjectTravel(portal.CollisionCoordinate, client).ToString() : "unknown")
+                + " hover=" + Hud.Game.SelectedActor?.AcdId + " item=" + (Hud.Inventory.HoveredItem != null)
+                + " phase=" + portalRoute?.Phase + " attempts=" + portalClickAttempts + " stalled=" + portalRetryStalled + " probeFailure=" + (failedPortal == portal.AcdId)
+                + " heldMs=" + status.HeldMs + " charges=" + snap.Charges + " spirit=" + (snap.SpiritX100 / 100f).ToString("F2")
+                + " funded=" + status.Funded + " budgeted=" + status.DashBudgeted
+                + " geometryReady=" + status.GeometryReady + " clickReady=" + status.PortalClickReady
+                + " directTried=" + portalRoute?.DirectTried
+                + " dashDown=" + status.DashDown + " busy=" + status.Busy + " escapes=" + portalRoute?.EscapeVisited.Count);
+#endif
+        }
+
+        [Conditional("MONKDASH_TRAVEL_DIAGNOSTIC")]
+        private void ReportPortalRoute(IPortal portal, IWorldCoordinate from, IWorldCoordinate goal,
+            Dictionary<string, object> result, string phase)
+        {
+#if MONKDASH_TRAVEL_DIAGNOSTIC
+            int now = NowMs();
+            if (phase == "access-blocked")
+            {
+                if (unchecked(now - portalAccessReportAt) < 200) return;
+                portalAccessReportAt = now;
+            }
+            if (portalRouteReportActor == portal.AcdId && unchecked(now - portalRouteReportAt) < 100
+                && (portalRouteReportPhase == phase || phase.EndsWith("Pending", StringComparison.Ordinal))) return;
+            portalRouteReportPhase = phase;
+            portalRouteReportActor = portal.AcdId;
+            portalRouteReportAt = now;
+            TravelLog("portal-route actor=" + portal.AcdId + " phase=" + phase + " reason=" + TravelValue(result, "reason")
+                + " from=" + SampleTravelPosition(from) + " goal=" + SampleTravelPosition(goal)
+                + " waypoint=" + SampleTravelPosition(TravelWaypoint(result)) + " door=" + TravelValue(result, "doorAcd")
+                + " candidate=" + portalRoute.Candidate + " hops=" + portalRoute.Hops + " rejected=" + portalRoute.Rejected.Count);
+#endif
         }
 
         [Conditional("MONKDASH_TRAVEL_DIAGNOSTIC")]
@@ -3493,7 +4153,10 @@ namespace Turbo.Plugins.User
             if (portalCandidateReasons.TryGetValue(actor, out var previous) ? previous == reason : portalCandidateReasons.Count >= 16)
                 return;
             portalCandidateReasons[actor] = reason;
-            TravelLog("portal-candidate press=" + press + " actor=" + actor + " rejected=" + reason + " raw=" + pointer);
+            TravelLog("portal-candidate press=" + press + " actor=" + actor + " rejected=" + reason + " raw=" + pointer
+                + (portal == null ? string.Empty : " from=" + SampleTravelPosition(Hud.Game.Me?.FloorCoordinate)
+                    + " goal=" + SampleTravelPosition(portal.FloorCoordinate) + " xy=" + SampleTravelPosition(Hud.Game.Me?.FloorCoordinate)
+                        .DistanceTo(SampleTravelPosition(portal.FloorCoordinate)).ToString("F2")));
 #endif
         }
 
@@ -3549,7 +4212,7 @@ namespace Turbo.Plugins.User
 
             private readonly Func<Snapshot> getSnapshot;
             private readonly Func<bool> armed;
-            private const float HeldSpiritMargin = 0.5f, ShenlongDrainStep = 13f;
+            private const float HeldSpiritMargin = 0.5f, RecoverySpiritMargin = 0.15f;
             // One cast can cross the cutoff before HUD reports it. Budget two more queued casts.
             // 공력 기준을 넘긴 시전과, 이미 대기 중일 수 있는 추가 두 번의 비용을 남깁니다.
             private const int NativeHoldCastBudget = 3, SlowHoldSampleMs = 40;
@@ -3616,9 +4279,12 @@ namespace Turbo.Plugins.User
             private sealed class PortalCarry
             {
                 public int Press, InputCode, Started, FromCharges, ProgressAt;
+                public int IdleSince = int.MinValue, ArrivalTick, ArrivalSamples;
+                public uint ArrivalWorld;
                 public PortalLocation Source, Destination;
                 public bool Released, ReserveLocked, Draining, Walking, Moved;
-                public TravelPosition Position, Goal;
+                public TravelPosition Position, Goal, IdlePosition;
+                public double BestDistance = double.PositiveInfinity;
             }
 
             private PortalCarry portalCarry;
@@ -3630,7 +4296,39 @@ namespace Turbo.Plugins.User
                 return arrivalDrainUntil != int.MinValue && unchecked(arrivalDrainUntil - now) > 0;
             }
 
-            public bool UpdatePortalCarry(Snapshot snap, bool safe, bool enabled, out PortalSourceYield sourceYield)
+            private static int PortalCarryRetryMs(PortalCarry carry, Snapshot snap, bool near)
+            {
+                if (near) return carry.Moved ? PortalArrivalSettleMs : PortalClickStartMs;
+                bool stationary = carry.Moved && snap.DashAnimation == 0 && carry.IdleSince != int.MinValue
+                    && unchecked(snap.Tick - carry.IdleSince) >= PortalStationaryMs
+                    && snap.TravelLocation.Known && carry.Goal.Known
+                    && snap.TravelLocation.DistanceTo(carry.Goal) > 10f;
+                return stationary ? PortalStationaryMs : carry.Moved ? PortalClickProgressMs
+                    : carry.Walking ? PortalWalkStartMs : PortalClickStartMs;
+            }
+
+            private static bool ConfirmPortalWorld(PortalCarry carry, Snapshot snap)
+            {
+                if (snap.World == 0 || snap.World == carry.Source.World || !snap.TravelLocation.Known || snap.DashAnimation != 0)
+                {
+                    carry.ArrivalSamples = 0;
+                    return false;
+                }
+                if (carry.ArrivalWorld != snap.World || carry.ArrivalSamples == 0)
+                {
+                    carry.ArrivalWorld = snap.World;
+                    carry.ArrivalTick = snap.GameTick;
+                    carry.ArrivalSamples = 1;
+                }
+                else if (unchecked(snap.GameTick - carry.ArrivalTick) > 0)
+                {
+                    carry.ArrivalTick = snap.GameTick;
+                    carry.ArrivalSamples++;
+                }
+                return carry.ArrivalSamples >= 2;
+            }
+
+            public bool UpdatePortalCarry(Snapshot snap, bool safe, bool enabled, bool dashReady, out PortalSourceYield sourceYield)
             {
                 sourceYield = PortalSourceYield.None;
                 lock (sync)
@@ -3648,10 +4346,12 @@ namespace Turbo.Plugins.User
                     bool fresh = IsFreshNativeHoldSnapshot(snap, now);
                     bool expired = unchecked(now - carry.Started) >= (carry.Walking ? PortalWalkCarryMs : PortalCarryMs);
                     int noProgressMs = unchecked(now - carry.ProgressAt);
-                    bool reachedPortal = carry.Walking && carry.Moved
-                        && TravelPositionNear(snap.TravelLocation, carry.Goal, PortalReclickRange, 4f);
-                    int retryMs = reachedPortal ? PortalArrivalSettleMs : carry.Moved ? PortalClickProgressMs
-                        : carry.Walking ? PortalWalkStartMs : PortalClickStartMs;
+                    bool reachedPortal = PortalPositionNear(snap.TravelLocation, carry.Goal, PortalReclickRange);
+                    int retryMs = PortalCarryRetryMs(carry, snap, reachedPortal);
+                    double distance = snap.TravelLocation.Known && carry.Goal.Known
+                        ? snap.TravelLocation.DistanceTo(carry.Goal) : double.NaN;
+                    bool overshot = sameSource && snap.DashAnimation == 0 && carry.BestDistance <= PortalClickRange
+                        && distance > PortalEngageRange && distance - carry.BestDistance >= 40f;
                     bool stalled = carry.ProgressAt != 0 && noProgressMs >= retryMs;
                     if (!samePress)
                     {
@@ -3681,8 +4381,12 @@ namespace Turbo.Plugins.User
                         TravelWorkerLog("portal-carry state=expired-unsafe press=" + pressSequence);
                         return true;
                     }
-                    bool arrived = ArrivedAtPortalDestination(carry.Source, carry.Destination, current);
-                    if (enabled && !arrived && !expired && !(sameSource && stalled)) return false;
+                    bool arrived = ArrivedAtPortalDestination(carry.Source, carry.Destination, current)
+                        || ConfirmPortalWorld(carry, snap);
+                    bool upgrade = sameSource && enabled && carry.Walking && dashReady && !reachedPortal
+                        && snap.DashAnimation == 0 && unchecked(now - carry.Started) >= RecoveryObservationMs
+                        && CanBudgetTravelDash(snap, now);
+                    if (enabled && !arrived && !expired && !(sameSource && (stalled || overshot || upgrade))) return false;
 
                     portalCarry = null;
                     ResumeAfterPortal(snap, carry, now);
@@ -3691,15 +4395,18 @@ namespace Turbo.Plugins.User
                     travelPause = true;
                     if (sameSource && enabled)
                     {
-                        if (carry.Walking && stalled)
-                            sourceYield = reachedPortal ? PortalSourceYield.InClickRange
-                                : !carry.Moved ? PortalSourceYield.NoMovement : PortalSourceYield.None;
+                        if (upgrade) sourceYield = PortalSourceYield.DashAvailable;
+                        else if (stalled || overshot)
+                            sourceYield = reachedPortal ? PortalSourceYield.InClickRange : PortalSourceYield.StalledOutsideRange;
                         TravelWorkerLog("portal-result state=source-yield press=" + pressSequence
-                            + " moved=" + carry.Moved + " reachedPortal=" + reachedPortal + " noProgressMs=" + noProgressMs);
+                            + " moved=" + carry.Moved + " reachedPortal=" + reachedPortal + " noProgressMs=" + noProgressMs
+                            + " retryMs=" + retryMs + " dashUpgrade=" + upgrade
+                            + " overshot=" + overshot + " xy=" + distance.ToString("F2"));
                     }
                     else
                         TravelWorkerLog("portal-carry state=" + (arrived ? "resumed" : "returned-to-travel")
-                            + " press=" + pressSequence + " floor=" + snap.PortalArea + " reserve=" + travelReserveLocked);
+                            + " press=" + pressSequence + " floor=" + snap.PortalArea + " reserve=" + travelReserveLocked
+                            + " worldConfirmed=" + (carry.ArrivalSamples >= 2));
                     signal.Set();
                     return true;
                 }
@@ -3893,7 +4600,7 @@ namespace Turbo.Plugins.User
             {
                 return IsFreshNativeHoldSnapshot(snap, now) && (snap.Channeling ||
                     (snap.Charges > 0 && snap.SpiritCost > 0 && !float.IsInfinity(snap.SpiritCost)
-                        && snap.SpiritX100 / 100f >= RecoverySpiritFloor(snap, now)));
+                        && snap.SpiritX100 / 100f >= RecoverySpiritFloor(snap)));
             }
 
             private bool CanFundTravel(Snapshot snap, int now)
@@ -3955,7 +4662,7 @@ namespace Turbo.Plugins.User
                             && TravelNativeInputReady(snap, now))) ||
                         snap.World != command.World || snap.Area != command.Area ||
                         ((command.Action == TravelAction.Portal || command.Action == TravelAction.Open
-                            || command.Action == TravelAction.Punch)
+                            || command.Action == TravelAction.Punch || command.PortalDirect)
                             && command.HoverGameTick != snap.GameTick) ||
                         unchecked(now - command.Tick) > NativeHoldSnapshotMaxAgeMs ||
                         !armed() || !IsDiabloForeground() || DashModifiersHeld() || Cursor.Position != command.Cursor
@@ -3977,7 +4684,9 @@ namespace Turbo.Plugins.User
                             Press = pressSequence, InputCode = snap.InputCode, Started = now,
                             Source = new PortalLocation(snap.World, snap.PortalArea), Destination = command.PortalDestination,
                             FromCharges = snap.Charges, Walking = command.PortalWalk,
-                            ProgressAt = now, Position = snap.TravelLocation, Goal = command.PortalGoal,
+                            ProgressAt = now, Position = snap.TravelLocation, IdlePosition = snap.TravelLocation, Goal = command.PortalGoal,
+                            BestDistance = snap.TravelLocation.Known && command.PortalGoal.Known
+                                ? snap.TravelLocation.DistanceTo(command.PortalGoal) : double.PositiveInfinity,
                             ReserveLocked = travelReserveLocked, Draining = snap.HasShenlong && (snap.SpiritDraining || PortalDrainGuard(now))
                         };
                     }
@@ -4144,10 +4853,23 @@ namespace Turbo.Plugins.User
                         portalCarry.ReserveLocked |= travelReserveLocked || snap.Charges < portalCarry.FromCharges;
                         portalCarry.Draining |= snap.SpiritDraining;
                         var current = snap.TravelLocation;
+                        if (!current.Known || snap.DashAnimation != 0
+                            || !TravelPositionNear(current, portalCarry.IdlePosition, 0.35f, 0.35f)
+                            || snap.SampleGapMs > NativeHoldSnapshotMaxAgeMs)
+                        {
+                            portalCarry.IdleSince = int.MinValue;
+                            portalCarry.IdlePosition = current;
+                        }
+                        else if (portalCarry.IdleSince == int.MinValue) portalCarry.IdleSince = snap.Tick;
+                        if (current.Known && portalCarry.Goal.Known)
+                            portalCarry.BestDistance = Math.Min(portalCarry.BestDistance, current.DistanceTo(portalCarry.Goal));
                         if (current.Known && !TravelPositionNear(current, portalCarry.Position, 0.8f, 0.75f))
                         {
+                            // Only movement toward the portal extends the retry wait.
+                            if (portalCarry.Position.Known && portalCarry.Goal.Known
+                                && current.DistanceTo(portalCarry.Goal) < portalCarry.Position.DistanceTo(portalCarry.Goal))
+                                portalCarry.ProgressAt = snap.Tick;
                             portalCarry.Position = current;
-                            portalCarry.ProgressAt = snap.Tick;
                             portalCarry.Moved = true;
                         }
                     }
@@ -4160,7 +4882,10 @@ namespace Turbo.Plugins.User
                                 + " elapsedMs=" + unchecked(snap.Tick - travelReleasedAt));
                     }
                     if (recoveryLowSpiritX100 >= 0 && unchecked(snap.Tick - recoveryReleaseAt) >= 0)
+                    {
+                        if (recoveryLowSpiritX100 == int.MaxValue) recoveryReleaseAt = snap.Tick;
                         recoveryLowSpiritX100 = Math.Min(recoveryLowSpiritX100, snap.SpiritX100);
+                    }
                     if (physicalHeld || manualTaps.Count != 0) signal.Set();
                 }
             }
@@ -4179,17 +4904,23 @@ namespace Turbo.Plugins.User
                 return NativeHoldCastBudget + (snap.FlyingDragon || snap.SampleGapMs >= SlowHoldSampleMs ? 1 : 0);
             }
 
+            private bool DrainRisk(Snapshot snap, int now)
+            {
+                return snap.HasShenlong && (!snap.RecoveryDrainCleared || snap.SpiritDraining || PortalDrainGuard(now));
+            }
+
             private float NativeHoldCutoff(Snapshot snap, int now)
             {
-                float drain = snap.HasShenlong && (snap.SpiritDraining || PortalDrainGuard(now)) ? ShenlongDrainStep : 0f;
+                float drain = DrainRisk(snap, now) ? ShenlongDrainStep : 0f;
+                // Allow one additional drain tick while queued casts settle.
+                if (snap.SpiritDraining) drain += ShenlongDrainStep;
                 return Math.Max(minimumHeldSpirit, HoldCastBudget(snap) * snap.SpiritCost + HeldSpiritMargin + drain);
             }
 
-            private float RecoverySpiritFloor(Snapshot snap, int now)
+            private static float RecoverySpiritFloor(Snapshot snap)
             {
-                float drain = snap.HasShenlong && (!snap.RecoveryDrainCleared || snap.SpiritDraining || PortalDrainGuard(now))
-                    ? ShenlongDrainStep : 0f;
-                return Math.Max(minimumHeldSpirit, snap.SpiritCost + HeldSpiritMargin + drain);
+                // Cover one drain tick during a recovery tap. Normal regeneration uses the live cost.
+                return snap.SpiritCost + RecoverySpiritMargin + (snap.SpiritDraining ? ShenlongDrainStep : 0f);
             }
 
             private string HoldBlockReason(Snapshot snap, int now)
@@ -4255,24 +4986,11 @@ namespace Turbo.Plugins.User
                                 BeginTravelRelease(releaseSnapshot);
                                 travelCommitted |= releaseSnapshot != null && unchecked(releaseSnapshot.Tick - pressAt) >= 90;
                                 travelCharges = releaseSnapshot == null ? hold.Charges : releaseSnapshot.Charges;
-                                if (hold.ReleaseReason == "spirit-cutoff" || hold.ReleaseReason == "charge-spent")
-                                {
-                                    travelReserveLocked = true;
-                                    travelResume = false;
-                                }
-                                else if (hold.ReleaseReason == "travel" && !travelReserveLocked)
-                                {
-                                    travelResume = true;
-                                    if (releaseSnapshot != null)
-                                        BeginRecovery(releaseSnapshot, nativeReleaseAt, needsGain: false);
-                                }
+                                if (hold.ReleaseReason != "travel") travelReserveLocked = true;
+                                travelResume = !travelReserveLocked;
+                                BeginRecovery(releaseSnapshot, nativeReleaseAt, needsGain: hold.ReleaseReason == "charge-spent");
                             }
                             TravelWorkerLog("dash-up reason=" + hold.ReleaseReason + " press=" + hold.Sequence);
-                            if ((hold.ReleaseReason == "spirit-cutoff" || hold.ReleaseReason == "charge-spent")
-                                && releaseSnapshot != null && physicalHeld && hold.Sequence == pressSequence)
-                            {
-                                BeginRecovery(releaseSnapshot, nativeReleaseAt, needsGain: false);
-                            }
                         }
                         if (physicalHeld || manualTaps.Count != 0) signal.Set();
                     }
@@ -4284,10 +5002,11 @@ namespace Turbo.Plugins.User
             private void BeginRecovery(Snapshot baseline, int releasedAt, bool needsGain)
             {
                 Snapshot latest = getSnapshot();
-                if (latest == null || latest.InputCode != baseline.InputCode || latest.World != baseline.World) return;
-                recoveryLowSpiritX100 = Math.Min(baseline.SpiritX100, latest.SpiritX100);
                 recoveryReleaseAt = releasedAt;
                 recoveryNeedsGain = needsGain;
+                // No matching release sample: anchor recovery on the next fresh HUD frame.
+                recoveryLowSpiritX100 = baseline == null || latest == null || latest.InputCode != baseline.InputCode
+                    || latest.World != baseline.World ? int.MaxValue : Math.Min(baseline.SpiritX100, latest.SpiritX100);
             }
 
             private bool CanStartNativeHold(Snapshot snap, int now)
@@ -4304,17 +5023,20 @@ namespace Turbo.Plugins.User
             private bool CanStartRecoveryTap(Snapshot snap, int now)
             {
                 if (RecoveryBlockAwaitingHud(snap, now) || (travelResume && !TravelNativeInputReady(snap, now)) ||
-                    !IsFreshNativeHoldSnapshot(snap, now) || snap.Channeling || snap.Charges <= 0
+                    !IsFreshNativeHoldSnapshot(snap, now) || snap.Channeling || snap.Charges <= 0 || snap.DashAnimation == 1
                     || float.IsNaN(snap.SpiritCost) || float.IsInfinity(snap.SpiritCost) || snap.SpiritCost <= 0)
                     return false;
                 if ((nativeReleaseAt != int.MinValue && unchecked(snap.Tick - nativeReleaseAt) < RecoveryObservationMs)
                     || (hasPulse && unchecked(snap.Tick - lastAt) < RecoveryObservationMs)) return false;
                 // Budget one funded tap after the last input settles, even with one native charge left.
                 // 충전이 하나 남아 있어도 이전 입력이 반영되고 공력이 충분하면 한 번 시전합니다.
-                return snap.SpiritX100 / 100f >= RecoverySpiritFloor(snap, now)
-                    && (!pressSent || (recoveryLowSpiritX100 >= 0
-                        && unchecked(snap.Tick - recoveryReleaseAt) >= RecoveryObservationMs
-                        && (!recoveryNeedsGain || snap.SpiritX100 - recoveryLowSpiritX100 >= 100)));
+                bool paid = travelRelease != null && travelRelease.RecoveryPaid(snap) && TravelNativeInputReady(snap, now);
+                // Retain the original gain guard unless the previous payment is confirmed.
+                int observation = recoveryNeedsGain && !paid ? TravelSettleMs : RecoveryObservationMs;
+                return snap.SpiritX100 / 100f >= RecoverySpiritFloor(snap)
+                    && (!pressSent || (recoveryLowSpiritX100 >= 0 && recoveryLowSpiritX100 != int.MaxValue
+                        && unchecked(snap.Tick - recoveryReleaseAt) >= observation
+                        && (!recoveryNeedsGain || paid || snap.SpiritX100 - recoveryLowSpiritX100 >= 100)));
             }
 
             private int NativeReleaseWaitMs(int now, int gap)
