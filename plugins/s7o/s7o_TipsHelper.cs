@@ -451,7 +451,14 @@ namespace Turbo.Plugins.s7o
         private readonly Dictionary<string, VisitedArea> _visitedAreas = new Dictionary<string, VisitedArea>();
         private readonly Dictionary<IUiElement, BountyAct> _actMapFallbackElements = new Dictionary<IUiElement, BountyAct>();
         private double _lastRiftPercent = -1.0d;
-        private bool _lastGreaterRiftState;
+        private delegate int PylonRunState(out bool completed);
+        private PylonRunState _readPylonRun;
+        private IPlugin _riftInfo;
+        private bool _checkedRiftInfo;
+        private int _pylonRun;
+        private double _lastPylonPercent;
+        private System.Drawing.RectangleF _pylonBar;
+        private readonly IFont[] _pylonCounterFonts = new IFont[41];
         private long _poolFirstSeenSequence;
         private readonly Dictionary<string, PoolArrowAlert> _activePoolArrows = new Dictionary<string, PoolArrowAlert>();
         private string _currentPoolAreaKey = string.Empty;
@@ -751,6 +758,7 @@ namespace Turbo.Plugins.s7o
 
             foreach (var font in Fonts(new[] { PylonProgressTextFont, PoolLabelFont, PoolReadyFont, PoolMissingFont, PoolOutlineFont, VisitedWaypointFont })) yield return font;
             foreach (var font in Fonts(_bipFonts)) yield return font;
+            foreach (var font in Fonts(_pylonCounterFonts)) yield return font;
 
             foreach (var brush in Brushes(PlayerFillBrushes)) yield return brush;
             foreach (var brush in Brushes(PlayerOutlineBrushes)) yield return brush;
@@ -927,7 +935,7 @@ private IFont[] CreatePopFonts(int r,int g,int b,float size,bool nativeShadow=fa
 
         private void ClearSessionTrackers()
         {
-            _pylonProgressMarks.Clear();
+            ResetPylonRun(0);
             _poolSpots.Clear();
             _consumedPoolSpots.Clear();
             _poolListOrder.Clear();
@@ -942,8 +950,7 @@ private IFont[] CreatePopFonts(int r,int g,int b,float size,bool nativeShadow=fa
             _currentPoolAreaSinceMs = 0;
             _poolListFrozenUntilMs = 0;
             _poolAreaVisitSequence = 0;
-            _lastRiftPercent = -1.0d;
-            _lastGreaterRiftState = false;
+
         }
 
         private void ClearItems()
@@ -5025,64 +5032,84 @@ private IFont[] CreatePopFonts(int r,int g,int b,float size,bool nativeShadow=fa
             foreach (var font in fonts) if (font != null) yield return font;
         }
 
-        private void UpdatePylonProgressMarkers()
+        private void ResetPylonRun(int run)
         {
-            if (!ShowPylonProgressMarkers)
-                return;
+            _pylonRun = run;
+            _pylonProgressMarks.Clear();
+            _pylonBar = System.Drawing.RectangleF.Empty;
+            _lastRiftPercent = -1;
+            _lastPylonPercent = 0;
+        }
 
-            bool inGr = IsInGreaterRift();
-            var percent = SafeRiftPercent();
-            if (!inGr || percent < 0.0d || percent > 100.5d || (!_lastGreaterRiftState && _pylonProgressMarks.Count > 0))
+        // Bind once so TipsHelper also loads in packs without the RiftInfo extension.
+        private bool SyncPylonRun(bool inGr, out bool completed)
+        {
+            if (!_checkedRiftInfo)
             {
-                _pylonProgressMarks.Clear();
-                _lastRiftPercent = percent;
-                _lastGreaterRiftState = inGr;
-                return;
+                _riftInfo = Hud.AllPlugins.FirstOrDefault(p => p is object && p.GetType().Name == "s7o_RiftInfo");
+                var method = _riftInfo?.GetType().GetMethod("GetPylonRunState");
+                if (method != null)
+                    _readPylonRun = (PylonRunState)Delegate.CreateDelegate(typeof(PylonRunState), _riftInfo, method, false);
+                _checkedRiftInfo = true;
             }
 
-            if (_lastGreaterRiftState && _lastRiftPercent > 10.0d && percent + 1.0d < _lastRiftPercent)
-                _pylonProgressMarks.Clear();
+            completed = false;
+            int run = _readPylonRun != null && _riftInfo.Enabled
+                ? _readPylonRun(out completed) : (inGr ? -1 : 0);
+            if (run != _pylonRun) ResetPylonRun(run);
+            return run != 0;
+        }
 
-            _lastGreaterRiftState = inGr;
-            _lastRiftPercent = percent;
+        private void UpdatePylonProgressMarkers()
+        {
+            if (!ShowPylonProgressMarkers) return;
+            bool inGr = !Hud.Game.IsInTown && IsInGreaterRift();
+            if (!SyncPylonRun(inGr, out bool completed) || completed || (!inGr && !Hud.Game.IsInTown)) return;
+
+            var bar = Hud.Render.GreaterRiftBarUiElement;
+            if (bar != null && bar.Visible && bar.Rectangle.Width > 0 && bar.Rectangle.Height > 0)
+                _pylonBar = bar.Rectangle;
+
+            double percent = SafeRiftPercent();
+            if (!(percent >= 0 && percent <= 100.5)) return;
+            if (_pylonRun == -1 && _lastRiftPercent > 10 && percent + 1 < _lastRiftPercent)
+                ResetPylonRun(-1);
+            // Floor loads can temporarily report zero for a continuing run.
+            _lastRiftPercent = percent = Math.Max(_lastRiftPercent, Math.Min(100, percent));
             var now = Hud.Game.CurrentRealTimeMilliseconds;
 
-            bool sawMarkerPylon = false;
             try
             {
                 if (Hud.Game.Markers != null)
                 {
                     foreach (var marker in Hud.Game.Markers)
                     {
-                        if (marker == null || !marker.IsPylon || marker.IsUsed)
-                            continue;
-                        sawMarkerPylon = true;
+                        // A teammate may activate the pylon before our first marker sample.
+                        if (marker == null || !marker.IsPylon || (!inGr && marker.WorldId == Hud.Game.Me.WorldId)) continue;
                         ActorSnoEnum markerSno = marker.SnoActor != null ? marker.SnoActor.Sno : 0;
-                        AddPylonProgressMark(BuildPylonKey(marker.Id, marker.WorldId, marker.FloorCoordinate), percent, GetPylonShortName(marker), markerSno, marker.Name, marker.TextureSno, marker.TextureFrameIndex, now);
+                        AddPylonProgressMark(marker.FloorCoordinate == null ? BuildPylonKey(marker.Id, marker.WorldId, null)
+                            : BuildWorldKey("pylon", marker.WorldId, marker.FloorCoordinate), percent, GetPylonShortName(marker), markerSno, marker.Name, marker.TextureSno, marker.TextureFrameIndex, now);
                     }
                 }
             }
             catch { }
 
-            if (!sawMarkerPylon)
+            try
             {
-                try
+                if (inGr && Hud.Game.Shrines != null)
                 {
-                    if (Hud.Game.Shrines != null)
+                    foreach (var shrine in Hud.Game.Shrines)
                     {
-                        foreach (var shrine in Hud.Game.Shrines)
-                        {
-                            if (shrine == null || !shrine.IsPylon || shrine.IsDisabled || shrine.IsOperated)
-                                continue;
-                            ActorSnoEnum shrineSno = shrine.SnoActor != null ? shrine.SnoActor.Sno : 0;
-                            string shrineTypeName = string.Empty;
-                            try { shrineTypeName = shrine.Type.ToString(); } catch { }
-                            AddPylonProgressMark(BuildWorldKey("pylon", shrine.WorldId, shrine.FloorCoordinate), percent, GetPylonShortName(shrine), shrineSno, shrineTypeName, 0, 0, now);
-                        }
+                        if (shrine == null || !shrine.IsPylon || shrine.IsDisabled || shrine.IsOperated)
+                            continue;
+                        ActorSnoEnum shrineSno = shrine.SnoActor != null ? shrine.SnoActor.Sno : 0;
+                        string shrineTypeName = string.Empty;
+                        try { shrineTypeName = shrine.Type.ToString(); } catch { }
+                        AddPylonProgressMark(BuildWorldKey("pylon", shrine.WorldId, shrine.FloorCoordinate), percent, GetPylonShortName(shrine), shrineSno, shrineTypeName, 0, 0, now);
                     }
                 }
-                catch { }
             }
+            catch { }
 
             PurgePylonProgressMarks(now);
         }
@@ -5100,10 +5127,12 @@ private IFont[] CreatePopFonts(int r,int g,int b,float size,bool nativeShadow=fa
                 {
                     mark = new PylonProgressMark { Key = key, Percent = Clamp((float)percent, 0.0f, 100.0f), Label = label ?? "PYL" };
                     _pylonProgressMarks[key] = mark;
+                    _lastPylonPercent = percent;
                 }
             }
 
             mark.LastSeenMs = now;
+            if (mark.UsesBuffIcon) return;
 
             var buffIcon = GetPylonBuffIconTexture(actorSno, name);
             if (buffIcon != null)
@@ -5145,21 +5174,53 @@ private IFont[] CreatePopFonts(int r,int g,int b,float size,bool nativeShadow=fa
                 _pylonProgressMarks.Remove(key);
         }
 
+        private static int PylonColorStep(double progress)
+        {
+            return (int)Math.Min(40, Math.Max(0, progress * 2));
+        }
+
+        private IFont PylonCounterFont(int step)
+        {
+            if (_pylonCounterFonts[step] == null)
+            {
+                // Half-point steps through red, orange, yellow, lime and green.
+                int red = step <= 24 ? 255 : 255 - (step - 24) * 14;
+                int green = Math.Min(255, 39 + step * 9);
+                _pylonCounterFonts[step] = Hud.Render.CreateFont("tahoma", 8f, 255, red, green, 36,
+                    true, false, 255, 0, 0, 0, true);
+            }
+            return _pylonCounterFonts[step];
+        }
+
+        private static string PylonCounterText(double progress)
+        {
+            int percent = (int)Math.Floor(progress + 1e-8);
+            string label = percent >= 20 ? "Pylon/SEARCH" : "Pylon/Progress";
+            return label + ": " + percent + "%";
+        }
+
+        private void PaintPylonCounter()
+        {
+            var map = Hud.Render.MinimapUiElement;
+            if (map == null || !map.Visible || _lastRiftPercent < 0) return;
+            var rect = map.Rectangle;
+            double progress = Math.Max(0, _lastRiftPercent - _lastPylonPercent);
+            var font = PylonCounterFont(PylonColorStep(progress));
+            var layout = font.GetTextLayout(PylonCounterText(progress));
+            if (rect.Width >= layout.Metrics.Width + 8 && rect.Height >= layout.Metrics.Height + 8)
+                font.DrawText(layout, rect.Left + 4, rect.Bottom - layout.Metrics.Height - 4);
+        }
+
         private void PaintPylonProgressMarkers()
         {
-            if (!ShowPylonProgressMarkers || _pylonProgressMarks.Count == 0 || PylonProgressLineBrush == null)
-                return;
-            if (!IsInGreaterRift())
-                return;
+            if (!ShowPylonProgressMarkers) return;
+            bool inGr = !Hud.Game.IsInTown && IsInGreaterRift();
+            if (!SyncPylonRun(inGr, out bool completed) || (!completed && !inGr && !Hud.Game.IsInTown)) return;
+            if (!completed) PaintPylonCounter();
+            if (_pylonProgressMarks.Count == 0 || PylonProgressLineBrush == null) return;
 
-            IUiElement bar = null;
-            try { bar = Hud.Render.GreaterRiftBarUiElement; } catch { bar = null; }
-            if (bar == null || !bar.Visible)
-                return;
-
-            var r = bar.Rectangle;
-            if (r.Width <= 0 || r.Height <= 0)
-                return;
+            var r = _pylonBar;
+            if (r.Width <= 0 || r.Height <= 0) return;
 
             var iconSize = Math.Max(14.0f, PylonProgressIconSize);
             var gap = Math.Max(2.0f, PylonProgressIconGapPx);
