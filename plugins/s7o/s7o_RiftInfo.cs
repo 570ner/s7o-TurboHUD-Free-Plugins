@@ -97,8 +97,9 @@ namespace Turbo.Plugins.s7o
         // near the old bar's top instead of below the old bar, reducing the large gap.
         public float RiftSummaryTimerTopOffsetY { get; set; } = 2.0f;
 
-        // Display-only correction for FreeHUD tick/format rounding so elapsed matches the native timer.
-        public int RiftElapsedDisplayOffsetTicks { get; set; } = 59;
+        // Optional tick calibration. Tenths are rounded from the measured duration.
+        public int RiftElapsedDisplayOffsetTicks { get; set; } = 0;
+        public float NearbyRpOffsetY { get; set; } = 0f;
         public bool ShowStricken { get; set; } = true;
 
         // ── Nearby RP ────────────────────────────────────────────────────
@@ -861,6 +862,21 @@ namespace Turbo.Plugins.s7o
             PauseRiftUptime();
             if (ShowBuffUptime && _uptimeEligibleTicks == 0 && me.HasValidActor)
                 RefreshUptimeGear(tick,me);
+            // A party can reach or kill the Guardian while we repair in town.
+            if (Hud.Game.IsInTown && _riftSessionActive && !_riftSummaryActive)
+            {
+                if (_riftWaitingForFreshQuest || (questCreated > 0 &&
+                    (questCreated <= _previousRiftQuestCreated || (_riftQuestCreated > 0 && questCreated != _riftQuestCreated))))
+                    return;
+
+                _riftPeakProgress = Math.Max(_riftPeakProgress, progress);
+                if (IsGreaterRiftGuardianPhase(step, progress))
+                    StartBossTimerIfNeeded(tick, "guardian-phase");
+                if (reward && (_bossStartTick > 0 || _riftPeakProgress >= 99 ||
+                    (questCreated > 0 && questCreated == _riftQuestCreated)))
+                    FreezeCompletedRiftTimers(tick);
+                return;
+            }
             if (!_riftSummaryActive && _riftSessionActive
                 && (_bossStartTick > 0 || _riftPeakProgress >= 99)
                 && (reward || IsUrshiVisible()))
@@ -949,10 +965,20 @@ namespace Turbo.Plugins.s7o
             }
         }
 
+        private int _riftRunId;
+
+        // TipsHelper uses the same run boundaries as the timers, including town turn-in.
+        public int GetPylonRunState(out bool completed)
+        {
+            completed = _riftSummaryActive;
+            return _riftSessionActive ? _riftRunId : 0;
+        }
+
         private void EnsureGreaterRiftSession(int tick,int nativeStart,int questCreated)
         {
             if (!_riftSessionActive)
             {
+                _riftRunId = _riftRunId == int.MaxValue ? 1 : _riftRunId + 1;
                 _riftSessionActive = true;
                 _riftStartTick = nativeStart > 0 ? nativeStart : tick;
             }
@@ -1045,7 +1071,7 @@ namespace Turbo.Plugins.s7o
                 // outside the rift. Missing collections and ordinary portals are ambiguous.
                 closeCandidate = _riftSummaryActive
                     ? progressCleared || (nativeStart == 0 && !IsGreaterRiftBarVisible())
-                    : !inGR && nativeStart == 0 && progressCleared;
+                    : !inGR && nativeStart == 0 && progressCleared && !IsGreaterRiftBarVisible();
             }
 
             if (!closeCandidate)
@@ -1749,9 +1775,9 @@ namespace Turbo.Plugins.s7o
 
             bool inGR = !Hud.Game.IsInTown && (Hud.Game.Me.InGreaterRift || Hud.Game.SpecialArea == SpecialArea.GreaterRift);
             bool inNR = !inGR && Hud.Game.RiftPercentage > 0 && !Hud.Game.IsInTown;
-            bool showCompletedGrSummary = _riftSummaryActive && _riftStartTick > 0;
+            bool showTrackedGr = _riftSessionActive && _riftStartTick > 0 && (Hud.Game.IsInTown || _riftSummaryActive);
 
-            if (!inGR && !inNR && !showCompletedGrSummary)
+            if (!inGR && !inNR && !showTrackedGr)
             {
                 if (PylonPartyStatusDrawOnTopLayer && !PylonPartyStatusUseAfterClipTopLayer)
                     PaintPylonPartyFloorStatusLayer();
@@ -1761,7 +1787,7 @@ namespace Turbo.Plugins.s7o
 
             try
             {
-                if (inGR || showCompletedGrSummary)
+                if (inGR || showTrackedGr)
                 {
                     if (ShowGreaterRiftMapName && ShouldDrawGreaterRiftMapName())
                         DrawGreaterRiftMapName();
@@ -2400,7 +2426,7 @@ namespace Turbo.Plugins.s7o
             SpawnAlertKind alert = GetSpawnAlertKind(eliteSpawns, trashSpawns, totalSpawns);
 
             float x = bar.Rectangle.Left;
-            float y = bar.Rectangle.Bottom + bar.Rectangle.Height * 1.5f;
+            float y = bar.Rectangle.Bottom + bar.Rectangle.Height * 1.5f + NearbyRpOffsetY;
             float lh = 18.0f;
 
             IFont totalFont = RpFont;
@@ -2828,11 +2854,10 @@ namespace Turbo.Plugins.s7o
             return elapsed < 0 ? 0 : elapsed;
         }
 
-        private static string FormatBossDuration(int ticks)
+        private static string FormatRiftDuration(int ticks, string key, string fallback)
         {
             long tenths = (Math.Max(0,ticks) + 3L) / 6;
-            string label = s7o_Localization.Format("overlay.rift_info.boss", "Boss: {0}:{1:D2}",
-                tenths / 600, tenths / 10 % 60);
+            string label = s7o_Localization.Format(key, fallback, tenths / 600, tenths / 10 % 60);
             var culture = RiftNumberCulture();
             return label + culture.NumberFormat.NumberDecimalSeparator + (tenths % 10).ToString(culture);
         }
@@ -2866,14 +2891,12 @@ namespace Turbo.Plugins.s7o
 
             if (drawBoss)
             {
-                bossLayout = BossFont.GetTextLayout(FormatBossDuration(bossTicks));
+                bossLayout = BossFont.GetTextLayout(FormatRiftDuration(bossTicks, "overlay.rift_info.boss", "Boss: {0}:{1:D2}"));
             }
 
             if (drawElapsed)
             {
-                var ts = TimeSpan.FromSeconds(elapsedTicks / 60.0);
-                var elapsedText = s7o_Localization.Format("overlay.rift_info.elapsed", "Elapsed: {0}:{1:D2}", (int)ts.TotalMinutes, ts.Seconds);
-                elapsedLayout = TimeFont.GetTextLayout(elapsedText);
+                elapsedLayout = TimeFont.GetTextLayout(FormatRiftDuration(elapsedTicks, "overlay.rift_info.elapsed", "Elapsed: {0}:{1:D2}"));
             }
 
             // Split layout below the GR progress percentage:
