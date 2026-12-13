@@ -28,9 +28,8 @@
 // PER-HERO CUSTOM ZOOM
 // Non-zero zoom levels selected with 8/9 are stored by HeroId in:
 //   plugins/s7o/settings/s7o_ZoomAware.ini
-// Switching heroes loads that hero's preference without applying it automatically. New games
-// start at Diablo's native/default camera, so the first Z press goes to the current hero's saved
-// custom level. Selecting 0.00 with 8/9 never erases the saved custom level.
+// HeroActiveZoom separately stores the last normal zoom, including 0.00.
+// Older HeroZoom entries are Z preferences only and never imply an active zoom.
 //
 // EASY CUSTOMIZATION EXAMPLES
 //   ToggleZoomKey = Key.F8;              // change the default/custom toggle key
@@ -255,6 +254,8 @@ namespace Turbo.Plugins.User
                     break;
                 default: return false;
             }
+            if ((!ZoomAwareActive || !_zoomOutEnabled) && _lastHeroId != 0)
+                _rejoinZoom.Remove(_lastHeroId);
             CancelZoomInput();
             SaveSettings();
             return true;
@@ -305,6 +306,7 @@ namespace Turbo.Plugins.User
 
         private void CancelZoomInput()
         {
+            _restoreOnJoin = false;
             StopZoomPulse(true);
             _pendingZoom = false;
             _toggleCommitPending = false;
@@ -343,6 +345,11 @@ namespace Turbo.Plugins.User
             else if (_runtime == RuntimeKind.Unknown)
                 _compatibilityWarning = "ZoomAware: unknown TurboHUD runtime; projection hook not installed.";
         }
+        // Only remember successful normal zoom writes. Pulse and transition values are transient.
+        private readonly Dictionary<uint, float> _rejoinZoom = new Dictionary<uint, float>();
+        private bool _restoreOnJoin;
+        private uint _lastHeroId;
+        private bool _switchingHero;
         private uint _activeHeroId;
         private float _selectedCustomZoom;
 
@@ -400,6 +407,7 @@ namespace Turbo.Plugins.User
             if (!newGame)
                 return;
 
+            _restoreOnJoin = false;
             StopZoomPulse(false);
             // Never write to an outgoing game's cached address. Diablo can recycle that
             // structure before this callback; carrying or normalizing it is unsafe.
@@ -429,7 +437,10 @@ namespace Turbo.Plugins.User
                 return;
 
             if (!Hud.Game.IsInGame || Hud.Game.IsLoading || Hud.Game.Me == null)
+            {
+                if (!Hud.Game.IsInGame && _activeHeroId != 0) OnNewArea(true, null);
                 return;
+            }
 
             if (Hud.Window == null || !Hud.Window.IsForeground)
                 ResetHotkeyLatches();
@@ -440,6 +451,8 @@ namespace Turbo.Plugins.User
             HandlePendingZoom();
 
             float? exactZoom = _zoomMemory.TryReadZoom();
+            if (_restoreOnJoin && RestoreZoomAfterJoin(exactZoom))
+                exactZoom = _zoomMemory.TryReadZoom();
             _lastExactZoom = exactZoom;
 
             if (exactZoom.HasValue &&
@@ -448,7 +461,7 @@ namespace Turbo.Plugins.User
                 !_pendingZoom &&
                 !_pulseReturnZoom.HasValue)
             {
-                if (Math.Abs(exactZoom.Value) <= 0.015f)
+                if (Math.Abs(exactZoom.Value) <= 0.015f && ToggleZoomKey != Key.Z)
                     _customZoomActive = false;
                 else if (Math.Abs(exactZoom.Value - _selectedCustomZoom) <= 0.015f)
                     _customZoomActive = true;
@@ -506,7 +519,7 @@ namespace Turbo.Plugins.User
 
                 if (commitToggle)
                 {
-                    if (_inputGuard.CanUseHotkeys(Hud))
+                    if (_activeHeroId != 0 && CurrentHeroId() == _activeHeroId && _inputGuard.CanUseHotkeys(Hud))
                         CommitPreparedToggle();
                     else
                         _toggleCommitPending = false;
@@ -520,6 +533,7 @@ namespace Turbo.Plugins.User
             if (IsActionAlreadyDown(action))
                 return;
 
+            EnsureHeroPreference();
             SetActionDown(action, true);
 
             if (_blockedUntilRelease || !_inputGuard.CanUseHotkeys(Hud))
@@ -529,6 +543,7 @@ namespace Turbo.Plugins.User
                 return;
             }
 
+            _restoreOnJoin = false;
             switch (action)
             {
                 case HotkeyAction.Toggle:
@@ -802,9 +817,8 @@ namespace Turbo.Plugins.User
 
         private void RequestZoom(float zoom, bool rememberCustom, int enforceMs)
         {
-            // Only explicit Z/8/9 actions reach this method. Reject malformed custom
-            // configuration before any Diablo memory write is attempted.
-            if (!ZoomMemory.IsSupportedZoom(zoom))
+            // Only explicit hotkeys use the reconciliation window.
+            if (_activeHeroId == 0 || CurrentHeroId() != _activeHeroId || !ZoomMemory.IsSupportedZoom(zoom))
                 return;
 
             // If the stable-session address is still being discovered, retain the user's
@@ -833,9 +847,22 @@ namespace Turbo.Plugins.User
         private void AcceptZoomWrite(float zoom, bool rememberCustom)
         {
             _customZoomActive = Math.Abs(zoom) > 0.015f;
-
-            if (rememberCustom && _customZoomActive)
-                RememberCustomZoom(zoom);
+            if (_activeHeroId != 0 && CurrentHeroId() == _activeHeroId)
+            {
+                float old;
+                bool changed = !_rejoinZoom.TryGetValue(_activeHeroId, out old) || Math.Abs(old - zoom) > 0.001f;
+                _rejoinZoom[_activeHeroId] = zoom;
+                if (rememberCustom && _customZoomActive)
+                {
+                    _selectedCustomZoom = NormalizeCustomZoom(zoom);
+                    if (PersistHeroZoom)
+                    {
+                        changed |= !_heroZoom.TryGetValue(_activeHeroId, out old) || Math.Abs(old - _selectedCustomZoom) > 0.001f;
+                        _heroZoom[_activeHeroId] = _selectedCustomZoom;
+                    }
+                }
+                if (changed && PersistHeroZoom) SaveSettings();
+            }
 
             _popupZoom = zoom;
             _popupFramesLeft = ZoomPopupFrames;
@@ -884,6 +911,7 @@ namespace Turbo.Plugins.User
 
             if (_zoomMemory.IsReady)
             {
+                _switchingHero = false;
                 _zoomDiscoveryDueTick = int.MinValue;
                 return;
             }
@@ -901,7 +929,7 @@ namespace Turbo.Plugins.User
                 return;
             }
 
-            _zoomMemory.BeginDiscovery();
+            _zoomMemory.BeginDiscovery(_switchingHero);
             _zoomDiscoveryDueTick = unchecked(now + Math.Max(250, ZoomDiscoveryRetryMs));
         }
 
@@ -926,6 +954,7 @@ namespace Turbo.Plugins.User
         private void LoadSettings()
         {
             _heroZoom.Clear();
+            _rejoinZoom.Clear();
             if (string.IsNullOrEmpty(_settingsPath) || !File.Exists(_settingsPath))
                 return;
 
@@ -970,17 +999,21 @@ namespace Turbo.Plugins.User
                             }
                             continue;
                     }
-                    if (!key.Equals("HeroZoom", StringComparison.OrdinalIgnoreCase)) continue;
+                    bool active = key.Equals("HeroActiveZoom", StringComparison.OrdinalIgnoreCase);
+                    if (!active && !key.Equals("HeroZoom", StringComparison.OrdinalIgnoreCase)) continue;
                     string[] parts = value.Split('|');
                     uint heroId;
                     float zoom;
                     if (parts.Length == 2 &&
                         uint.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out heroId) &&
                         float.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out zoom) &&
-                        heroId != 0 &&
-                        Math.Abs(zoom) > 0.015f)
+                        heroId != 0 && Finite(zoom))
                     {
-                        _heroZoom[heroId] = zoom;
+                        if (active)
+                        {
+                            if (PersistHeroZoom && ZoomMemory.IsSupportedZoom(zoom)) _rejoinZoom[heroId] = zoom;
+                        }
+                        else if (Math.Abs(zoom) > 0.015f) _heroZoom[heroId] = zoom;
                     }
                 }
             }
@@ -1026,6 +1059,10 @@ namespace Turbo.Plugins.User
                         _heroZoom[heroId].ToString("0.00", CultureInfo.InvariantCulture));
                 }
 
+                if (PersistHeroZoom)
+                    foreach (var pair in _rejoinZoom)
+                        lines.Add("HeroActiveZoom=" + pair.Key.ToString(CultureInfo.InvariantCulture) +
+                            "|" + pair.Value.ToString("0.00", CultureInfo.InvariantCulture));
                 File.WriteAllLines(_settingsPath, lines.ToArray());
             }
             catch { }
@@ -1037,18 +1074,21 @@ namespace Turbo.Plugins.User
             if (heroId == _activeHeroId)
                 return;
 
-            uint previousHeroId = _activeHeroId;
+            // OnNewArea clears the active ID. Keep the last nonzero ID solely to
+            // distinguish a rejoin from a different hero, including two of one class.
+            bool sameHero = heroId != 0 && heroId == _lastHeroId;
+            _switchingHero = heroId != 0 && _lastHeroId != 0 && !sameHero;
+            if (heroId != 0) _lastHeroId = heroId;
             StopZoomPulse(false);
+            ResetHotkeyLatches();
+            _popupFramesLeft = 0;
             _activeHeroId = heroId;
+            _restoreOnJoin = heroId != 0 && _zoomOutEnabled && !_menuCapture && _rejoinZoom.ContainsKey(heroId);
 
-            // Hero/game handoff is read-only. Discard the previous absolute zoom address
-            // and schedule a fresh scan only after this HeroId has remained in-game.
+            // Re-discover in the new game. Never reuse a character's absolute address.
             _zoomMemory.ResetGameSession();
-            _zoomDiscoveryDueTick = unchecked(
-                Environment.TickCount + Math.Max(0, ZoomDiscoveryDelayMs));
-
-            if (previousHeroId != 0 && heroId != 0 && previousHeroId != heroId &&
-                _runtime == RuntimeKind.FreeHud)
+            _zoomDiscoveryDueTick = unchecked(Environment.TickCount + (sameHero ? 0 : Math.Max(0, ZoomDiscoveryDelayMs)));
+            if (_runtime == RuntimeKind.FreeHud)
             {
                 _cameraReader.ResetGameSession();
                 RuntimeProjectionHook.Camera = null;
@@ -1068,22 +1108,31 @@ namespace Turbo.Plugins.User
             _lastExactZoom = null;
         }
 
-        private void RememberCustomZoom(float zoom)
+        private bool RestoreZoomAfterJoin(float? live)
         {
-            zoom = NormalizeCustomZoom(zoom);
-            _selectedCustomZoom = zoom;
+            if (!_zoomOutEnabled || _menuCapture || _pendingZoom || _toggleCommitPending || _pulseReturnZoom.HasValue)
+            {
+                _restoreOnJoin = false;
+                return false;
+            }
+            if (!live.HasValue || Hud.Window == null || !Hud.Window.IsForeground ||
+                !Hud.Game.IsInGame || Hud.Game.IsLoading || CurrentHeroId() != _activeHeroId)
+                return false;
 
-            uint heroId = CurrentHeroId();
-            if (!PersistHeroZoom || heroId == 0)
-                return;
-
-            float existing;
-            if (_heroZoom.TryGetValue(heroId, out existing) &&
-                Math.Abs(existing - zoom) <= 0.001f)
-                return;
-
-            _heroZoom[heroId] = zoom;
-            SaveSettings();
+            _restoreOnJoin = false;
+            float target;
+            if (!_rejoinZoom.TryGetValue(_activeHeroId, out target) || ZoomLevels == null ||
+                Array.IndexOf(ZoomLevels, target) < 0) return false;
+            if (Math.Abs(live.Value - target) <= 0.001f)
+            {
+                _customZoomActive = Math.Abs(target) > 0.015f;
+                return false;
+            }
+            // A newly loaded hero starts at native zoom. Never enforce an outgoing
+            // request against a non-default camera or replay it on a later collection.
+            if (Math.Abs(live.Value) > 0.015f || !_zoomMemory.TryWriteZoom(target, true)) return false;
+            AcceptZoomWrite(target, false);
+            return true;
         }
 
         private uint CurrentHeroId()
@@ -2366,7 +2415,7 @@ namespace Turbo.Plugins.User
                 DisposeProcess(oldProcess);
             }
 
-            internal bool BeginDiscovery()
+            internal bool BeginDiscovery(bool freshGame)
             {
                 lock (_sync)
                 {
@@ -2377,7 +2426,7 @@ namespace Turbo.Plugins.User
                         return false;
 
                     int generation = _generation;
-                    _discoverTask = Task.Run(() => Discover(generation));
+                    _discoverTask = Task.Run(() => Discover(generation, freshGame));
                     return true;
                 }
             }
@@ -2429,7 +2478,7 @@ namespace Turbo.Plugins.User
                        zoom <= MaximumSupportedZoom;
             }
 
-            internal bool TryWriteZoom(float zoom)
+            internal bool TryWriteZoom(float zoom, bool requireDefault = false)
             {
                 if (!IsSupportedZoom(zoom))
                     return false;
@@ -2454,14 +2503,22 @@ namespace Turbo.Plugins.User
                 }
 
                 byte[] bytes = BitConverter.GetBytes(zoom);
-                if (NativeMethods.TryWrite(process.Handle, address, bytes))
-                    return true;
+                lock (_sync)
+                {
+                    if (_process != process || _zoomAddress != address) return false;
+                    if (requireDefault)
+                    {
+                        float? current = TryReadZoom();
+                        if (!current.HasValue || Math.Abs(current.Value) > 0.015f) return false;
+                    }
+                    if (NativeMethods.TryWrite(process.Handle, address, bytes)) return true;
+                }
 
                 Invalidate();
                 return false;
             }
 
-            private void Discover(int generation)
+            private void Discover(int generation, bool freshGame)
             {
                 Process process = null;
                 bool published = false;
@@ -2469,12 +2526,12 @@ namespace Turbo.Plugins.User
                 try
                 {
                     Process[] processes = Process.GetProcessesByName("Diablo III64");
-                    if (processes == null || processes.Length == 0)
+                    if (processes == null || processes.Length != 1)
+                    {
+                        if (processes != null) foreach (var item in processes) DisposeProcess(item);
                         return;
-
+                    }
                     process = processes[0];
-                    for (int i = 1; i < processes.Length; i++)
-                        DisposeProcess(processes[i]);
 
                     if (!ProcessAlive(process) || !IsCurrentGeneration(generation))
                         return;
@@ -2484,7 +2541,7 @@ namespace Turbo.Plugins.User
                         return;
 
                     ulong patternAddress;
-                    if (!FindPattern(process, info.BaseAddress, info.RegionSize, generation, out patternAddress))
+                    if (!FindPattern(process, info.BaseAddress, info.RegionSize, generation, freshGame, out patternAddress))
                         return;
 
                     ulong zoomAddress = patternAddress + ZoomValueDelta;
@@ -2553,6 +2610,7 @@ namespace Turbo.Plugins.User
                 ulong baseAddress,
                 ulong regionSize,
                 int generation,
+                bool freshGame,
                 out ulong found)
             {
                 found = 0;
@@ -2609,7 +2667,15 @@ namespace Turbo.Plugins.User
 
                         if (match)
                         {
-                            found = baseAddress + readOffset + (ulong)i;
+                            ulong location = baseAddress + readOffset + (ulong)i;
+                            // A previous hero's zoomed-out record can survive the transition.
+                            // Skip it without scanning the rest of the region after a valid hit.
+                            byte[] data;
+                            if (!NativeMethods.TryRead(process.Handle, location + ZoomValueDelta, 4, out data))
+                                continue;
+                            float value = BitConverter.ToSingle(data, 0);
+                            if (!IsSupportedZoom(value) || (freshGame && value < -0.015f)) continue;
+                            found = location;
                             return true;
                         }
                     }
