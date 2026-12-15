@@ -23,7 +23,7 @@ namespace Turbo.Plugins.s7o
     public class s7o_HUD_MENU : BasePlugin, IKeyEventHandler, IAfterCollectHandler, IInGameWorldPainter, IInGameTopPainter, IMouseClickHandler, IMouseClickBlocker, INewAreaHandler
     {
         // Update this to the new GitHub release version when packaging the plugin pack.
-        private const string DefaultS7oVersion = "1.6.5";
+        private const string DefaultS7oVersion = "1.6.6";
 
         public bool MouseWheelScrollingEnabled = true;
         // Consume vertical wheel input over the HUD window. Set false to use the DirectInput-only reader.
@@ -1225,6 +1225,9 @@ namespace Turbo.Plugins.s7o
         private int _pestilenceRgkPowerStacks = 6;
         private bool _pestilenceRgkAutoSnap = true;
         private bool _pestilenceRgkAutoSiphon = true;
+        private bool _pestilenceRgkWeave = true;
+        private bool _pestilenceRgkTravel = true;
+        private bool _pestilenceRgkAutoAssist = true;
         private bool _pestilenceRgkLateRefreshAssist = true;
         private bool _pestilenceRgkPrioritizeDebuffed = true;
         private bool _pestilenceRgkIncludeTrash = true;
@@ -2358,8 +2361,7 @@ namespace Turbo.Plugins.s7o
                 _pestilenceRgkJuggerHotkeyCapture = false;
                 ApplyPestilenceRgkSettingsToPlugin();
                 _status = swapped
-                    ? "PESTILENCE HOTKEYS SWAPPED: ELITE " + AutoSkillVirtualKeyLabel(_pestilenceRgkJuggerHotkeyVk) +
-                        " / OCULUS " + AutoSkillVirtualKeyLabel(_pestilenceRgkOculusHotkeyVk)
+                    ? T("hud.pattern.pestilence_hotkeys_swapped_elite_arg0_oculus_arg1", "Elite {0} / Auto Assist hotkey {1}").Replace("{0}", AutoSkillVirtualKeyLabel(_pestilenceRgkJuggerHotkeyVk)).Replace("{1}", AutoSkillVirtualKeyLabel(_pestilenceRgkOculusHotkeyVk))
                     : "PESTILENCE JUGGER HOTKEY SET TO " + AutoSkillVirtualKeyLabel(vk);
                 SaveSettings();
                 return;
@@ -2370,7 +2372,7 @@ namespace Turbo.Plugins.s7o
                 if (IsCaptureCancelKey(keyEvent.Key))
                 {
                     _pestilenceRgkOculusHotkeyCapture = false;
-                    _status = "PESTILENCE OCULUS HOTKEY CAPTURE CANCELLED";
+                    _status = T("hud.text.pestilence_oculus_hotkey_capture_cancelled", "Auto Assist hotkey — Cancelled");
                     return;
                 }
 
@@ -2378,7 +2380,7 @@ namespace Turbo.Plugins.s7o
                 if (!TryGetVirtualKeyFromDirectInputKey(keyEvent.Key, out vk))
                 {
                     _pestilenceRgkOculusHotkeyCapture = false;
-                    _status = "UNSUPPORTED PESTILENCE OCULUS HOTKEY";
+                    _status = T("hud.text.unsupported_pestilence_oculus_hotkey", "Auto Assist hotkey — Unsupported key");
                     return;
                 }
 
@@ -2390,9 +2392,8 @@ namespace Turbo.Plugins.s7o
                 _pestilenceRgkOculusHotkeyCapture = false;
                 ApplyPestilenceRgkSettingsToPlugin();
                 _status = swapped
-                    ? "PESTILENCE HOTKEYS SWAPPED: ELITE " + AutoSkillVirtualKeyLabel(_pestilenceRgkJuggerHotkeyVk) +
-                        " / OCULUS " + AutoSkillVirtualKeyLabel(_pestilenceRgkOculusHotkeyVk)
-                    : "PESTILENCE OCULUS HOTKEY SET TO " + AutoSkillVirtualKeyLabel(vk);
+                    ? T("hud.pattern.pestilence_hotkeys_swapped_elite_arg0_oculus_arg1", "Elite {0} / Auto Assist hotkey {1}").Replace("{0}", AutoSkillVirtualKeyLabel(_pestilenceRgkJuggerHotkeyVk)).Replace("{1}", AutoSkillVirtualKeyLabel(_pestilenceRgkOculusHotkeyVk))
+                    : T("hud.pattern.pestilence_oculus_hotkey_set_to_arg0", "Auto Assist hotkey — {0}").Replace("{0}", AutoSkillVirtualKeyLabel(vk));
                 SaveSettings();
                 return;
             }
@@ -8442,6 +8443,9 @@ namespace Turbo.Plugins.s7o
                     _pestilenceRgkJuggerHotkeyVk,
                     _pestilenceRgkOculusHotkeyVk);
 
+                plugin.FuneraryPickWeaving = _pestilenceRgkWeave;
+                plugin.BloodRushPortalAssist = _pestilenceRgkTravel;
+                plugin.SpaceCombatEnabled = _pestilenceRgkAutoAssist;
                 plugin.ShowTargetLineReticle = _pestilenceRgkShowTargetLineReticle;
                 // HUD Menu owns this shared visual so it remains available on every local class.
                 plugin.ShowRemoteSiphonPrimaryTargetRing = false;
@@ -8526,6 +8530,18 @@ namespace Turbo.Plugins.s7o
                 case 15:
                     _pestilenceRgkAutoSnap = !_pestilenceRgkAutoSnap;
                     _status = "PESTILENCE AUTOSNAP: " + (_pestilenceRgkAutoSnap ? "ON" : "OFF");
+                    break;
+                case 21:
+                    _pestilenceRgkWeave = !_pestilenceRgkWeave;
+                    _status = T("help.macro.pestilence_rgk_weave.title", "Funerary Pick weaving") + " " + DisplayText(_pestilenceRgkWeave ? "ON" : "OFF");
+                    break;
+                case 23:
+                    _pestilenceRgkTravel = !_pestilenceRgkTravel;
+                    _status = T("help.macro.pestilence_rgk_travel.title", "Blood Rush travel") + " " + DisplayText(_pestilenceRgkTravel ? "ON" : "OFF");
+                    break;
+                case 22:
+                    _pestilenceRgkAutoAssist = !_pestilenceRgkAutoAssist;
+                    _status = T("help.macro.pestilence_rgk_auto_assist.title", "Auto Assist") + " " + DisplayText(_pestilenceRgkAutoAssist ? "ON" : "OFF");
                     break;
                 case 1:
                     _pestilenceRgkAutoSiphon = !_pestilenceRgkAutoSiphon;
@@ -8647,7 +8663,7 @@ namespace Turbo.Plugins.s7o
 
             _pestilenceRgkJuggerHotkeyCapture = false;
             _pestilenceRgkOculusHotkeyCapture = true;
-            _status = "PRESS PESTILENCE OCULUS TELEPORT HOTKEY";
+            _status = T("hud.text.press_pestilence_oculus_teleport_hotkey", "Auto Assist hotkey — Press a key");
         }
 
         private string GetInventoryDropOptionLabel(int kind, bool installed)
@@ -8679,6 +8695,9 @@ namespace Turbo.Plugins.s7o
             {
                 case 15: return _pestilenceRgkAutoSnap ? "ON" : "OFF";
                 case 1: return _pestilenceRgkAutoSiphon ? "ON" : "OFF";
+                case 21: return _pestilenceRgkWeave ? "ON" : "OFF";
+                case 23: return _pestilenceRgkTravel ? "ON" : "OFF";
+                case 22: return _pestilenceRgkAutoAssist ? "ON" : "OFF";
                 case 2: return _pestilenceRgkNormalStacks.ToString(CultureInfo.InvariantCulture);
                 case 3: return _pestilenceRgkPowerStacks.ToString(CultureInfo.InvariantCulture);
                 case 4: return _pestilenceRgkLateRefreshAssist ? "ON" : "OFF";
@@ -8722,6 +8741,9 @@ namespace Turbo.Plugins.s7o
             {
                 case 15: return _pestilenceRgkAutoSnap;
                 case 1: return _pestilenceRgkAutoSiphon;
+                case 21: return _pestilenceRgkWeave;
+                case 23: return _pestilenceRgkTravel;
+                case 22: return _pestilenceRgkAutoAssist;
                 case 4: return _pestilenceRgkLateRefreshAssist;
                 case 5: return _pestilenceRgkPrioritizeDebuffed;
                 case 7: return _pestilenceRgkIncludeTrash;
@@ -14270,14 +14292,11 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             new RiftMapGroup("spire", "The Silver Spire", 18),
             new RiftMapGroup("banished", "Realm of the Banished", 31),
             new RiftMapGroup("fortress", "Pandemonium Fortress", 29),
-            new RiftMapGroup("corvus", "Ruins of Corvus", 28),
             new RiftMapGroup("plague", "Plague Tunnels", 27),
             new RiftMapGroup("cathedral", "Cathedral", 25),
             new RiftMapGroup("crypt", "Crypt", 26),
             new RiftMapGroup("archives", "Archives of Zoltun Kulle", 11),
             new RiftMapGroup("arreat", "Arreat Crater", 15),
-            new RiftMapGroup("icefall", "Icefall Cave", 16),
-            new RiftMapGroup("araneae", "Caverns of Araneae", 8),
             new RiftMapGroup("floodedcave", "Flooded Cave", 3),
             new RiftMapGroup("betrayer", "Cave of the Betrayer", 4),
             new RiftMapGroup("tidalcave", "Tidal Cave", 5),
@@ -14408,6 +14427,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             if (item.Entry.IsInventoryDropChild)
                 return PestilenceChildSlotH;
 
+            if (item.Entry.IsPestilenceChild && PestilenceHasDescription(item.Entry.PestilenceOptionKind)) return 48f;
             if (item.Entry.IsPestilenceChild || item.Entry.IsInariusChild)
                 return PestilenceChildSlotH;
 
@@ -15734,8 +15754,9 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
 
         private void AddPestilenceChildItems(List<MacroListItem> items, bool favoriteDisplay)
         {
-            AddPestilenceChildItem(items, favoriteDisplay, "AutoSnap", "Move cursor to the selected elite/RG target while Corpse Lance is held.", "pestilence_rgk_autosnap", 15);
-            AddPestilenceChildItem(items, favoriteDisplay, "AutoSiphon", "Pulse Siphon Blood while Corpse Lance is held.", "pestilence_rgk_autosiphon", 1);
+            AddPestilenceChildItem(items, favoriteDisplay, "AutoSnap", T("help.macro.pestilence_rgk_autosnap.short", "Aim at priority targets. Required for Auto Assist."), "pestilence_rgk_autosnap", 15);
+            AddPestilenceChildItem(items, favoriteDisplay, "AutoSiphon", T("help.macro.pestilence_rgk_autosiphon.short", "Channel Siphon Blood to maintain Power Shift."), "pestilence_rgk_autosiphon", 1);
+            AddPestilenceChildItem(items, favoriteDisplay, T("help.macro.pestilence_rgk_weave.title", "Funerary Pick weaving"), T("help.macro.pestilence_rgk_weave.short", "Alternate Lance and Siphon when needed."), "pestilence_rgk_weave", 21);
             AddPestilenceChildItem(items, favoriteDisplay, "Normal stacks", "Power Shift target without Power pylon.", "pestilence_rgk_normal_stacks", 2);
             AddPestilenceChildItem(items, favoriteDisplay, "Power stacks", "Power Shift target while Power pylon is active.", "pestilence_rgk_power_stacks", 3);
             AddPestilenceChildItem(items, favoriteDisplay, "Late refresh assist", "Allow late refresh pulses when AutoSiphon is off.", "pestilence_rgk_late_refresh", 4);
@@ -15745,7 +15766,9 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             AddPestilenceChildItem(items, favoriteDisplay, "Cursor restore", "Restore cursor after short Pestilence target-assist holds.", "pestilence_rgk_cursor_restore", 9);
             AddPestilenceChildItem(items, favoriteDisplay, "Juggernaut / Elite cycling", "Hotkey locks/cycles elites by lowest HP first; orange 10y Juggernaut ring, green 5y elite ring.", "pestilence_rgk_jugger_lock", 10);
             AddPestilenceChildItem(items, favoriteDisplay, "Elite cycle hotkey", "Click to change the Juggernaut / Elite cycling hotkey.", "pestilence_rgk_jugger_hotkey", 11);
-            AddPestilenceChildItem(items, favoriteDisplay, "Oculus teleport hotkey", "Click to change the Oculus / Triune teleport assist hotkey.", "pestilence_rgk_oculus_hotkey", 20);
+            AddPestilenceChildItem(items, favoriteDisplay, T("help.macro.pestilence_rgk_auto_assist.title", "Auto Assist"), T("help.macro.pestilence_rgk_auto_assist.short", "Hold the assist key to fight and dodge."), "pestilence_rgk_auto_assist", 22);
+            AddPestilenceChildItem(items, favoriteDisplay, T("help.macro.pestilence_rgk_oculus_hotkey.title", "Auto Assist hotkey"), T("help.macro.pestilence_rgk_oculus_hotkey.short", "Set the assist key. Default is Space."), "pestilence_rgk_oculus_hotkey", 20);
+            AddPestilenceChildItem(items, favoriteDisplay, T("help.macro.pestilence_rgk_travel.title", "Blood Rush travel"), T("help.macro.pestilence_rgk_travel.short", "Hold Blood Rush to use doors and portals."), "pestilence_rgk_travel", 23);
             AddPestilenceChildItem(items, favoriteDisplay, "RG AutoSnap/Siphon", "Boss assist obeys AutoSnap and AutoSiphon toggles independently.", "pestilence_rgk_rg_assist", 12);
             AddPestilenceChildItem(items, favoriteDisplay, "Target line / reticle", "Draw a red target line and pulsing reticle dot while engaged.", "pestilence_rgk_target_line", 13);
             AddPestilenceChildItem(items, favoriteDisplay, "Zei's 50 Yard Circle", "Draw a 50 yard Zei range reference around your hero.", "pestilence_rgk_zei_circle", 16);
@@ -16080,6 +16103,11 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 RegisterToggleHit("inarius:option:" + kind.ToString(CultureInfo.InvariantCulture), stateR);
         }
 
+        private static bool PestilenceHasDescription(int kind)
+        {
+            return kind == 1 || kind == 15 || (kind >= 20 && kind <= 23);
+        }
+
         private void DrawPestilenceChildRow(RectangleF r, MacroEntry entry, int rowIdx)
         {
             (rowIdx % 2 == 0 ? _bRowAlt : _bRow).DrawRectangle(r.Left, r.Top, r.Width, r.Height);
@@ -16110,8 +16138,16 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
 
             float textRightDefault = kind == 16 ? expandR.Left : stateRDefault.Left;
             float textWDefault = Math.Max(40f, textRightDefault - textX - 10f);
-            DrawOutlinedFittedText(_fRowText, _fRowTextShadow, _fSmall, _fSmallShadow,
-                "• " + GetMacroTitleDisplay(entry), textX, r.Top + 10f, textWDefault);
+            if (PestilenceHasDescription(kind))
+            {
+                DrawOutlinedFittedText(_fRowText, _fRowTextShadow, _fSmall, _fSmallShadow,
+                    "• " + entry.Title, textX, r.Top + 5f, textWDefault);
+                DrawOutlinedFittedText(_fSmall, _fSmallShadow, _fSmall, _fSmallShadow,
+                    entry.Description, textX + 12f, r.Top + 24f, textWDefault - 12f);
+            }
+            else
+                DrawOutlinedFittedText(_fRowText, _fRowTextShadow, _fSmall, _fSmallShadow,
+                    "• " + GetMacroTitleDisplay(entry), textX, r.Top + 10f, textWDefault);
 
             if (kind == 16)
                 DrawGlossButton(expandR, _pestilenceRgkZeiExpanded ? "-" : "+", _pestilenceRgkZeiExpanded, false, false);
@@ -16311,7 +16347,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 });
             AddAutoSkillEntries(allEntries,"Monk");
             int necromancerStart = allEntries.Count;
-            allEntries.Add(new MacroEntry { Title="Pestilence RGK",     Description="AutoSiphon Power Shift + Pestilence target assist. Expand for options.",
+            allEntries.Add(new MacroEntry { Title="Pestilence RGK",     Description=T("macro.entry.pestilence_rgk_plugin.description", "Configure targeting, attacks and Blood Rush movement."),
                     Code="pestilence_rgk_plugin", IsPlugin=true, IsPestilenceSelector=true,
                     PluginTypeNames=new[]{"s7o_Pestilence_RGK"},
                     PluginAction="toggles:plugin:pestilencergk" });
@@ -20863,6 +20899,9 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 lines.Add("PESTILENCE_RGK_POWER_STACKS=" + _pestilenceRgkPowerStacks.ToString(CultureInfo.InvariantCulture));
                 lines.Add("PESTILENCE_RGK_AUTOSNAP=" + _pestilenceRgkAutoSnap.ToString(CultureInfo.InvariantCulture));
                 lines.Add("PESTILENCE_RGK_AUTOSIPHON=" + _pestilenceRgkAutoSiphon.ToString(CultureInfo.InvariantCulture));
+            lines.Add("PESTILENCE_RGK_WEAVE=" + _pestilenceRgkWeave.ToString(CultureInfo.InvariantCulture));
+            lines.Add("PESTILENCE_RGK_TRAVEL=" + _pestilenceRgkTravel.ToString(CultureInfo.InvariantCulture));
+            lines.Add("PESTILENCE_RGK_AUTO_ASSIST=" + _pestilenceRgkAutoAssist.ToString(CultureInfo.InvariantCulture));
                 lines.Add("PESTILENCE_RGK_LATE_REFRESH=" + _pestilenceRgkLateRefreshAssist.ToString(CultureInfo.InvariantCulture));
                 lines.Add("PESTILENCE_RGK_DEBUFF_PRIORITY=" + _pestilenceRgkPrioritizeDebuffed.ToString(CultureInfo.InvariantCulture));
                 lines.Add("PESTILENCE_RGK_INCLUDE_TRASH=" + _pestilenceRgkIncludeTrash.ToString(CultureInfo.InvariantCulture));
@@ -21790,6 +21829,21 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                         bool tmp;
                         if (bool.TryParse(val, out tmp)) _pestilenceRgkAutoSiphon = tmp;
                     }
+                    else if (string.Equals(key, "PESTILENCE_RGK_WEAVE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool tmp;
+                        if (bool.TryParse(val, out tmp)) _pestilenceRgkWeave = tmp;
+                    }
+                    else if (string.Equals(key, "PESTILENCE_RGK_TRAVEL", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool tmp;
+                        if (bool.TryParse(val, out tmp)) _pestilenceRgkTravel = tmp;
+                    }
+                    else if (string.Equals(key, "PESTILENCE_RGK_AUTO_ASSIST", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool tmp;
+                        if (bool.TryParse(val, out tmp)) _pestilenceRgkAutoAssist = tmp;
+                    }
                     else if (string.Equals(key, "PESTILENCE_RGK_LATE_REFRESH", StringComparison.OrdinalIgnoreCase))
                     {
                         bool tmp;
@@ -22484,7 +22538,8 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             for (int i = 0; i < parts.Length; i++)
             {
                 uint id;
-                if (uint.TryParse(parts[i].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out id))
+                // Retired GR maps. Keep the other persisted IDs stable.
+                if (uint.TryParse(parts[i].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out id) && id != 8 && id != 16 && id != 28)
                     _riftEnabledMapIds.Add(id);
             }
         }
