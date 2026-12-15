@@ -195,7 +195,7 @@ namespace Turbo.Plugins.s7o
         private RectangleF _hotkeyButtonRect = RectangleF.Empty;
         private bool _blockedMouseDown;
         private string _candidateScene;
-        private uint _candidateWorld;
+        private uint _candidateWorld, _townWorld;
         private int _candidateTick;
         private string _status = string.Empty;
         private string _lastFoundMapName = string.Empty;
@@ -526,6 +526,9 @@ namespace Turbo.Plugins.s7o
                     return;
                 }
 
+                if (IsInTown() && !IsInGreaterRift() && Hud.Game.Me.WorldId != 0)
+                    _townWorld = Hud.Game.Me.WorldId;
+
                 if (Running && IsInTown() && _badMapNeedsClose &&
                     _state != FishState.BadMapFindOrek &&
                     _state != FishState.BadMapCloseRift)
@@ -755,7 +758,18 @@ namespace Turbo.Plugins.s7o
             uint world = me.WorldId;
             int tick = Hud.Game.CurrentGameTick;
             bool returning = _state == FishState.BadMapReturnToTown;
-            bool inRift = IsInGreaterRift() && !IsInTown();
+            // The destination world can arrive before the GR and town flags change.
+            // Preserve the confirmed rejection until town is actually reported.
+            bool home = world != 0 && world == _townWorld;
+            if (returning && (home || (_portalClickWatch.IsRunning && world != _candidateWorld &&
+                _portalClickWatch.ElapsedMilliseconds < 1500)))
+            {
+                _status = "Returning to town";
+                if (home && (_portalClickWatch.IsRunning ? _portalClickWatch : _stateWatch).ElapsedMilliseconds >= 10000)
+                    StopWithStatus("OpenGR stopped - town unconfirmed");
+                return false;
+            }
+            bool inRift = !home && IsInGreaterRift() && !IsInTown();
             bool readable = inRift && world != 0 && me.WorldSno != 0 &&
                 current != null && current.WorldSno == me.WorldSno &&
                 !string.IsNullOrWhiteSpace(scene) && !IsKnownTownScene(scene);
@@ -763,7 +777,10 @@ namespace Turbo.Plugins.s7o
             string name = null;
             bool dream = inRift && IsOrekDream(out name);
             bool accept = dream || (map != null && map.Enabled);
-            bool same = readable && _candidateWorld == world && _candidateScene == scene;
+            // Adjacent tiles of one recognized map can alternate at a spawn seam.
+            // Unknown scenes still require an exact repeat.
+            bool same = readable && _candidateWorld == world && _candidateScene != null &&
+                (_candidateScene == scene || (map != null && ClassifyMap(_candidateScene) == map));
             if (returning)
             {
                 if (!accept && same) return true;
@@ -804,7 +821,11 @@ namespace Turbo.Plugins.s7o
             }
 
             _status = "Reading map";
-            if (_stateWatch.ElapsedMilliseconds >= Math.Max(MapReadMaxWaitMs, PostEnterMapReadDelayMs + 350))
+            // Extra time only for inconclusive reads. Normal 100/300 ms confirmations are unchanged.
+            long wait = Math.Max(MapReadMaxWaitMs, PostEnterMapReadDelayMs + 350L);
+            if (_stateWatch.ElapsedMilliseconds >= wait)
+                _status = "Waiting for map data";
+            if (_stateWatch.ElapsedMilliseconds >= wait + 2250L)
             {
                 StopWithStatus("OpenGR stopped - map unconfirmed");
             }
@@ -1343,6 +1364,7 @@ namespace Turbo.Plugins.s7o
             if (_stepWatch != null) _stepWatch.Stop();
             if (_stateWatch != null) _stateWatch.Stop();
             _candidateScene = null;
+            _townWorld = _candidateWorld = 0;
             if (_postEnterWatch != null) _postEnterWatch.Stop();
             if (_closeClickWatch != null) _closeClickWatch.Stop();
             if (_closeConfirmWatch != null) _closeConfirmWatch.Stop();
@@ -1575,9 +1597,11 @@ namespace Turbo.Plugins.s7o
                 return;
 
             // Keep the text width stable while running; only the side fireballs animate.
-            string display = Running ? "Auto searching GR" : _status;
-
-            display = s7o_Localization.Display(display);
+            string display = Running && _status == "Waiting for map data"
+                ? s7o_Localization.Get("overlay.rift_fishing.waiting_map", "Waiting for map data")
+                : !Running && _status == "OpenGR stopped - map unconfirmed"
+                    ? s7o_Localization.Get("overlay.rift_fishing.unconfirmed", "OpenGR stopped — map unconfirmed")
+                    : s7o_Localization.Display(Running ? "Auto searching GR" : _status);
             var layout = InfoFont.GetTextLayout(display);
             float x = Hud.Window.Size.Width * 0.5f - layout.Metrics.Width * 0.5f;
             float y = Hud.Window.Size.Height * 0.5f - layout.Metrics.Height * 0.5f;
