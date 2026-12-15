@@ -366,6 +366,8 @@ namespace Turbo.Plugins.s7o
         private const int ConfirmedRiftProgressResetTicks = 24;
         private int _summaryCloseCandidateTick, _closedRiftTick;
         private uint _summaryProgressArea;
+        private uint _townRunArea;
+        private int _townRunSeenTick;
         private int _summaryFullProgressSinceTick;
         private bool _summarySawStableFullProgress, _summarySawRewardStep;
 
@@ -1031,6 +1033,18 @@ namespace Turbo.Plugins.s7o
             if (matchingQuest && quest.State == QuestState.completed)
                 return true;
 
+            // A repair portal can briefly clear every reading. Only trust a reset
+            // immediately after observing the open run in this same town.
+            bool town = !inGR && Hud.Game.IsInTown;
+            uint townArea = town ? (Hud.Game.Me.SnoArea?.Sno ?? 0u) : 0u;
+            if (_townRunArea != townArea) _townRunArea = 0;
+            if (_townRunArea != 0 && tick - _townRunSeenTick < 15 && progress <= 0 && !IsGreaterRiftBarVisible()) _townRunArea = 0;
+            if (townArea != 0 && _townRunArea == 0 && (progress > 0 || IsGreaterRiftBarVisible()))
+            {
+                _townRunArea = townArea;
+                _townRunSeenTick = tick;
+            }
+
             bool confirmedProgressReset = false;
             if (_riftSummaryActive)
             {
@@ -1062,8 +1076,25 @@ namespace Turbo.Plugins.s7o
                 confirmedProgressReset = progressReset && (_summarySawStableFullProgress || rewardEnded);
             }
 
+            bool clearedInTown = town && questsReadable && (progress == 0
+                || (progress < 0 && Hud.Game.MaxQuestProgress == 0)) && !IsGreaterRiftBarVisible();
+            if (town && confirmedProgressReset && !IsGreaterRiftBarVisible()) return true;
+            if (clearedInTown && _townRunArea != 0 && tick - _townRunSeenTick >= 15
+                && (quest == null || quest.State == QuestState.none))
+            {
+                if (_riftSummaryActive) return true;
+                // A single missing quest sample during repairs must not erase a live run.
+                if (_summaryCloseCandidateTick == 0) _summaryCloseCandidateTick = tick;
+                return tick - _summaryCloseCandidateTick >= 3;
+            }
+
             bool closeCandidate = confirmedProgressReset;
             bool knownRun = _riftQuestCreated > 0 || _riftNativeStartTick > 0;
+            // A cancelled GR can leave its native start tick behind without a Guardian kill.
+            // Without an established town sample keep the original transition grace.
+            if (!closeCandidate && clearedInTown
+                && (quest == null || quest.State == QuestState.none || quest.State == QuestState.completed))
+                closeCandidate = true;
             if (!closeCandidate && questsReadable && quest == null && knownRun)
             {
                 bool progressCleared = progress >= 0 && progress < 1;
@@ -1132,6 +1163,8 @@ namespace Turbo.Plugins.s7o
             _lastGreaterRiftBarRect = RectangleF.Empty;
             _summaryGreaterRiftBarRect = RectangleF.Empty;
             _summaryCloseCandidateTick = 0;
+            _townRunArea = 0;
+            _townRunSeenTick = 0;
             _summaryProgressArea = 0;
             _summaryFullProgressSinceTick = 0;
             _summarySawStableFullProgress = _summarySawRewardStep = false;
