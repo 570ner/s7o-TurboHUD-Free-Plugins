@@ -110,10 +110,16 @@ namespace Turbo.Plugins.s7o
             if (!MouseMove((int)x, (int)y))
                 return false;
 
+            int actualX, actualY;
+            if (!TryGetCursorPos(out actualX, out actualY) ||
+                !rect.Contains(actualX - offsetX, actualY - offsetY))
+                return false;
+
             if (!MouseDown(button))
                 return false;
 
-            return MouseUp(button);
+            if (!MouseUp(button)) MouseUp(button); // Down was sent. Await UI acknowledgement before any further click.
+            return true;
         }
 
         private static bool SendMouse(uint flags)
@@ -280,14 +286,10 @@ namespace Turbo.Plugins.s7o
         private enum MysticStage
         {
             Idle,
-            ValidateReady,
             ClickGenerate,
             WaitGeneratedChoices,
-            SelectBestChoice,
             WaitOptionSelected,
-            ClickSelectProperty,
             WaitCommitted,
-            Finish
         }
 
         private enum ButtonState
@@ -351,7 +353,7 @@ namespace Turbo.Plugins.s7o
         private string _lastChoicesSignature = string.Empty;
         private int _choicesStableSinceTick;
         private int _lastChoiceClickTick;
-        private int _generatedReadyTimeouts;
+        private int _confirmRetries;
 
         private AffixValue _target;
         private RollChoice _selectedChoice;
@@ -764,9 +766,8 @@ namespace Turbo.Plugins.s7o
             _lastChoicesSignature = string.Empty;
             _choicesStableSinceTick = 0;
             _lastChoiceClickTick = 0;
-            _generatedReadyTimeouts = 0;
 
-            _stage = MysticStage.ValidateReady;
+            _stage = MysticStage.ClickGenerate;
             ClearDeadline();
             Delay(now, 0);
 
@@ -807,271 +808,143 @@ namespace Turbo.Plugins.s7o
 
             switch (_stage)
             {
-                case MysticStage.ValidateReady:
-                {
-                    var state = GetEnchantButtonState();
-
-                    if (state == ButtonState.PlaceItem)
-                    {
-                        StopRun("place an item first");
-                        return;
-                    }
-
-                    if (!HasAnySelectedAffix() && state == ButtonState.ReplaceProperty)
-                    {
-                        StopRun("select the item stat first");
-                        return;
-                    }
-
-                    _stage = MysticStage.ClickGenerate;
-                    Delay(now, p.PollDelay);
-                    return;
-                }
-
                 case MysticStage.ClickGenerate:
                 {
+                    EnsureDeadline(now, p.StateTimeout);
+                    var state = GetEnchantButtonState();
+                    if (state == ButtonState.PlaceItem) { StopRun("place an item first"); return; }
+                    if (state == ButtonState.SelectProperty && _attemptCount == 0 && _selectedChoice == null)
+                    {
+                        // An existing roll has already been paid for. Resolve it before any new spend.
+                        DebugLog("RESUME pending choices");
+                        _cycleStartTick = now;
+                        _confirmRetries = 0;
+                        ClearDeadline();
+                        _stage = MysticStage.WaitGeneratedChoices;
+                        goto case MysticStage.WaitGeneratedChoices;
+                    }
+                    if (state != ButtonState.ReplaceProperty)
+                    {
+                        if (DeadlineExpired(now)) StopRun("Replace Property unavailable");
+                        else Delay(now, p.PollDelay);
+                        return;
+                    }
                     if (MaxEnchantAttempts > 0 && _attemptCount >= MaxEnchantAttempts)
                     {
                         StopRun("max attempts reached");
                         return;
                     }
-
-                    if (!CanAffordNextRoll())
+                    if (!HasAnySelectedAffix())
                     {
-                        StopRun("gold/material limit");
+                        if (_selectedChoice == null || DeadlineExpired(now)) StopRun("select the item stat first");
+                        else Delay(now, p.PollDelay);
                         return;
                     }
-
-                    var state = GetEnchantButtonState();
-                    if (state != ButtonState.ReplaceProperty)
-                    {
-                        Delay(now, p.PollDelay);
-                        return;
-                    }
-
-                    if (CurrentCommittedAffixIsMax())
-                    {
-                        StopRun("target max reached");
-                        return;
-                    }
-
+                    if (!CanAffordNextRoll()) { StopRun("gold/material limit"); return; }
+                    if (CurrentCommittedAffixIsMax()) { StopRun("target max reached"); return; }
                     if (!ClickUi(_enchantButton, "Replace Property"))
                     {
-                        Delay(now, 30);
+                        if (DeadlineExpired(now)) StopRun("could not click Replace Property");
+                        else Delay(now, 30);
                         return;
                     }
-
                     _attemptCount++;
                     _cycleStartTick = now;
                     _perfectPendingStop = false;
-
+                    _selectedChoice = null;
                     _lastChoicesSignature = string.Empty;
                     _choicesStableSinceTick = 0;
-                    _lastChoiceClickTick = 0;
-                    _generatedReadyTimeouts = 0;
-
+                    _confirmRetries = 0;
                     _stage = MysticStage.WaitGeneratedChoices;
                     ClearDeadline();
-
-                    // Use only a short initial delay. The real wait happens by detecting readiness.
                     Delay(now, p.AfterRoll);
-                    DebugLog("CLICK generate attempt=" + _attemptCount);
+                    DebugLog("SENT generate attempt=" + _attemptCount);
                     return;
                 }
 
                 case MysticStage.WaitGeneratedChoices:
                 {
                     EnsureDeadline(now, Math.Max(p.StateTimeout, RollAnimationTimeoutMs));
-
                     var choices = ReadVisibleRollChoices();
-
-                    if (ChoicesAreStableAndSelectable(now, choices))
-                    {
-                        ClearDeadline();
-                        _stage = MysticStage.SelectBestChoice;
-                        Delay(now, 0);
-                        return;
-                    }
-
-                    if (DeadlineExpired(now))
-                    {
-                        ClearDeadline();
-
-                        // If the UI is selectable but text stability never latched, allow the fallback.
-                        if (choices.Count >= 3 && GetEnchantButtonState() == ButtonState.SelectProperty)
-                        {
-                            _stage = MysticStage.SelectBestChoice;
-                            Delay(now, 0);
-                            return;
-                        }
-
-                        _generatedReadyTimeouts++;
-
-                        if (_generatedReadyTimeouts <= 2)
-                        {
-                            DebugLog("generated choices not ready; extending wait #" + _generatedReadyTimeouts);
-                            Delay(now, p.PollDelay);
-                            return;
-                        }
-
-                        StopRun("generated choices not ready");
-                        return;
-                    }
-
-                    Delay(now, p.PollDelay);
-                    return;
-                }
-
-                case MysticStage.SelectBestChoice:
-                {
-                    var choices = ReadVisibleRollChoices();
-
                     if (!ChoicesAreStableAndSelectable(now, choices))
                     {
-                        _stage = MysticStage.WaitGeneratedChoices;
-                        Delay(now, p.PollDelay);
+                        if (DeadlineExpired(now))
+                        {
+                            DebugLog("WAIT button=" + GetEnchantButtonState() + " rows=" + choices.Count);
+                            StopRun("roll not confirmed - check Mystic");
+                        }
+                        else Delay(now, p.PollDelay);
                         return;
                     }
-
                     var best = ChooseBestRollChoice(choices);
-                    if (best == null || best.Element == null)
-                    {
-                        StopRun("no selectable choice");
-                        return;
-                    }
-
+                    if (best == null || best.Element == null) { StopRun("no selectable choice"); return; }
                     _selectedChoice = best;
                     _perfectPendingStop = best.IsMax;
-
-                    if (_lastChoiceClickTick != 0 && unchecked(now - _lastChoiceClickTick) < ChoiceClickRetryMs)
-                    {
-                        Delay(now, p.PollDelay);
-                        return;
-                    }
-
-                    if (!ClickChoice(best))
-                    {
-                        _lastChoiceClickTick = now;
-                        Delay(now, ChoiceClickRetryMs);
-                        return;
-                    }
-
-                    _lastChoiceClickTick = now;
-
-                    _stage = MysticStage.WaitOptionSelected;
                     ClearDeadline();
-                    Delay(now, p.ClickDelay);
-                    DebugLog("CHOICE selected index=" + best.Index + " value=" + best.Value.ToString(CultureInfo.InvariantCulture) + " target=" + (_target == null ? "?" : _target.Value.ToString(CultureInfo.InvariantCulture)) + " max=" + best.IsMax + " raw=" + best.RawText);
+                    EnsureDeadline(now, p.StateTimeout);
+                    _stage = MysticStage.WaitOptionSelected;
+                    _lastChoiceClickTick = now;
+                    bool sent = ClickChoice(best);
+                    DebugLog("CHOICE index=" + best.Index + " max=" + best.IsMax + " raw=" + best.RawText + " sent=" + sent);
+                    Delay(now, sent ? p.ClickDelay : ChoiceClickRetryMs);
                     return;
                 }
 
                 case MysticStage.WaitOptionSelected:
                 {
-                    EnsureDeadline(now, p.StateTimeout);
-
-                    bool selected = HasSelectedGeneratedChoice();
-                    bool buttonReady = GetEnchantButtonState() == ButtonState.SelectProperty;
-
-                    if (selected && buttonReady)
+                    bool ready = GetEnchantButtonState() == ButtonState.SelectProperty;
+                    if (ready && HasSelectedGeneratedChoice())
                     {
-                        ClearDeadline();
-                        _stage = MysticStage.ClickSelectProperty;
-                        Delay(now, 0);
-                        return;
-                    }
-
-                    // If the click did not register, retry selecting the same choice.
-                    if (_selectedChoice != null
-                        && _lastChoiceClickTick != 0
-                        && unchecked(now - _lastChoiceClickTick) >= ChoiceClickRetryMs
-                        && buttonReady)
-                    {
-                        if (ClickChoice(_selectedChoice))
+                        if (ClickUi(_enchantButton, "Select Property"))
                         {
-                            _lastChoiceClickTick = now;
-                            Delay(now, p.PollDelay);
+                            _stage = MysticStage.WaitCommitted;
+                            ClearDeadline();
+                            Delay(now, p.AfterSelect);
+                            DebugLog("SENT confirm index=" + _selectedChoice.Index);
                             return;
                         }
-
+                    }
+                    if (DeadlineExpired(now)) { StopRun("choice selection not confirmed"); return; }
+                    if (ready && unchecked(now - _lastChoiceClickTick) >= ChoiceClickRetryMs
+                        && BuildChoicesSignature(ReadVisibleRollChoices()) == _lastChoicesSignature)
+                    {
                         _lastChoiceClickTick = now;
-                        Delay(now, ChoiceClickRetryMs);
-                        return;
+                        ClickChoice(_selectedChoice);
                     }
-
-                    if (DeadlineExpired(now))
-                    {
-                        ClearDeadline();
-                        StopRun("choice selection not confirmed");
-                        return;
-                    }
-
                     Delay(now, p.PollDelay);
-                    return;
-                }
-
-                case MysticStage.ClickSelectProperty:
-                {
-                    if (!HasSelectedGeneratedChoice())
-                    {
-                        _stage = MysticStage.WaitOptionSelected;
-                        Delay(now, p.PollDelay);
-                        return;
-                    }
-
-                    if (GetEnchantButtonState() != ButtonState.SelectProperty)
-                    {
-                        Delay(now, p.PollDelay);
-                        return;
-                    }
-
-                    if (!ClickUi(_enchantButton, "Select Property"))
-                    {
-                        Delay(now, 30);
-                        return;
-                    }
-
-                    _stage = MysticStage.WaitCommitted;
-                    ClearDeadline();
-                    Delay(now, p.AfterSelect);
-                    DebugLog("ACCEPT selected index=" + (_selectedChoice == null ? -1 : _selectedChoice.Index));
                     return;
                 }
 
                 case MysticStage.WaitCommitted:
                 {
                     EnsureDeadline(now, p.StateTimeout);
-
-                    if (GetEnchantButtonState() == ButtonState.ReplaceProperty)
+                    var state = GetEnchantButtonState();
+                    if (state == ButtonState.ReplaceProperty)
                     {
                         ClearDeadline();
-
-                        if (_cycleStartTick != 0)
-                            _lastCycleElapsedMs = unchecked(now - _cycleStartTick);
-
-                        if (_perfectPendingStop)
-                        {
-                            StopRun("target max reached");
-                            return;
-                        }
-
+                        _lastCycleElapsedMs = unchecked(now - _cycleStartTick);
+                        DebugLog("COMMITTED cycleMs=" + _lastCycleElapsedMs);
+                        if (_perfectPendingStop) { StopRun("target max reached"); return; }
                         _stage = MysticStage.ClickGenerate;
                         Delay(now, p.PollDelay);
                         return;
                     }
-
                     if (DeadlineExpired(now))
                     {
-                        ClearDeadline();
-                        _stage = MysticStage.ClickGenerate;
-                        Delay(now, p.PollDelay);
+                        // Retry only an unchanged, still-selected option. Never retry a paid roll blindly.
+                        if (state == ButtonState.SelectProperty && _confirmRetries == 0 && HasSelectedGeneratedChoice())
+                        {
+                            _confirmRetries++;
+                            ClearDeadline();
+                            EnsureDeadline(now, p.StateTimeout);
+                            _stage = MysticStage.WaitOptionSelected;
+                            DebugLog("RETRY same confirmation");
+                            goto case MysticStage.WaitOptionSelected;
+                        }
+                        StopRun("enchant not confirmed - check Mystic");
                     }
-
                     return;
                 }
-
-                case MysticStage.Finish:
-                    StopRun("finished");
-                    return;
             }
         }
 
@@ -1577,12 +1450,8 @@ namespace Turbo.Plugins.s7o
             if (choices == null || choices.Count < 3)
                 return false;
 
-            return choices.Any(x => x.Index == index);
-        }
-
-        private bool HasEnoughGeneratedChoices()
-        {
-            return ReadVisibleRollChoices().Count >= 3;
+            return BuildChoicesSignature(choices) == _lastChoicesSignature
+                && choices.Any(x => x.Index == index && x.RawText == _selectedChoice.RawText);
         }
 
         private string BuildChoicesSignature(List<RollChoice> choices)
