@@ -1116,6 +1116,18 @@ namespace Turbo.Plugins.s7o
                 // Manual Dash retains its separate confirmation/restore behavior.
             }
 
+            if (_assistControlLost && NonSeasonAssist)
+            {
+                if (AssistControlled()) { _assistStatus="controlled"; return; }
+                _assistControlLost=false;
+                // A displaced player must re-evaluate the route from the actual position.
+                if (_assistAttackKey!=ActionKey.Unknown && s7o_GenMonkInput.Owns(_assistAttackKey)
+                    && Hud.Game.Me.AnimationState!=AcdAnimationState.Attacking) ReleaseAssistAttack();
+                ResetAssistContactRecovery();
+                _assistProbeTargetAcd=0u;
+                _assistHitVerified=false;
+                _assistApproachPending=true;
+            }
             _hasCombinationStrike = HasCombinationStrikePassive();
             if (!_hasCombinationStrike && _targetKey != ActionKey.Unknown && !_targetForesight)
                 CancelTarget();
@@ -2959,6 +2971,19 @@ namespace Turbo.Plugins.s7o
                 || _oculusCarry.Phase!=OculusCarryPhase.None || AssistRealLocalRecovery())return selected;
             // An active explosion-recovery owner is not an optional scoring opportunity.
             if(_assistHazardReturnAcd!=0 && HasAssistPendingMoltenRecovery())return selected;
+            // A nearby summon may bridge downtime but must not own the Guardian fight.
+            if(NonSeasonAssist && Hud.Game.Me.InGreaterRift && Hud.Game.RiftPercentage>=100
+                && !AssistHasMovementTargetOverride(now) && CanUseAssistLocalPrimary())
+            {
+                var boss=AssistRaimentBoss();
+                if(AssistGuardianCombatReady(boss) && !IsAssistRouteSuppressed(boss)
+                    && (IsAssistLocalPrimaryTarget(boss) || (canDash && CanEngageAssistPosition(boss,true,now))))
+                {
+                    _assistSelectedPositionTarget=null;_assistSelectedPositionPoint=null;
+                    _assistSelectedPositionReason=null;_assistSelectedPositionCircleAcd=0;
+                    return boss;
+                }
+            }
             var goal=ResolveAssistEliteGoal();
             bool selectedElite=selected!=null && IsAssistPositionElite(selected);
             if(selectedElite)goal=selected;
@@ -9959,13 +9984,40 @@ private IMonster PickAssistAcquisitionContact(bool canDash, int now)
                 && IsAssistPositionHazardFree(point) && IsAssistMalletPointFree(point);
         }
 
+        private static bool BodyInWalkLane(double dx,double dy,double x,double y,double radius)
+        {
+            double len2=dx*dx+dy*dy, along=dx*x+dy*y;
+            if (along<=0 || along>=len2 || radius<=0) return false;
+            double cross=dx*y-dy*x;
+            return cross*cross < radius*radius*len2;
+        }
+
+        // Only predict the first few yards of walking. Bodies never veto a Dash.
+        private bool AssistWalkCrowded(IWorldCoordinate to,IMonster goal)
+        {
+            if (!NonSeasonAssist || to==null) return false;
+            var me=Hud.Game.Me; var from=me.FloorCoordinate;
+            double radius=AssistPlayerContactRadius();
+            foreach(var body in _assistCandidates)
+            {
+                if(body==null || (goal!=null && body.AcdId==goal.AcdId) || !body.IsAlive
+                    || body.WorldId!=me.WorldId || body.FloorCoordinate==null)continue;
+                var at=body.FloorCoordinate;
+                if(!AssistSameHeight(from,at) || AssistBodyGap(from,body)>6)continue;
+                if(BodyInWalkLane(to.X-from.X,to.Y-from.Y,at.X-from.X,at.Y-from.Y,
+                    body.RadiusScaled+radius))return true;
+            }
+            return false;
+        }
+
         private bool CanAdvanceAssistRare(IMonster target, IMonster local)
         {
             // A temporary Spirit target must not indefinitely own input once a yellow has a safe approach.
             if (target == null || target.Rarity != ActorRarity.Rare || IsAssistPositionElite(local)
                 || IsAssistShieldedMinion(local) || !IsAssistEligible(target)
                 || AssistTargetTier(target) <= AssistTargetTier(local)) return false;
-            return !IsAssistRouteSuppressed(target) && IsAssistNativeFollowHazardFree(target);
+            return !IsAssistRouteSuppressed(target) && !AssistWalkCrowded(target.FloorCoordinate,target)
+                && IsAssistNativeFollowHazardFree(target);
         }
 
         private bool IsAssistLocalPrimaryTarget(IMonster target)
@@ -14585,18 +14637,52 @@ private bool TryPickAssistDashPointPlanningBody(IMonster target, bool hazardEsca
             return (theme != null && theme.Active) || (attack != null && attack.Active);
         }
 
+        // Read the local hero, never infer season from missing buffs during a load.
+        private bool NonSeasonAssist { get { return _assistActive && Hud.Game.Me.Hero?.Seasonal == false; } }
+        private bool _assistControlLost;
+
+        private bool AssistControlled()
+        {
+            try
+            {
+            var me=Hud.Game.Me; var a=Hud.Sno.Attributes;
+            return me.GetAttributeValueAsInt(a.Stunned,uint.MaxValue,0)>0
+                || me.GetAttributeValueAsInt(a.Frozen,uint.MaxValue,0)>0
+                || me.GetAttributeValueAsInt(a.Feared,uint.MaxValue,0)>0
+                || me.GetAttributeValueAsInt(a.In_Knockback,uint.MaxValue,0)>0;
+            }
+            catch { return false; }
+        }
+
+        private bool OrdinaryPrimaryObserved(string animation)
+        {
+            foreach(var skill in _generators)
+            {
+                if(skill==null || skill.Key!=_assistMainKey || skill.SnoPower==null)continue;
+                if(skill.SnoPower.Sno==Hud.Sno.SnoPowers.Monk_WayOfTheHundredFists.Sno
+                    && animation.IndexOf("rapidstrikes",StringComparison.OrdinalIgnoreCase)>=0)return true;
+                // Alternate native animations still need this generator's own fresh stack.
+                return GeneratorIcon(skill)>0 && OtherGeneratorAttackWindow(skill)
+                    && FindAssistOwnAttackBody()!=null;
+            }
+            return false;
+        }
+
         private void ObserveAssistWotHf()
         {
             int tick = Hud.Game.CurrentGameTick;
             if (tick == _assistWotHfObservationGameTick) return;
             _assistWotHfObservationGameTick = tick;
-            if (!AssistWotHfHeartbeatEnabled() || _pulse != ActionKey.Unknown
+            bool ordinary=NonSeasonAssist;
+            if(ordinary && AssistControlled()) { _assistControlLost=true; return; }
+            if ((!ordinary && !AssistWotHfHeartbeatEnabled()) || _pulse != ActionKey.Unknown
                 || _selfDashKey != ActionKey.Unknown || _assistAttackKey != _assistMainKey
                 || !s7o_GenMonkInput.IsDown(_assistMainKey)
                 || Hud.Game.Me.AnimationState != AcdAnimationState.Attacking) return;
             string animation = GenMonkAnimationName(Hud.Game.Me.Animation);
-            if (animation.IndexOf("rapidstrikes", StringComparison.OrdinalIgnoreCase) < 0
-                || tick <= _assistWotHfResumeGameTick) return;
+            if (tick <= _assistWotHfResumeGameTick) return;
+            if (ordinary ? !AssistRequested() || !OrdinaryPrimaryObserved(animation)
+                : animation.IndexOf("rapidstrikes", StringComparison.OrdinalIgnoreCase) < 0) return;
             // A fresh exact generator animation is a heartbeat proxy, not proof of 350 stacks.
             _assistWotHfLastGameTick = tick;
             _assistWotHfResumePending = false;
@@ -15872,7 +15958,8 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
 
         private bool HasAssistSafeCircleWalk(IWorldCoordinate from, IWorldCoordinate to, IMonster target)
         {
-            if (!CanAttackAssistFrom(to, target) || MapAssistAttackBlocked(to, target)) return false;
+            if (!CanAttackAssistFrom(to, target) || MapAssistAttackBlocked(to, target)
+                || AssistWalkCrowded(to,null)) return false;
             var status = MapAssistStatus();
             if (status == null || !AssistDetourCorridorFree(from, to, status)) return false;
             if (!IsAssistSkeletonFireWalkFree(from, to) || !IsAssistMalletWalkFree(from, to)
@@ -16029,7 +16116,9 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             // Main Orlash only. Known blasts/cores retain priority; clone directions are not inferred.
             if(!AssistSoftRecoveryActive && RefreshAssistPositionActors() && !AssistReactiveEscapeDue() && !AssistMoltenEscapeDue()
                 && !AssistMalletEscapeDue() && TryStartAssistOrlashCoreDash(dash,now))return true;
-            if (AssistFirstPrimaryPending() && _assistAttackKey == ActionKey.Unknown
+            bool prioritizeGuardian=NonSeasonAssist && canDashNow && Hud.Game.Me.InGreaterRift
+                && Hud.Game.RiftPercentage>=100 && AssistGuardianCombatReady(AssistRaimentBoss());
+            if (!prioritizeGuardian && AssistFirstPrimaryPending() && _assistAttackKey == ActionKey.Unknown
                 && _assistPrimaryHandoffWorld == 0 && _assistTransitPrimaryAcd == 0
                 && !_assistNavigationPending && _assistRouteWalkStage == 0
                 && !_assistGroupMoving && !_rangedCleanup && _juggerFocusAcd == 0
@@ -16066,13 +16155,16 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                 else if (canDashNow && TryResumeAssistTransitDash(transitPrimary, dash, now)) return true;
 
                 var local = PickAssistLocalPrimaryByTier(FindAssistCandidate(_assistTargetAcd), preferHigherTier: true);
-                if (local != null && !CanAdvanceAssistRare(transitPrimary, local))
+                if (local != null && !CanAdvanceAssistRare(transitPrimary, local)
+                    && !(NonSeasonAssist && canDashNow && transitPrimary!=null
+                        && transitPrimary.Rarity==ActorRarity.Boss && AssistGuardianCombatReady(transitPrimary)
+                        && !AssistWalkCrowded(transitPrimary.FloorCoordinate,transitPrimary)))
                 {
                     SetAssistLocalPrimary(local, now, transitPrimary == null);
                     return HoldAssistAttack(local, now, AssistAttackReachYards, true, false);
                 }
             }
-            var initial=transitPrimary==null && AssistFirstPrimaryPending() && !AssistRealLocalRecovery()?PickAssistInitialPrimary():null;
+            var initial=!prioritizeGuardian && transitPrimary==null && AssistFirstPrimaryPending() && !AssistRealLocalRecovery()?PickAssistInitialPrimary():null;
             if (initial!=null && AssistTargetTier(initial)==(int)AssistPriority.Trash)
                 initial=PreferDenseAssistTrash(initial,false,now) ?? initial;
             var target = transitPrimary ?? initial ?? AssistTarget(canDashNow, now);
@@ -16552,6 +16644,20 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
                     }
                 }
             }
+            // No validated Dash was submitted. Keep attacking while a body blocks walking.
+            if (approaching && NonSeasonAssist && !followingPull && !hazardUrgent && !moltenEscape
+                && !AssistHasMovementTargetOverride(now) && IsAssistPositionElite(target)
+                && AssistWalkCrowded(target.FloorCoordinate,target) && CanUseAssistLocalPrimary())
+            {
+                var local=PickAssistLocalPrimaryByTier(null,true);
+                if(local!=null && local.AcdId!=target.AcdId)
+                {
+                    RememberAssistTransitPrimary(target,local);
+                    SetAssistLocalPrimary(local,now,false);
+                    _assistPositionReason="body-block-contact";
+                    return HoldAssistAttack(local,now,AssistAttackReachYards,true,false);
+                }
+            }
             // A failed Dash owns navigation only while the target needs an approach.
             if (!moltenEscape && _assistNavigationPending)
             {
@@ -16747,6 +16853,7 @@ private void ConsiderAssistCirclePoint(AssistPositionCircle circle, IWorldCoordi
             else if(_assistDoorTarget!=null && IsAssistBlockedRouteDoor(_assistDoorTarget)
                 && _assistDoorClicks==0 && !_assistDoorDashSpent)
                 _assistBlockedDoorTried.Remove(_assistDoorTarget.AcdId);
+            _assistControlLost=false;
             _assistPrimaryHandoffWorld=0u;
             ClearAssistTransitPrimary();
             _assistCircleWalkStarted = _assistCircleWalkRetryAt = int.MinValue;
