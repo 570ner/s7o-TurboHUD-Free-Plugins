@@ -23,6 +23,7 @@ namespace Turbo.Plugins.s7o
         public bool AutoSnapEnabled = true;
         public bool AutoSiphonEnabled = true;
         public bool FuneraryPickWeaving = true;
+        public bool SaveLandOfTheDeadAfter90Percent = false; // Save Land of the Dead after 90% Rift Progression
         public bool LateRefreshAssist = true;
         public bool PrioritizeDebuffedElites = true;
         public bool RemoteNecromancerTargetAssist = true;
@@ -486,6 +487,7 @@ namespace Turbo.Plugins.s7o
         private bool _engageRefreshConsumed;
         private uint _lastSiphonTargetAcdId;
         private uint _manualJuggerLockAcdId;
+        private uint _selectedJuggerId, _selectedJuggerWorld;
         private int _manualTargetUntilTick;
         private uint _badHoverAcdId;
         private int _badHoverCount;
@@ -718,26 +720,38 @@ namespace Turbo.Plugins.s7o
 
         public void ForceStopForDisable()
         {
-            ResetRuntime(true);
+            try { RestoreLotdReservation(); }
+            finally { _lotdReservationReleased=false; ResetRuntime(true); ClearPortalObservation(); }
         }
 
         public void OnNewArea(bool newGame, ISnoArea area)
         {
-            if (newGame) _lastPortalOrigin=0;
+            if (!newGame) { try { ObservePortalArrival(area); } catch { } }
+            if (newGame)
+            {
+                try { RestoreLotdReservation(); } catch { }
+                _lotdReservationReleased=false;
+                _lastPortalOrigin=_lastPortalOriginArea=0;
+                ClearPortalObservation();
+            }
             ResetRuntime(true);
             ClearManualJuggerLock();
         }
 
         public void AfterCollect()
         {
+            int tick = 0;
+            bool spaceAttackTurn = false;
+            IMonster lanceTarget = null;
             try
             {
+                try { UpdateLotdReservation(); } catch { try { RestoreLotdReservation(); } catch { } }
+                if (_portalClickActor!=0) { try { ObservePortalArrival(Hud.Game.Me?.SnoArea); } catch { } }
                 if (!_pulseActive && (_siphonPulseOwned || _standstillOwned))
                 {
                     ReleasePulseInput();
                     if (_siphonPulseOwned || _standstillOwned) return;
                 }
-                int tick = 0;
                 try { tick = Hud.Game.CurrentGameTick; } catch { }
                 if (tick > 0)
                     TryCloseChatOpenedByOwnedPulse(tick);
@@ -766,6 +780,8 @@ namespace Turbo.Plugins.s7o
                     return;
                 }
                 bool lanceHeld;
+                _rushRefreshTurn = false;
+                if (_selectedJuggerId != 0) UpdateJuggerRange(tick);
                 if (DriveAssist(tick, out lanceHeld)) return;
                 if (!lanceHeld) { _landingUntil = 0; _rushInFlight = false; }
                 if (!SpaceCombatEnabled && ProcessCircleTeleportHotkey(tick, lanceHeld))
@@ -780,9 +796,11 @@ namespace Turbo.Plugins.s7o
                 bool transforming = Hud.Game.Me.AnimationState == AcdAnimationState.Transform;
                 if (transforming && IsRushAnimation(Hud.Game.Me.Animation))
                 {
+                    _lanceAimAcd = 0;
                     _rushInFlight = lanceHeld && AutoSiphonEnabled;
                     if (lanceHeld && AutoSiphonEnabled)
                     {
+                        if (_castingLance && !ReleaseAssistInput()) return;
                         if (_pulseActive) StopPulseNow("blood_rush");
                         return;
                     }
@@ -798,6 +816,7 @@ namespace Turbo.Plugins.s7o
                     }
                 }
 
+                spaceAttackTurn = _spaceActive && lanceHeld;
                 ProcessJuggerHotkey(tick);
 
                 // Keep the passive red remote-primary ring current even while the local
@@ -884,7 +903,7 @@ namespace Turbo.Plugins.s7o
                         return;
                     }
                 }
-                bool triedEmergency = freshManualEngagement || (_openingSiphonPending && _probeBody != 0);
+                bool triedEmergency = _rushRefreshTurn || freshManualEngagement || (_openingSiphonPending && _probeBody != 0);
                 if (triedEmergency && TryEmergencyRefresh(tick))
                 {
                     if (_pulseActive)
@@ -1008,6 +1027,17 @@ namespace Turbo.Plugins.s7o
                     QueueLateRefreshIntent(tick, true);
                 }
 
+                if (_spaceActive && GuardianStaging(_guardian) && !IsAliveTarget(_guardian) &&
+                    !_pulseActive && !_siphonPulseOwned && !_standstillOwned && !HealthAtOrBelow(0.50) &&
+                    !_coldRisk && !_arcaneRecovery && tick>=_damageUntil && SafeLanding(Hud.Game.Me.FloorCoordinate,true) &&
+                    _manualJuggerLockAcdId==0 && _lastPluginCursorMoveTick<tick)
+                {
+                    var screen=_guardian.FloorCoordinate.ToScreenCoordinate(true,true);
+                    if (screen!=null && IsAutoSnapHoverPoint(screen.X,screen.Y) &&
+                        !IsInsideSiphonClickDangerUi((int)Math.Round(screen.X),(int)Math.Round(screen.Y)) &&
+                        ReleaseAssistInput() && SafeMouseMove(screen.X,screen.Y,tick,_guardian.AcdId))
+                    { spaceAttackTurn=false; return; }
+                }
                 IMonster target = null;
                 IMonster siphonTarget = null;
                 IMonster manualTarget = GetManualJuggerLockTarget();
@@ -1067,15 +1097,24 @@ namespace Turbo.Plugins.s7o
                 if (!IsAliveTarget(target) && !IsAliveTarget(siphonTarget) && AnyEliteOrMinionCandidateExists())
                     CancelForcedAutosnap();
 
+                lanceTarget = target ?? siphonTarget;
                 RunAutoSiphon(tick, siphonTarget, newLanceEngagement);
-                if (_spaceActive) DriveLance(tick, target ?? siphonTarget);
 
                 // Capture hover truth created by cursor movement later in this collection.
                 if (!_pulseActive) UpdatePassiveEliteHoverCache(tick);
             }
             catch
             {
+                spaceAttackTurn = false;
                 ResetRuntime(true);
+            }
+            finally
+            {
+                if (spaceAttackTurn && _spaceActive)
+                {
+                    try { DriveLance(tick, lanceTarget); }
+                    catch { ResetRuntime(true); }
+                }
             }
         }
 
@@ -1249,6 +1288,110 @@ namespace Turbo.Plugins.s7o
                 _lastOwnedUiCloseTick = tick;
             }
             catch { }
+        }
+
+        private const string LotdProfileCode = "Necro_LandOfTheDead_EliteOrDensity";
+        private s7o_AutoSkill _lotdReservationOwner;
+        private int _lotdReservedBit, _lotdOriginalBit;
+        private bool _lotdOriginalProfile, _lotdReservationReleased;
+        private uint _lotdReservationHero;
+
+        private static int LotdSlotBit(ActionKey key)
+        {
+            switch (key)
+            {
+                case ActionKey.LeftSkill: return 1;
+                case ActionKey.RightSkill: return 2;
+                case ActionKey.Skill1: return 4;
+                case ActionKey.Skill2: return 8;
+                case ActionKey.Skill3: return 16;
+                case ActionKey.Skill4: return 32;
+                default: return 0;
+            }
+        }
+
+        private void RestoreLotdReservation()
+        {
+            var auto=_lotdReservationOwner;
+            if (auto==null) return;
+            int mask=auto.GetManualSlotAutoCastMask();
+            int restored=(mask & ~_lotdReservedBit) | _lotdOriginalBit;
+            if (mask!=restored) auto.SetManualSlotAutoCastMask(restored);
+            if (auto.GetConditionalProfileEnabled(LotdProfileCode)!=_lotdOriginalProfile)
+                auto.SetConditionalProfileEnabled(LotdProfileCode,_lotdOriginalProfile);
+            _lotdReservationOwner=null;
+            _lotdReservedBit=_lotdOriginalBit=0;
+            _lotdOriginalProfile=false;
+        }
+
+        private static bool GuardianCombatReady(IMonster boss)
+        {
+            return boss!=null && boss.IsAlive && boss.Attackable && !boss.Invulnerable &&
+                !boss.Untargetable && !boss.Hidden && !boss.Invisible && !boss.Stealthed &&
+                boss.AnimationState!=AcdAnimationState.Dead && boss.AnimationState!=AcdAnimationState.Spawn &&
+                boss.AnimationState!=AcdAnimationState.Transform && boss.AnimationState!=AcdAnimationState.Cutscene;
+        }
+
+        // Reservation belongs to the rift, not to Space input or the combat reset lifecycle.
+        private void UpdateLotdReservation()
+        {
+            if (!SaveLandOfTheDeadAfter90Percent || !Enabled)
+            { RestoreLotdReservation(); _lotdReservationReleased=false; return; }
+            if (Hud.Game.IsLoading) return;
+            if (!Hud.Game.IsInGame)
+            { RestoreLotdReservation(); _lotdReservationReleased=false; return; }
+            var me=Hud.Game.Me;
+            if (me==null || me.Powers==null || me.HeroClassDefinition==null) return;
+            if (me.HeroId!=_lotdReservationHero)
+            { RestoreLotdReservation(); _lotdReservationReleased=false; _lotdReservationHero=me.HeroId; }
+            if (!me.InGreaterRift || Hud.Game.IsInTown || Hud.Game.RiftPercentage<90 ||
+                me.HeroClassDefinition.HeroClass!=HeroClass.Necromancer || !HasRequiredSet(me))
+            { RestoreLotdReservation(); _lotdReservationReleased=false; return; }
+            if (_lotdReservationReleased) return;
+            if (Hud.Game.RiftPercentage>=100)
+            {
+                bool ready=IsCompletedGreaterRiftRewardDialogVisible();
+                if (!ready)
+                    foreach (var boss in Hud.Game.AliveMonsters)
+                        if (boss!=null && boss.WorldId==me.WorldId && boss.Rarity==ActorRarity.Boss &&
+                            !boss.Illusion && boss.SnoActor!=null &&
+                            boss.SnoActor.Sno!=ActorSnoEnum._x1_lr_boss_terrordemon_a_breathminion && GuardianCombatReady(boss))
+                        { ready=true; break; }
+                if (!ready)
+                    foreach (var actor in Hud.Game.Actors)
+                        if (actor!=null && actor.SnoActor!=null && actor.WorldId==me.WorldId &&
+                            actor.SnoActor.Sno==ActorSnoEnum._p1_lr_tieredrift_nephalem)
+                        { ready=true; break; }
+                if (ready)
+                { RestoreLotdReservation(); _lotdReservationReleased=true; return; }
+            }
+            var auto=Hud.GetPlugin<s7o_AutoSkill>();
+            var skill=me.Powers.GetUsedSkill(Hud.Sno.SnoPowers.Necromancer_LandOfTheDead);
+            int bit=skill==null?0:LotdSlotBit(skill.Key);
+            if (_lotdReservationOwner!=null && (auto==null || _lotdReservationOwner!=auto || bit!=_lotdReservedBit || !auto.Enabled))
+                RestoreLotdReservation();
+            if (auto==null || !auto.Enabled || bit==0) return;
+            int mask=auto.GetManualSlotAutoCastMask();
+            bool profile=auto.GetConditionalProfileEnabled(LotdProfileCode);
+            if (_lotdReservationOwner==null)
+            {
+                if (!(auto.EnableManualSlotAutoCast && (mask & bit)!=0) &&
+                    !(auto.EnableConditionalAutoCastProfiles && profile)) return;
+                _lotdReservationOwner=auto;
+                _lotdReservedBit=bit;
+                _lotdOriginalBit=mask & bit;
+                _lotdOriginalProfile=profile;
+            }
+            if ((mask & bit)==0 && !profile) return;
+            // Use the public setters without saving a temporary reservation to disk.
+            bool persist=auto.PersistUserSettings;
+            auto.PersistUserSettings=false;
+            try
+            {
+                if ((mask & bit)!=0) auto.SetManualSlotAutoCastMask(mask & ~bit);
+                if (profile) auto.SetConditionalProfileEnabled(LotdProfileCode,false);
+            }
+            finally { auto.PersistUserSettings=persist; }
         }
 
         private bool CanRun()
@@ -1797,7 +1940,8 @@ namespace Turbo.Plugins.s7o
                 return;
 
             long lanceStart = _weaveLanceStart;
-            _weaveLanceStart = 0;
+            bool spaceTiming = _spaceActive && (_castingLance || !IsActionPhysicallyDown(_lanceKey));
+            if (!spaceTiming || !_castingLance) _weaveLanceStart = 0;
             bool fullAuto = AutoSiphonEnabled;
             bool refreshOnly = !fullAuto && LateRefreshAssist;
 
@@ -1898,8 +2042,8 @@ namespace Turbo.Plugins.s7o
             if (FuneraryPickWeaving && !needBuild && corpsesAvailable && !urgent)
             {
                 long now = Stopwatch.GetTimestamp();
-                _weaveLanceStart = lanceStart == 0 || newLanceEngagement ? now : lanceStart;
-                weaveDue = WallClockElapsedMilliseconds(_weaveLanceStart, now) >= 1000
+                if (!spaceTiming) _weaveLanceStart = lanceStart == 0 || newLanceEngagement ? now : lanceStart;
+                weaveDue = _weaveLanceStart != 0 && WallClockElapsedMilliseconds(_weaveLanceStart, now) >= 1000
                     && (IsLeader(currentTarget) || IsBossLike(currentTarget)) && NeedsPickWeave(currentTarget);
             }
             if (needBuild || !corpsesAvailable || weaveDue)
@@ -2049,6 +2193,15 @@ namespace Turbo.Plugins.s7o
                 || !_siphonKeyKnown || _siphonKey == _lanceKey || _movementEscapeLatched
                 || IsPlayerRunning() || IsMovementDisengageActive() || IsManualCursorOverrideActive(tick)
                 || IsActionPhysicallyDown(_siphonKey) || (!RgAutoSnapSiphonAssist && BossAlive()))
+            {
+                _landingUntil = 0;
+                return false;
+            }
+            int stacks;
+            float seconds;
+            if (_spaceActive && IsBuffActive(_snoLandOfTheDead) && !NeedRecoverySiphon(tick)
+                && TryGetPowerShift(out stacks, out seconds) && stacks >= GetActivePowerShiftTarget()
+                && seconds * 1000f > GetActiveLateRefreshWindowMs())
             {
                 _landingUntil = 0;
                 return false;
@@ -2562,9 +2715,9 @@ namespace Turbo.Plugins.s7o
                 _lateRefreshPulseConsumed = false;
         }
 
-        private bool CorpsesAvailable(int tick)
+        private bool CorpsesAvailable(int tick,bool fresh=false)
         {
-            if (_lastCorpseScanTick > 0 && tick - _lastCorpseScanTick < CorpseScanIntervalTicks)
+            if (!fresh && _lastCorpseScanTick > 0 && tick - _lastCorpseScanTick < CorpseScanIntervalTicks)
                 return _cachedCorpsesAvailable;
 
             _lastCorpseScanTick = tick;
@@ -2588,7 +2741,7 @@ namespace Turbo.Plugins.s7o
                     }
                 }
             }
-            catch { }
+            catch { if (fresh) _cachedCorpsesAvailable = true; }
 
             return _cachedCorpsesAvailable;
         }
@@ -2967,7 +3120,9 @@ namespace Turbo.Plugins.s7o
 
         private IEnumerable<IPortal> TravelPortals()
         {
-            // Known-ID lookups must still find a target if the dedicated collection drops it.
+            // The selected native portal can precede both actor collections.
+            var hovered=Hud.Game.SelectedActor as IPortal;
+            if (hovered!=null) yield return hovered;
             foreach (var portal in Hud.Game.Portals ?? Array.Empty<IPortal>())
                 if (portal != null) yield return portal;
             foreach (var portal in TravelActorPortals()) yield return portal;
@@ -3019,6 +3174,8 @@ namespace Turbo.Plugins.s7o
         private ActionKey _assistKey;
         private ushort _assistVk;
         private bool _castingLance;
+        private uint _lanceAimAcd;
+        private int _lanceAimTick, _lanceAimX, _lanceAimY;
         private readonly List<IActor> _waller=new List<IActor>();
         private bool WallerInWalk(IWorldCoordinate from,IWorldCoordinate to)
         {
@@ -3054,7 +3211,7 @@ namespace Turbo.Plugins.s7o
         private readonly List<IActor> _rings = new List<IActor>();
         private readonly List<IActor> _doors = new List<IActor>();
         private readonly List<IMonster> _elites = new List<IMonster>();
-        private struct Danger { public IWorldCoordinate Point, Other; public bool Persistent; public float Radius; public int End; }
+        private struct Danger { public IWorldCoordinate Point, Other; public bool Persistent, Soft, Arcane, Pulse, Orb; public float Radius; public int End; }
         private readonly List<Danger> _fields = new List<Danger>();
         private readonly Dictionary<uint,int> _seenCorpses = new Dictionary<uint,int>();
         private readonly List<uint> _expired = new List<uint>();
@@ -3079,24 +3236,41 @@ namespace Turbo.Plugins.s7o
         {
             if (_assistVk == 0) return true;
             if (!TrySendSiphon(_assistKey, _assistVk, true)) return false;
+            if (_portalDownAt!=0)
+            {
+                AssistLog("portal_up="+_portalDownActor+" heldMs="+WallClockElapsedMilliseconds(_portalDownAt,Stopwatch.GetTimestamp()));
+                _portalDownAt=0; _portalDownActor=0;
+            }
+            bool lance = _castingLance;
+            uint target = _inputTarget;
             _assistVk = 0;
             _castingLance = false;
             _inputTarget = 0;
+            if (lance)
+            {
+                _weaveLanceStart = 0;
+                _shotTrialTick=0; _shotTrialAt=0;
+                AssistLog("lance_up=" + target);
+            }
             return true;
         }
 
         private void ResetAssist()
         {
+            _lanceAimAcd = 0;
             ReleaseAssistInput();
+            ResetShotTrial(); ClearPortalClick();
             _spaceActive = _travelActive = _spaceAttackStarted = false;
             _spaceStart=0;
-            _returnElite=0; _returnUntil=_nextSacrifice=_spentCast=0;
-            _hopGoal=null; _hopElite=0; _hopUntil=_nextBossRange=0;
+            _pulseHere=false; _groupCheckTick=0; _returnElite=0; _returnUntil=_nextSacrifice=_sacrificeObserveUntil=_sacrificeChargeBefore=0;
+            _hopGoal=null; _hopElite=0; _hopUntil=_nextZeiRange=0;
+            ClearEngagedElite();
+            _arcaneRecovery=false;
             _spaceLeader=null; _blockedLeader=0; _shield=_coldRisk=false; _pulses.Clear();
-            _guardian=null; _guardianId=0; _recentHitPoint=null;
+            _guardian=null; _guardianId=_guardianReadyAcd=0; _recentHitPoint=null;
             _lossTick=_damageUntil=_damageRearm=_avoidCloseUntil=0;
             _lossPeak=0;
-            _assistWorld = _aimId = _doorSkip = _retryPortal = 0; _doorRetry=_portalPass=0; _ringPending=_returning=_downtime=_conduit=false; _globeAfter=0; _relayAfter=_returnRingUntil=_ringWalkAfter=_blockedUntil=_walkStarted=0; _walkGap=0;
+            _assistWorld = _aimId = _doorSkip = _retryPortal = 0; _doorRetry=_portalPass=0; _ringPending=_returning=_conduit=false; _positionPhase=_guardianPositionPhase=PositionPhase.Damage; _lotdReadyTicks=-1; _globeAfter=0; _relayAfter=_returnRingUntil=_ringWalkAfter=_blockedUntil=_walkStarted=0; _walkGap=0;
             _walkPoint = null;
             _aimTick = _nextClick = _lastScan = _nextStep = _nextRush = _nextPlan = _discoverAt = 0;
             _failedRush=null; _failedUntil=0;
@@ -3135,21 +3309,128 @@ namespace Turbo.Plugins.s7o
             return best;
         }
 
+        private bool LanceAimUsable(IMonster target)
+        {
+            return IsWithinPestilenceTargetRange(target) && target.AcdId != _blockedLeader
+                && target.WorldId == _assistWorld;
+        }
+
         private void DriveLance(int tick, IMonster target)
         {
-            if (_pulseActive || !IsAliveTarget(target) || target.AcdId==_blockedLeader || !IsActuallySelectedTarget(target.AcdId)
-                || !CombatRequested() || IsCursorOverClickDangerUi()
-                || !(IsBuffActive(_snoLandOfTheDead) || CorpsesAvailable(tick))) {
-                ReleaseAssistInput(); return;
-            }
-            // Never release or duplicate an independently held manual Lance.
-            if (!_castingLance && IsActionPhysicallyDown(_lanceKey)) return;
-            if (_castingLance && target.AcdId == _inputTarget) { _inputUntil = tick + 9; return; }
-            if (ReleaseAssistInput() && PressAssist(_lanceKey, VirtualKeyForAction(_lanceKey), tick + 9))
+            if (!_spaceActive || !CombatRequested() || !Hud.Window.IsForeground
+                || Hud.Game.Me.WorldId != _assistWorld
+                || _circleTeleportStage != CircleTeleportStage.Idle || _rushInFlight || _walkPoint != null
+                || Hud.Game.Me.AnimationState == AcdAnimationState.Transform
+                || _pulseActive || _siphonPulseOwned || _standstillOwned || IsActionPhysicallyDown(_siphonKey)
+                || IsManualCursorOverrideActive(tick) || IsMovementDisengageActive() || _movementEscapeLatched
+                || tick < _deadTargetHandoffUntilTick || IsCursorOverClickDangerUi()
+                || !(IsBuffActive(_snoLandOfTheDead) || CorpsesAvailable(tick)))
             {
-                _castingLance = true; _inputTarget = target.AcdId;
-                AssistLog("lance=" + _inputTarget);
+                if (_castingLance) ReleaseAssistInput();
+                return;
             }
+            if (_assistVk != 0 && !_castingLance) return;
+            if (!_castingLance && IsActionPhysicallyDown(_lanceKey)) return;
+
+            var selected = Hud.Game.SelectedMonster2;
+            IMonster aimTarget = null;
+            if (!_castingLance && _lanceKey != ActionKey.LeftSkill && _lanceAimAcd != 0
+                && _lanceAimTick > 0 && tick >= _lanceAimTick && tick - _lanceAimTick < 9
+                && (_cursorOwned || _lanceAimTick == tick)
+                && IsCursorAtPoint(_lanceAimX, _lanceAimY, CursorNoOpTolerancePxSq)
+                && PointerMatchesSample() && !IsInsideSiphonClickDangerUi(_lanceAimX, _lanceAimY))
+                aimTarget = FindAliveMonsterByAcdId(_lanceAimAcd);
+            if (!LanceAimUsable(target))
+            {
+                target = GetManualJuggerLockTarget();
+                if (!LanceAimUsable(target)) target = _guardian ?? _spaceLeader;
+                if (!LanceAimUsable(target) && _snapPhaseAcdId != 0)
+                    target = FindAliveMonsterByAcdId(_snapPhaseAcdId);
+                if (!LanceAimUsable(target) && _castingLance && _inputTarget != 0)
+                    target = FindAliveMonsterByAcdId(_inputTarget);
+                if (!LanceAimUsable(target) && IsValidSiphonAnchorTarget(selected, IncludeTrashTargets)) target = selected;
+                if (!LanceAimUsable(target)) target = aimTarget;
+                if (!LanceAimUsable(target))
+                {
+                    if (_castingLance) ReleaseAssistInput();
+                    return;
+                }
+            }
+
+            // A held non-locking Lance can follow the probe, including temporary empty hover.
+            // An unmodified left-button binding must not become a ground-move hold.
+            if (_castingLance)
+            {
+                if (_lanceKey == ActionKey.LeftSkill && !IsKeyPhysicallyDown(ForceStandstillVirtualKey)
+                    && !IsAliveTarget(selected)) { ReleaseAssistInput(); return; }
+                _inputTarget = target.AcdId;
+                _inputUntil = tick + 9;
+                if (_weaveLanceStart == 0) _weaveLanceStart = Stopwatch.GetTimestamp();
+                return;
+            }
+            if (_channelReleaseTick == tick) return;
+
+            if (_postTeleportReacquireAcdId!=0 && tick>_postTeleportReacquireUntilTick)
+                ClearPostTeleportReacquire();
+            bool selectedAim = LanceAimUsable(selected)
+                && !IsPostTeleportSelectionStale(selected.AcdId, tick)
+                && !(_postTeleportReacquireAcdId != 0 && _postTeleportReacquireMoveTick == 0);
+            bool probeAim = LanceAimUsable(aimTarget);
+            if (PendingShotTrial(target))
+            {
+                if (!selectedAim || !SameMonster(selected,target) || !PointerMatchesSample())
+                {
+                    if (_shotTrialAimTick==0 || tick<_shotTrialAimLastTick || tick-_shotTrialAimLastTick>6) _shotTrialAimTick=tick;
+                    _shotTrialAimLastTick=tick;
+                    // This is an aim failure, not evidence that the attack cannot cross the terrain.
+                    if (tick-_shotTrialAimTick>=60)
+                    {
+                        _shotTrialState=ShotTrialState.Rejected; _blockedLeader=_shotTrialAcd; _nextPlan=tick;
+                        AssistLog("shot_trial=no_aim target="+_shotTrialAcd);
+                    }
+                    return;
+                }
+                _shotTrialAimTick=0;
+            }
+            // Avoid starting a mouse-bound attack on a selected interaction actor.
+            if (!selectedAim && VirtualKeyForAction(_lanceKey) <= 2
+                && (Hud.Inventory.HoveredItem != null || (Hud.Game.SelectedActor != null
+                    && !(Hud.Game.SelectedActor is IMonster)))) return;
+            if (!selectedAim && !probeAim) return;
+            if (PressAssist(_lanceKey, VirtualKeyForAction(_lanceKey), tick + 9))
+            {
+                _castingLance = true;
+                _inputTarget = target.AcdId;
+                if (SameMonster(target,_spaceLeader) && MovementLeader(target) &&
+                    (_engagedEliteAcd==0 || _engagedEliteAcd==target.AcdId || target.AcdId==_remoteSiphonTargetAcdId))
+                    RememberEngagedElite(target,tick);
+                _weaveLanceStart = Stopwatch.GetTimestamp();
+                AssistLog("lance=" + _inputTarget);
+                if (PendingShotTrial(target)) ObserveShotTrial(tick);
+            }
+            else AssistLog("lance_rejected=" + target.AcdId);
+        }
+
+        private bool _arcaneRecovery;
+        private float ArcaneClearance(IWorldCoordinate point)
+        {
+            float gap=25f;
+            foreach (var zone in _fields)
+                if (zone.Arcane && Math.Abs(zone.Point.Z-point.Z)<10)
+                    gap=Math.Min(gap,zone.Point.XYDistanceTo(point));
+            return gap;
+        }
+
+        private void UpdateArcaneRecovery(IWorldCoordinate from)
+        {
+            bool was=_arcaneRecovery;
+            var hp=Hud.Game.Me.Defense;
+            if (!_spaceActive || _shield || IsBuffActive(_snoLandOfTheDead) || hp==null ||
+                !(hp.HealthMax>0) || !(hp.HealthCur>0) || hp.HealthCur>=hp.HealthMax*0.75)
+                _arcaneRecovery=false;
+            else if (!_arcaneRecovery && hp.HealthCur<=hp.HealthMax*0.50 && ArcaneClearance(from)<25f)
+            { _arcaneRecovery=true; _nextStep=_nextPlan=_lastAssist; }
+            if (was!=_arcaneRecovery) AssistLog("arcane_recovery="+_arcaneRecovery);
         }
 
         private bool Controlled()
@@ -3161,12 +3442,59 @@ namespace Turbo.Plugins.s7o
                 || me.GetAttributeValueAsInt(a.In_Knockback,uint.MaxValue,0)>0;
         }
 
+        // One bounded opportunity per low timer. Never block the attack solver.
+        private int _rushRefreshUntil;
+        private bool _rushRefreshTurn;
+
+        private bool ProtectRushRefresh(int tick)
+        {
+            if (!AutoSnapEnabled || !AutoSiphonEnabled || !LateRefreshAssist || !_siphonKeyKnown
+                || _siphonKey == _lanceKey || _movementEscapeLatched || _rushInFlight
+                || IsPlayerRunning() || IsMovementDisengageActive() || IsManualCursorOverrideActive(tick))
+                return false;
+
+            int stacks;
+            float left;
+            if (!TryGetPowerShift(out stacks, out left) || stacks <= 0 || left <= 0 ||
+                left * 1000 > GetActiveLateRefreshWindowMs())
+            {
+                _rushRefreshUntil = 0;
+                return false;
+            }
+            if ((_rushRefreshUntil != 0 && tick >= _rushRefreshUntil) ||
+                (!RgAutoSnapSiphonAssist && BossAlive())) return false;
+
+            // Give an existing cast time to register. Never wait on a distant or blocked target.
+            if (!_pulseActive)
+            {
+                var anchor = Hud.Game.SelectedMonster2;
+                if (!IsPreferredSiphonAnchorUsable(anchor) || SafeDistance(anchor)>50 ||
+                    IsShieldingActive(anchor) || anchor.AcdId==_blockedLeader ||
+                    IsPostTeleportSelectionStale(anchor.AcdId,tick) || IsCursorOverClickDangerUi())
+                    return false;
+                if (_landingUntil == 0 && !StartAllowed(Stopwatch.GetTimestamp(), true)) return false;
+            }
+            if (_rushRefreshUntil == 0)
+            {
+                _rushRefreshUntil = tick + 18;
+            }
+            _rushRefreshTurn = !_pulseActive;
+            return true;
+        }
+
         private bool DriveAssist(int tick, out bool held)
         {
             held = false;
             var me = Hud.Game.Me;
-            if (_assistVk != 0 && (tick >= _inputUntil || !_castingLance && tick < _lastAssist ||
-                _castingLance && (!IsActuallySelectedTarget(_inputTarget) || IsCursorOverClickDangerUi())))
+            if (_portalDownAt!=0 && _assistVk!=0 &&
+                (WallClockElapsedMilliseconds(_portalDownAt,Stopwatch.GetTimestamp())>=45 || tick<_lastAssist || !PortalPointerStillAtAim()))
+                if (!ReleaseAssistInput()) return true;
+            if (_portalDownAt==0 && _assistVk != 0 && (tick >= _inputUntil || !_castingLance && tick < _lastAssist ||
+                _castingLance && ((tick > _inputUntil - 9 && !IsKeyPhysicallyDown(_assistVk))
+                    || IsCursorOverClickDangerUi() || _assistKey != _lanceKey
+                    || _assistVk != VirtualKeyForAction(_lanceKey)
+                    || (_lanceKey == ActionKey.LeftSkill && !IsKeyPhysicallyDown(ForceStandstillVirtualKey)
+                        && !IsAliveTarget(Hud.Game.SelectedMonster2)))))
                 if (!ReleaseAssistInput()) return true;
             bool manual = !_castingLance && _assistVk == 0 && IsActionPhysicallyDown(_lanceKey);
             bool space = SpaceCombatEnabled && OculusTeleportAssistEnabled && AutoSnapEnabled
@@ -3174,6 +3502,8 @@ namespace Turbo.Plugins.s7o
                 && OculusTeleportVirtualKey != VirtualKeyForAction(_lanceKey)
                 && OculusTeleportVirtualKey != VirtualKeyForAction(_siphonKey)
                 && OculusTeleportVirtualKey != ForceStandstillVirtualKey;
+            if (!space || (_engagedEliteAcd!=0 && (_engagedEliteWorld!=me.WorldId ||
+                tick>_engagedEliteUntil || tick<_engagedEliteUntil-300))) ClearEngagedElite();
             if (!_spaceActive && !_travelActive && !space && (manual || !BloodRushPortalAssist)) { held = manual; return false; }
             // Preserve the actual binding of an in-flight key until it has been released.
             var rush = _circleTeleportStage==CircleTeleportStage.Idle ? ResolveBloodRushSkill() : null;
@@ -3198,11 +3528,19 @@ namespace Turbo.Plugins.s7o
             string block=IsCompletedGreaterRiftRewardDialogVisible() ? "reward" :
                 Controlled() ? "cc" :
                 (_assistMenu!=null && _assistMenu.IsAutomationLeftClickBlocked(-1,-1)) ? "menu" :
-                (!_siphonPulseOwned && _assistVk == 0 && IsActionPhysicallyDown(_siphonKey)) ? "manual_siphon" : null;
+                (!_siphonPulseOwned && (_assistVk == 0 || _castingLance) && IsActionPhysicallyDown(_siphonKey)) ? "manual_siphon" : null;
             // CanRun has checked MapMode, foreground, chat, inventory, death and town.
             if (block!=null)
             {
-                if (_spaceActive || _travelActive || _pulseActive || _lanceWasDown) ResetRuntime(true);
+                if (block!="cc" || !combat) ClearEngagedElite();
+                if (_spaceActive || _travelActive || _pulseActive || _lanceWasDown)
+                {
+                    bool retain=block=="cc" && combat && _engagedEliteWorld==me.WorldId && tick<=_engagedEliteUntil;
+                    uint acd=_engagedEliteAcd, world=_engagedEliteWorld;
+                    int until=_engagedEliteUntil;
+                    ResetRuntime(true);
+                    if (retain) { _engagedEliteAcd=acd; _engagedEliteWorld=world; _engagedEliteUntil=until; }
+                }
                 return true;
             }
             if (_circleTeleportStage != CircleTeleportStage.Idle && !_spaceActive)
@@ -3221,11 +3559,13 @@ namespace Turbo.Plugins.s7o
             }
             _spaceActive = combat; _travelActive = travel; _assistWorld = me.WorldId;
             _lastAssist = tick; held = combat;
+            if (combat) UpdatePositionPhase(tick);
             if (combat && (_castingLance || _siphonPulseOwned || manual))
                 _spaceAttackStarted=true;
             if (_assistVk != 0 && !_castingLance)
             {
-                if (_aimId!=0 && (!AtAim() || (Hud.Game.SelectedActor!=null && Hud.Game.SelectedActor.AcdId!=_aimId))) ReleaseAssistInput();
+                // A native interaction can move the camera before the click is released.
+                if (_portalDownAt==0 && _aimId!=0 && (!AtAim() || (Hud.Game.SelectedActor!=null && Hud.Game.SelectedActor.AcdId!=_aimId))) ReleaseAssistInput();
                 return true;
             }
             if (_circleTeleportStage != CircleTeleportStage.Idle)
@@ -3240,14 +3580,18 @@ namespace Turbo.Plugins.s7o
             bool critical=combat && !_shield && me.Defense!=null && me.Defense.HealthMax>0 &&
                 me.Defense.HealthCur<=me.Defense.HealthMax*0.35;
             bool immediate=!_shield && !SafeLanding(from,true);
-            bool danger=!_shield && (damage || _coldRisk || immediate);
-            if (combat && danger) { _returnRingUntil=tick+180; _hopGoal=null; }
-            bool recovered=combat && !danger && tick<_returnRingUntil && me.Defense!=null &&
+            UpdateArcaneRecovery(from);
+            bool arcaneRetreat=_arcaneRecovery && ArcaneClearance(from)<25f;
+            bool hardDanger=!_shield && (damage || _coldRisk || immediate);
+            bool danger=hardDanger || arcaneRetreat;
+            if (danger || _pulseActive || _walkPoint!=null || _rushInFlight) _shotTrialAimTick=0;
+            if (combat && danger) { _returnRingUntil=PlanningPhase==PositionPhase.Recovery?0:tick+180; _hopGoal=null; }
+            bool recovered=combat && PlanningPhase!=PositionPhase.Recovery && !danger && tick<_returnRingUntil && me.Defense!=null &&
                 me.Defense.HealthMax>0 && me.Defense.HealthCur>=0.50*me.Defense.HealthMax;
             if (recovered && !_returning && _rings.Count>0) _nextPlan=tick;
             _returning=recovered && _rings.Count>0 && !OnOculus(from);
             if (recovered && OnOculus(from)) _returnRingUntil=0;
-            if (danger && _walkPoint!=null && (!SafeLanding(_walkPoint) || (critical && CanCastBloodRush(rush)))) { _walkPoint=null; _aimTick=0; }
+            if ((danger || _arcaneRecovery) && _walkPoint!=null && (!SafeLanding(_walkPoint) || (_arcaneRecovery && ArcaneClearance(_walkPoint)<25f && ArcaneClearance(_walkPoint)<=ArcaneClearance(from)) || (critical && CanCastBloodRush(rush)))) { _walkPoint=null; _aimTick=0; }
             if (_walkPoint != null)
             {
                 float gap=from.XYDistanceTo(_walkPoint);
@@ -3269,14 +3613,16 @@ namespace Turbo.Plugins.s7o
                 if (focus==null && _elites.Count!=0) focus=_elites[0];
                 if (damage && focus!=null && from.XYDistanceTo(focus.FloorCoordinate)<35 && InCircle(from))
                     _avoidCloseUntil=tick+180;
-                if (PickPosition(tick, from, focus, true, CanCastBloodRush(rush))) return true;
+                if (arcaneRetreat && PickPosition(tick,from,null,true,CanCastBloodRush(rush),true)) return true;
+                if (hardDanger && PickPosition(tick, from, focus, true, CanCastBloodRush(rush))) return true;
                 if (damage || critical) MovementBlocked(tick);
             }
             if (travel) { PortalStep(tick, from); return true; }
             if (danger) { _hopGoal=null; return false; }
+            if (combat) ObserveShotTrial(tick);
             if (_hopGoal!=null && !_rushInFlight)
             {
-                if (_hopKind!=3 && NoLances(tick) && _rings.Exists(a=>!a.IsDisabled && RingType(a)==3))
+                if (RingValue(_hopKind,HealthAtOrBelow(0.35),NeedsBlue(tick))<=0)
                 { _hopGoal=null; _nextPlan=tick; }
             }
             if (_hopGoal!=null && !_rushInFlight)
@@ -3284,18 +3630,34 @@ namespace Turbo.Plugins.s7o
                 if (FinishHop(tick,from,rush)) return true;
                 if (_hopGoal!=null) return false;
             }
-            if ((_landingUntil != 0 && !_returning) || _rushInFlight) return false;
+            // Travel, emergency escapes and a committed multi-hop route already had first refusal.
+            if (combat && !GuardianStaging(_guardian) && !critical && !_arcaneRecovery
+                && _doors.Count == 0 && ProtectRushRefresh(tick)) return false;
+            // Downtime BiP is independent of the ordinary positioning cadence.
+            bool circleFirst=combat && !_rushInFlight && _guardian==null && _rings.Count>0 &&
+                (!OnOculus(from) || _pulseHere) && CanCastBloodRush(rush);
+            if (combat && !_rushInFlight && !circleFirst && TrySacrifice(tick,from,rush)) return true;
+            bool staging=GuardianStaging(_guardian);
+            bool preparing=PlanningPhase==PositionPhase.Prepare;
+            bool returnLeader=MovementLeader(_spaceLeader) &&
+                (!IsAliveTarget(_spaceLeader) || SafeDistance(_spaceLeader)>49f);
+            if ((_landingUntil != 0 && !_returning && !staging && !returnLeader) || _rushInFlight) return false;
             // Give the attack solver the first turn and let each Siphon refresh
             // finish. Escape remains higher priority. A locked gate may need opening
             // even if no valid attack could be started.
             if (_guardian==null && _rings.Count==0 && (tick==_spaceStart || (!_spaceAttackStarted && tick-_spaceStart<12))) return false;
-            if (_pulseActive && (_channelTarget==0 || ((_weaving || tick-_spaceStart<15) && _rings.Count==0))) return false;
-            bool ready=(tick>=_nextRush || (_returning && tick>=_nextRush-32)) && CanCastBloodRush(rush);
-            bool betweenBursts=_guardian!=null && !_pulseActive && tick-_channelReleaseTick<=3 && tick>=_nextBossRange;
-            bool plan=(tick>=_nextPlan || betweenBursts) && (_guardian!=null || _blockedLeader!=0 || (_returning && tick>=_ringWalkAfter) || (ready && (_rings.Count!=0 || _elites.Count!=0 || _spaceAttackStarted)));
+            if (_pulseActive && (_channelTarget==0 || (_weaving && _rings.Count==0 && !returnLeader && !staging) ||
+                (!staging && !returnLeader && tick-_spaceStart<15 && _rings.Count==0))) return false;
+            bool chargeReady=CanCastBloodRush(rush);
+            bool ready=(tick>=_nextRush || ((_returning || circleFirst) && tick>=_nextRush-32)) && chargeReady;
+            bool betweenBursts=_guardian!=null && !_pulseActive && tick-_channelReleaseTick<=3 && tick>=_nextZeiRange;
+            bool plan=(tick>=_nextPlan || betweenBursts) && (_guardian!=null || preparing || returnLeader || _blockedLeader!=0 || (_returning && tick>=_ringWalkAfter) ||
+                (PlanningPhase==PositionPhase.Recovery && !chargeReady && _rings.Count!=0 && _spaceAttackStarted) ||
+                (MovementLeader(_spaceLeader) && !chargeReady && (_rings.Count!=0 || tick>=_nextZeiRange)) ||
+                (ready && (_rings.Count!=0 || _elites.Count!=0 || _spaceAttackStarted)));
             if (_doors.Count==0 && !plan) { if (_aimId!=0) ClearProbe(); return false; }
-            if (plan) _nextPlan=tick+(_rings.Count>0 && !OnOculus(from)?6:12);
-            var target = _guardian ?? _spaceLeader ?? GetCircleTeleportTarget(tick);
+            if (plan) _nextPlan=tick+(_rings.Count>0 && (!OnOculus(from) || _pulseHere)?4:12);
+            var target = GetManualJuggerLockTarget() ?? _guardian ?? _spaceLeader ?? GetCircleTeleportTarget(tick);
             if (target == null)
                 foreach (var e in _elites)
                     if (e.IsAlive && (target==null || IsBossLike(e) ||
@@ -3303,7 +3665,7 @@ namespace Turbo.Plugins.s7o
             if (_guardian==null && _doors.Count != 0 && !BossAlive() && DoorStep(tick, from, target)) return true;
             if (_aimId != 0) ClearProbe();
             // A channel can keep hitting trash even while native hover is empty.
-            if (plan && _guardian==null && !IsAliveTarget(target) && IncludeTrashTargets && _rings.Count>0)
+            if (plan && _guardian==null && !IsAliveTarget(target) && !MovementLeader(target) && IncludeTrashTargets && (_rings.Count>0 || preparing))
             {
                 target=_channelTarget!=0 ? FindAliveMonsterByAcdId(_channelTarget) : null;
                 if (!IsAliveTarget(target)) target=Hud.Game.SelectedMonster2;
@@ -3311,34 +3673,64 @@ namespace Turbo.Plugins.s7o
             }
             else if (target==null && _spaceAttackStarted && IncludeTrashTargets)
                 target=Hud.Game.SelectedMonster2;
+            if (circleFirst && plan && target==null && TrySacrifice(tick,from,rush)) return true;
             if (plan && target!=null && (_guardian!=null || target.IsAlive))
             {
                 bool elite=IsLeader(target) || IsEliteMinionLike(target);
                 _ringPending=false;
                 if ((_guardian!=null || elite || _spaceAttackStarted || _rings.Count>0) && PickPosition(tick,from,target,false,ready)) return true;
-                if (ready && tick>=_nextRush && (_guardian!=null || elite) && SafeDistance(target)>(_conduit?82:92) && BeginGeometry(tick))
-                {
-                    var t=target.FloorCoordinate;
-                    float k=43f/from.XYDistanceTo(t);
-                    var step=from.Offset((t.X-from.X)*k,(t.Y-from.Y)*k,(t.Z-from.Z)*k);
-                    if (SafeLanding(step) && AllowedPoint(step) && ClearLine(from,step,1.6f) &&
-                        RushTo(step,target,tick,"approach_first")) return true;
+                if (circleFirst && !_ringPending && TrySacrifice(tick,from,rush)) return true;
+                if ((_guardian!=null || elite) && (ready || !chargeReady) &&
+                    from.XYDistanceTo(target.FloorCoordinate)>Math.Min(_conduit?ConduitRange:50f,PestiPick())+5f && BeginGeometry(tick) &&
+                    TryProgressToward(tick,from,target.FloorCoordinate,target,ready,"approach_first")) return true;
                 }
-                }
-            // Positioning and avoidance get first use. No hostile hover is needed for a self-cast.
-            if (combat && plan && ready && tick>=_nextRush && (_spaceAttackStarted || _guardian!=null) &&
-                TrySacrifice(tick,from,target,rush)) return true;
             return false;
         }
 
+        private const float SpaceAwarenessRange=150f;
+        private uint _engagedEliteAcd, _engagedEliteWorld;
+        private int _engagedEliteUntil;
+        private void ClearEngagedElite()
+        {
+            _engagedEliteAcd=_engagedEliteWorld=0;
+            _engagedEliteUntil=0;
+        }
+
+        private bool MovementLeader(IMonster e)
+        {
+            return IsLeader(e) && IsAliveTarget(e,false) && e.WorldId==_assistWorld;
+        }
+
+        private void RememberEngagedElite(IMonster e,int tick)
+        {
+            _engagedEliteAcd=e.AcdId; _engagedEliteWorld=_assistWorld; _engagedEliteUntil=tick+300;
+        }
+
         private uint _returnElite,_hopElite;
-        private int _returnUntil,_hopUntil,_nextSacrifice,_spentCast;
+        private int _returnUntil,_hopUntil,_nextSacrifice,_sacrificeObserveUntil,_sacrificeChargeBefore;
         private IWorldCoordinate _hopGoal;
+
+        // Each intermediate step must be locally reachable; replan from live data after arrival.
+        private bool TryProgressToward(int tick,IWorldCoordinate from,IWorldCoordinate goal,IMonster target,bool canRush,string reason)
+        {
+            float span=from.XYDistanceTo(goal);
+            if (span<10 || (!canRush && tick<_nextStep)) return false;
+            float length=Math.Min(canRush?43f:15f,span-5f);
+            var step=from.Offset((goal.X-from.X)*length/span,(goal.Y-from.Y)*length/span,(goal.Z-from.Z)*length/span);
+            var screen=step.ToScreenCoordinate(true,true);
+            if (screen==null || !IsInsideGameWindow(screen.X,screen.Y) || !SafeLanding(step) ||
+                (_arcaneRecovery && ArcaneClearance(step)<25f) || !AllowedPoint(step) ||
+                BlockingDoor(from,step)!=null || !ClearLine(from,step,1.6f)) return false;
+            if (canRush) return RushTo(step,target,tick,reason);
+            if (!WalkTo(from,step,tick)) return false;
+            _nextStep=tick+5; _nextPlan=tick+45;
+            return true;
+        }
 
         // Project the future target relative to the current player and camera.
         private bool TargetVisibleFrom(IWorldCoordinate from,IWorldCoordinate landing,IWorldCoordinate enemy)
         {
-            var p=from.Offset(enemy.X-landing.X,enemy.Y-landing.Y,enemy.Z-landing.Z).ToScreenCoordinate();
+            var p=from.Offset(enemy.X-landing.X,enemy.Y-landing.Y,enemy.Z-landing.Z).ToScreenCoordinate(_spaceActive,_spaceActive);
             if (p==null) return false;
             float w=Hud.Window.Size.Width,h=Hud.Window.Size.Height;
             return p.X>w*0.045f && p.X<w*0.955f && p.Y>h*0.095f && p.Y<h*0.93f
@@ -3390,13 +3782,18 @@ namespace Turbo.Plugins.s7o
                 s.Contains("fence") || s.Contains("gate");
         }
 
-        private IActor BlockingDoor(IWorldCoordinate from,IWorldCoordinate to)
+        private static bool AttackPassableGate(uint sno)
+        {
+            return sno == (uint)ActorSnoEnum._cemetary_gate_trout_wilderness_no_lock;
+        }
+
+        private IActor BlockingDoor(IWorldCoordinate from,IWorldCoordinate to,bool attack=false)
         {
             IActor nearest=null;
             float best=float.MaxValue;
             foreach (var door in _doors)
             {
-                if (door.IsDisabled || door.IsOperated) continue;
+                if (door.IsDisabled || door.IsOperated || (attack && AttackPassableGate((uint)door.SnoActor.Sno))) continue;
                 var p=door.FloorCoordinate;
                 float dist=from.XYDistanceTo(p);
                 if (dist>=best || Math.Abs(p.Z-from.Z)>9 || dist>from.XYDistanceTo(to)+1 ||
@@ -3406,14 +3803,49 @@ namespace Turbo.Plugins.s7o
             return nearest;
         }
 
-        private bool PropShot(IWorldCoordinate from,IWorldCoordinate to,bool blocked)
+        private bool StairShot(IWorldCoordinate from,IWorldCoordinate to)
         {
-            if (Math.Abs(from.Z-to.Z)>6 || BlockingDoor(from,to)!=null) return false;
-            var seg=Terrain("segment",from,to,0f);
+            float rise=to.Z-from.Z, distance=from.XYDistanceTo(to);
+            if (_epoch==null || _query==null || !(Math.Abs(rise)>=2.5f && Math.Abs(rise)<=10f && distance>=2 && distance<=50)) return false;
+            int steps=(int)Math.Ceiling(distance/0.625f);
+            float previous=from.Z;
+            uint scene=0;
+            for (int i=0;i<=steps;i++)
+            {
+                float k=(float)i/steps;
+                var h=MapRead("height",new object[]{_epoch,from.X+(to.X-from.X)*k,
+                    from.Y+(to.Y-from.Y)*k,from.Z+rise*k});
+                object ok,flags,sceneId,height;
+                if (h==null || !h.TryGetValue("ok",out ok) || !(ok is bool) || !(bool)ok ||
+                    !h.TryGetValue("flags",out flags) || !(flags is uint) || ((uint)flags&1)==0 ||
+                    !h.TryGetValue("sceneId",out sceneId) || !(sceneId is uint) ||
+                    !h.TryGetValue("height",out height) || !(height is float)) return false;
+                uint id=(uint)sceneId;
+                float z=(float)height;
+                if (id==0 || (i>0 && id!=scene) || float.IsNaN(z) || float.IsInfinity(z) ||
+                    (i==0 && Math.Abs(z-from.Z)>1.5f) || (i==steps && Math.Abs(z-to.Z)>1.5f) ||
+                    (i>0 && (Math.Abs(z-previous)>4f || (z-previous)*Math.Sign(rise)<-1f))) return false;
+                scene=id; previous=z;
+            }
+            return true;
+        }
+
+        private static bool TrialObstacle(uint sno,object shape,bool native)
+        {
+            if (native) return sno==(uint)ActorSnoEnum._x1_lr_shrine_electrified_tieredrift
+                && Equals(shape,"NativeCylinderBoundingBoxCandidate");
+            return Equals(shape,"ReportedCircleCandidate") &&
+                (sno==(uint)ActorSnoEnum._x1_westm_graveyard_corpse ||
+                 sno==(uint)ActorSnoEnum._trdun_crypt_urn_group_a_02 ||
+                 sno==(uint)ActorSnoEnum._x1_lr_shrine_electrified_tieredrift);
+        }
+
+        private bool AttackSegmentProps(Dictionary<string,object> seg,IWorldCoordinate from,IWorldCoordinate to,
+            out bool knownProp,out bool wallerHit,bool trial=false,bool requireTrialProp=false)
+        {
             object value;
-            if (seg==null || !seg.TryGetValue("terrainCoverageState",out value)) return false;
-            bool gap=(string)value!="CoveredByWalkCells";
-            bool knownProp=false, wallerHit=false;
+            bool trialProp=false;
+            knownProp=wallerHit=false;
             for (int i=0;i<2;i++)
             {
                 if (!seg.TryGetValue(i==0?"nativeCollisionCandidates":"obstacleCandidates",out value) ||
@@ -3425,10 +3857,34 @@ namespace Turbo.Plugins.s7o
                     if (shape==null) return false;
                     if (shape.TryGetValue("sno",out id) && Convert.ToUInt32(id)==(uint)ActorSnoEnum._monsteraffix_waller_model)
                     { wallerHit=true; continue; }
+                    if (shape.TryGetValue("sno",out id) && AttackPassableGate(Convert.ToUInt32(id)))
+                    { knownProp=true; continue; }
+                    object shapeKind;
+                    if (trial && shape.TryGetValue("sno",out id) && shape.TryGetValue("shape",out shapeKind) &&
+                        TrialObstacle(Convert.ToUInt32(id),shapeKind,i==0))
+                    {
+                        trialProp=true;
+                        continue;
+                    }
                     if (!shape.TryGetValue("code",out code) || !LowProp(code as string)) return false;
                     knownProp=true;
                 }
             }
+            return !requireTrialProp || trialProp;
+        }
+
+        private bool PropShot(IWorldCoordinate from,IWorldCoordinate to,bool blocked,string reason)
+        {
+            bool stair=blocked && (reason=="NativeElevationStep" || reason=="NativeWalkGap");
+            if (Math.Abs(from.Z-to.Z)>(stair?10:6) || BlockingDoor(from,to,true)!=null) return false;
+            var seg=Terrain("segment",from,to,0f);
+            object value;
+            if (seg==null || !seg.TryGetValue("terrainCoverageState",out value)) return false;
+            bool gap=(string)value!="CoveredByWalkCells";
+            bool knownProp,wallerHit;
+            if (!AttackSegmentProps(seg,from,to,out knownProp,out wallerHit)) return false;
+            if (stair && StairShot(from,to)) return true;
+            if (reason=="NativeElevationStep" || Math.Abs(from.Z-to.Z)>6) return false;
             if (!gap) return !blocked || knownProp || wallerHit;
             if (Math.Abs(from.Z-to.Z)>4 || (!knownProp && !OutdoorGapAllowed()) ||
                 !seg.TryGetValue("coveredFractionFromStart",out value)) return false;
@@ -3451,7 +3907,165 @@ namespace Turbo.Plugins.s7o
             if (!ray.TryGetValue("reason",out reason)) return false;
             string kind=reason as string;
             return (kind=="NativeWalkGap" || kind=="NativeCollisionBox" || kind=="ObstacleFootprint" ||
-                kind=="MissingHeightOrScene") && PropShot(from,to,blocked);
+                kind=="MissingHeightOrScene" || kind=="NativeElevationStep") && PropShot(from,to,blocked,kind);
+        }
+
+        // Attack trials apply only to the current live elite, never to hypothetical landings.
+        private enum ShotTrialState { Pending, Confirmed, Rejected }
+        private ShotTrialState _shotTrialState;
+        private uint _shotTrialAcd, _shotTrialAnn, _shotTrialSource, _shotTrialAttacker;
+        private IWorldCoordinate _shotTrialFrom, _shotTrialTo;
+        private int _shotTrialTick, _shotTrialAimTick, _shotTrialAimLastTick;
+        private long _shotTrialAt;
+        private double _shotTrialMs, _shotTrialHp;
+        private bool _shotTrialHpLoss;
+
+        private void ResetShotTrial()
+        {
+            _shotTrialAcd=_shotTrialAnn=0;
+            _shotTrialFrom=_shotTrialTo=null;
+            _shotTrialState=ShotTrialState.Pending;
+            _shotTrialTick=_shotTrialAimTick=_shotTrialAimLastTick=0; _shotTrialAt=0; _shotTrialMs=0;
+            _shotTrialHpLoss=false;
+        }
+
+        private bool SameShotTrial(IWorldCoordinate from, IMonster target)
+        {
+            return target!=null && _shotTrialAcd!=0 && target.AcdId==_shotTrialAcd && target.AnnId==_shotTrialAnn
+                && target.WorldId==_assistWorld && _shotTrialFrom!=null && _shotTrialTo!=null
+                && from.XYDistanceTo(_shotTrialFrom)<4f && target.FloorCoordinate.XYDistanceTo(_shotTrialTo)<2f
+                && Math.Abs(from.Z-_shotTrialFrom.Z)<2f && Math.Abs(target.FloorCoordinate.Z-_shotTrialTo.Z)<2f;
+        }
+
+        private IWorldCoordinate ShotGround(IWorldCoordinate point)
+        {
+            var h=MapRead("height",new object[]{_epoch,point.X,point.Y,point.Z});
+            object ok,state,flags,height;
+            if (h!=null && h.TryGetValue("ok",out ok) && Equals(ok,true)
+                && h.TryGetValue("state",out state) && Equals(state,"NativeHeightSample")
+                && h.TryGetValue("flags",out flags) && flags is uint && ((uint)flags&1u)!=0
+                && h.TryGetValue("height",out height) && height is float)
+            {
+                float delta=(float)height-point.Z;
+                if (Math.Abs(delta)>1.5f && Math.Abs(delta)<=8f) return point.Offset(0,0,delta);
+            }
+            return point;
+        }
+
+        private bool TrialSegmentClear(IWorldCoordinate from,IWorldCoordinate to,bool requireTrialProp=false)
+        {
+            if (BlockingDoor(from,to,true)!=null) return false;
+            var seg=Terrain("segment",from,to,0f);
+            object ok;
+            bool prop,waller;
+            return seg!=null && seg.TryGetValue("ok",out ok) && Equals(ok,true)
+                && AttackSegmentProps(seg,from,to,out prop,out waller,true,requireTrialProp);
+        }
+
+        private bool LeaderShot(IWorldCoordinate from,IMonster target)
+        {
+            var to=target.FloorCoordinate;
+            if (ShotPath(from,to,false))
+            {
+                if (_shotTrialAcd==target.AcdId) ResetShotTrial();
+                return true;
+            }
+            if (!_spaceActive || !IsWithinPestilenceTargetRange(target)
+                || IsShieldingActive(target) || !ValidTravelPoint(from) || !ValidTravelPoint(to)
+                || from.XYDistanceTo(to)>50f || Math.Abs(from.Z-to.Z)>10f) return false;
+            bool same=SameShotTrial(from,target);
+            if (!IsBuffActive(_snoLandOfTheDead) && !(same && _shotTrialState==ShotTrialState.Confirmed
+                && CorpsesAvailable(Hud.Game.CurrentGameTick))) return false;
+            if (same && _shotTrialState==ShotTrialState.Rejected) return false;
+            var ray=Terrain("corridor",from,to,0f);
+            object state,reason;
+            if (ray==null || !ray.TryGetValue("state",out state) || !Equals(state,"BlockedCandidate")
+                || !ray.TryGetValue("reason",out reason))
+            {
+                if (_shotTrialAcd==target.AcdId) ResetShotTrial();
+                return false;
+            }
+            bool footprint=Equals(reason,"ObstacleFootprint") || Equals(reason,"NativeCollisionBox");
+            if (!(footprint || Equals(reason,"NativeWalkGap") || Equals(reason,"NativeElevationStep"))
+                || !TrialSegmentClear(from,to,footprint))
+            {
+                if (_shotTrialAcd==target.AcdId) ResetShotTrial();
+                return false;
+            }
+            var a=ShotGround(from); var b=ShotGround(to);
+            if (Math.Abs(a.Z-b.Z)>8f) return false;
+            float distance=a.XYDistanceTo(b);
+            // The actual model is still used for aiming; only the attack ray ends at the near body edge.
+            float trim=Math.Min(distance,Math.Max(0f,target.RadiusScaled-0.35f));
+            if (distance>0.01f && trim>0f)
+                b=b.Offset((a.X-b.X)*trim/distance,(a.Y-b.Y)*trim/distance,(a.Z-b.Z)*trim/distance);
+            if (!TrialSegmentClear(a,b)) return false;
+            if (!same)
+            {
+                ResetShotTrial(); _shotTrialAcd=target.AcdId; _shotTrialAnn=target.AnnId;
+                _shotTrialFrom=from.Offset(0,0,0); _shotTrialTo=to.Offset(0,0,0);
+                AssistLog("shot_trial=eligible target="+target.AcdId+" reason="+reason+" rawZ="+from.Z+","+to.Z
+                    +" groundZ="+a.Z+","+b.Z+" xy="+distance+" trim="+trim);
+            }
+            return true;
+        }
+
+        private bool PendingShotTrial(IMonster target)
+        {
+            return target!=null && target.AcdId==_shotTrialAcd && _shotTrialState==ShotTrialState.Pending
+                && SameShotTrial(Hud.Game.Me.FloorCoordinate,target) && IsBuffActive(_snoLandOfTheDead);
+        }
+
+        private bool OwnShotIdentity(uint id)
+        {
+            return id!=0 && id!=uint.MaxValue && (id==Hud.Game.Me.AcdId || id==Hud.Game.Me.AnnId);
+        }
+
+        private void ObserveShotTrial(int tick)
+        {
+            if (_shotTrialAcd==0 || _shotTrialState!=ShotTrialState.Pending) return;
+            var target=_spaceLeader;
+            if (!PendingShotTrial(target) || _blockedLeader==_shotTrialAcd || !IsAliveTarget(target)
+                || IsShieldingActive(target) || !_castingLance || _assistVk==0 || _inputTarget!=_shotTrialAcd
+                || _pulseActive || _siphonPulseOwned || _walkPoint!=null || _rushInFlight
+                || _circleTeleportStage!=CircleTeleportStage.Idle || !IsActuallySelectedTarget(_shotTrialAcd)
+                || IsPostTeleportSelectionStale(_shotTrialAcd,tick)
+                || (_postTeleportReacquireAcdId!=0 && _postTeleportReacquireMoveTick==0)
+                || !PointerMatchesSample() || IsCursorOverClickDangerUi() || !IsKeyPhysicallyDown(_assistVk))
+            { _shotTrialTick=0; _shotTrialAt=0; return; }
+            if (tick==_shotTrialTick) return;
+            long now=Stopwatch.GetTimestamp();
+            double hp=target.CurHealth;
+            uint source=ReadIdentityAttribute(target,Hud.Sno.Attributes.Last_Damage_ACD);
+            uint attacker=ReadIdentityAttribute(target,Hud.Sno.Attributes.Last_ACD_Attacked_By);
+            double elapsed=_shotTrialAt==0?0:WallClockElapsedMilliseconds(_shotTrialAt,now);
+            bool fresh=_shotTrialTick>0 && tick>_shotTrialTick && tick-_shotTrialTick<=6 && elapsed>0 && elapsed<=200;
+            if (fresh)
+            {
+                _shotTrialMs+=elapsed;
+                if (hp<_shotTrialHp)
+                {
+                    _shotTrialHpLoss=true;
+                    uint ownTarget=ReadIdentityAttribute(Hud.Game.Me,Hud.Sno.Attributes.Last_ACD_Attacked);
+                    bool ownContact=ownTarget==target.AcdId || (target.AnnId!=0 && ownTarget==target.AnnId);
+                    bool edge=(_shotTrialSource!=0 && !OwnShotIdentity(_shotTrialSource) && OwnShotIdentity(source))
+                        || (_shotTrialAttacker!=0 && !OwnShotIdentity(_shotTrialAttacker) && OwnShotIdentity(attacker));
+                    bool solo=System.Linq.Enumerable.Count(Hud.Game.Players)==1;
+                    if (ownContact && (edge || solo))
+                    {
+                        _shotTrialState=ShotTrialState.Confirmed;
+                        AssistLog("shot_trial="+(edge?"attributed":"probable_solo")+" target="+target.AcdId+" ms="+_shotTrialMs
+                            +" hpBefore="+_shotTrialHp+" hpAfter="+hp+" ownTarget="+ownTarget+" source="+source+" attacker="+attacker);
+                        return;
+                    }
+                }
+            }
+            _shotTrialTick=tick; _shotTrialAt=now; _shotTrialHp=hp; _shotTrialSource=source; _shotTrialAttacker=attacker;
+            if (_shotTrialMs<800) return;
+            _shotTrialState=ShotTrialState.Rejected; _blockedLeader=_shotTrialAcd; _nextPlan=tick;
+            AssistLog("shot_trial="+(_shotTrialHpLoss?"unattributed":"no_contact")+" target="+target.AcdId
+                +" ms="+_shotTrialMs+" hp="+hp+" source="+source+" attacker="+attacker);
+            ReleaseAssistInput();
         }
 
         private bool RingShot(IWorldCoordinate end,IWorldCoordinate enemy)
@@ -3465,7 +4079,7 @@ namespace Turbo.Plugins.s7o
             return VirtualKeyForAction(_bloodRushKey)>2 ? IsValidCircleTeleportWorldPoint(p) : AllowedPoint(p);
         }
 
-        private int _hopKind, _nextBossRange;
+        private int _hopKind, _nextZeiRange;
         private int _returnRingUntil, _ringWalkAfter, _blockedUntil, _walkStarted;
         private float _walkGap;
 
@@ -3498,7 +4112,8 @@ namespace Turbo.Plugins.s7o
             {
                 double angle=axis+(i%2==0?1:-1)*(0.45+0.18*(i/2));
                 var pt=from.Offset(30*(float)Math.Cos(angle),30*(float)Math.Sin(angle),0);
-                if (!SafeLanding(pt) || (!ClearLine(from,pt,1.6f) && !RushLanding(from,ref pt)) ||
+                if (!SafeLanding(pt) || (_arcaneRecovery && ArcaneClearance(pt)<25f) ||
+                    (!ClearLine(from,pt,1.6f) && !RushLanding(from,ref pt)) ||
                     !RushAim(pt) || pt.XYDistanceTo(end)>span-12 || pt.XYDistanceTo(target.FloorCoordinate)>50 ||
                     !TargetVisibleFrom(from,pt,target.FloorCoordinate) || !RingShot(pt,target.FloorCoordinate)) continue;
                 if (!RushTo(pt,target,tick,"circle_relay")) return false;
@@ -3521,11 +4136,15 @@ namespace Turbo.Plugins.s7o
                 float k=0.5f+(i==3?slide:i==4?-slide:0)/span;
                 var mid=from.Offset(dx*k-side*dy/span,dy*k+side*dx/span,(end.Z-from.Z)*k);
                 if (from.XYDistanceTo(mid)>48 || mid.XYDistanceTo(end)>48 || !SafeLanding(mid) ||
+                    (_arcaneRecovery && ArcaneClearance(mid)<25f) ||
                     (_conduit && mid.XYDistanceTo(target.FloorCoordinate)>Math.Max(ConduitRange,from.XYDistanceTo(target.FloorCoordinate))) ||
                     !RushAim(mid) || (!ClearLine(from,mid,1.6f) && !RushLanding(from,ref mid))) continue;
                 var landing=end;
                 if (mid.XYDistanceTo(landing)>48 || (WallBetween(mid,landing) &&
                     (!RushLanding(mid,ref landing) || !InRing(landing,kind) || !RingShot(landing,target.FloorCoordinate)))) continue;
+                int preferred;
+                CircleScore(landing,HealthAtOrBelow(0.35),NeedsBlue(tick),out preferred);
+                if (preferred!=kind) continue;
                 if (!RushTo(mid,target,tick,kind==1?"oculus_first":"triune_first")) return false;
                 _hopGoal=landing.Offset(0,0,0); _hopKind=kind; _hopElite=target.AcdId; _hopUntil=tick+240;
                 return true;
@@ -3537,57 +4156,84 @@ namespace Turbo.Plugins.s7o
         {
             var end=_hopGoal;
             var elite=FindAliveMonsterByAcdId(_hopElite);
-            if ((_hopKind==3 && !NeedsBlue(tick)) || (_hopKind==4 && (Hud.Game.Me.Defense==null ||
-                Hud.Game.Me.Defense.HealthCur>0.35*Hud.Game.Me.Defense.HealthMax)) ||
+            int preferred;
+            CircleScore(end,HealthAtOrBelow(0.35),NeedsBlue(tick),out preferred);
+            if (preferred!=_hopKind ||
                 tick>_hopUntil || elite==null || !elite.IsAlive || !InRing(end,_hopKind) || InRing(from,_hopKind)
                 || (_guardian!=null && _guardian.AcdId!=_hopElite) ||
-                end.XYDistanceTo(elite.FloorCoordinate)>((IsLeader(elite) || IsBossLike(elite) || IsEliteMinionLike(elite)) && ConduitActive()?ConduitRange:50f)
-                || !SafeLanding(end) || from.XYDistanceTo(end)>50 ||
+                end.XYDistanceTo(elite.FloorCoordinate)>((_guardian==null || _guardian.AcdId!=elite.AcdId) &&
+                    (IsLeader(elite) || IsBossLike(elite) || IsEliteMinionLike(elite)) && ConduitActive()?ConduitRange:50f)
+                || !SafeLanding(end) || (_arcaneRecovery && ArcaneClearance(end)<25f) || from.XYDistanceTo(end)>50 ||
                 !RushAim(end) || !TargetVisibleFrom(from,end,elite.FloorCoordinate))
             { _hopGoal=null; _nextPlan=tick; AssistLog("hop=retarget"); return false; }
             if (!CanCastBloodRush(rush) || tick<_nextRush-32) return false;
             if (!BeginGeometry(tick) || (!ClearLine(from,end,1.6f) && !RushLanding(from,ref end)) ||
                 !InRing(end,_hopKind) || !RingShot(end,elite.FloorCoordinate))
             { _hopGoal=null; _nextPlan=tick; AssistLog("hop=replan"); return false; }
+            CircleScore(end,HealthAtOrBelow(0.35),NeedsBlue(tick),out preferred);
+            if (preferred!=_hopKind) { _hopGoal=null; _nextPlan=tick; return false; }
             if (!RushTo(end,elite,tick,_hopKind==1?"oculus_second":"triune_second")) return false;
             _hopGoal=null;
             return true;
         }
 
-        private bool TrySacrifice(int tick,IWorldCoordinate from,IMonster target,IPlayerSkill rush)
+        private bool BloodRushCostsLife(IPlayerSkill rush)
         {
-            bool spawning=_guardian!=null && (!IsAliveTarget(_guardian) || !_guardian.Attackable ||
-                _guardian.Untargetable || _guardian.AnimationState==AcdAnimationState.Spawn);
-            bool idle=spawning || NoLances(tick) || (!IsBuffActive(_snoLandOfTheDead) && !IsAliveTarget(target));
-            if (tick<_nextSacrifice || (!idle && (_weaveLanceStart!=0 || _ringPending || !NeedsBlue(tick))) ||
-                tick<_avoidCloseUntil || _hopGoal!=null || (_pulseActive && (_channelTarget==0 || _weaving)) ||
-                rush==null || rush.Charges<2 || IsBuffActive(266258u) ||
-                (!idle && (!IsAliveTarget(target) || SafeDistance(target)>50 || !IsActuallySelectedTarget(target.AcdId))) ||
+            if (rush==null || IsBuffActive(266258u) || IsBuffActive(472910u) ||
                 string.Equals(rush.RuneNameEnglish,"Hemostasis",StringComparison.OrdinalIgnoreCase)) return false;
+            try
+            {
+                var free=Hud.Game.Me.Powers.GetBuff(465821u);
+                if (free!=null && free.IconCounts!=null)
+                    foreach (int count in free.IconCounts) if (count>0) return false;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private bool SacrificeReady(int tick,IPlayerSkill rush,bool freshCorpses=false)
+        {
+            if (rush==null || !CanCastBloodRush(rush) || rush.Charges<=0 ||
+                !BloodRushCostsLife(rush) || GuardianStaging(_guardian) || ConduitActive() ||
+                Hud.Game.Me.Powers.BuffIsActive(_snoLandOfTheDead) || CorpsesAvailable(tick,freshCorpses)) return false;
             var me=Hud.Game.Me;
-            var defense=me.Defense;
-            if (defense==null || defense.HealthMax<=0 || defense.HealthCur<0.80*defense.HealthMax) return false;
+            var hp=me.Defense;
+            if (hp==null || !(hp.HealthMax>0) || !(hp.HealthCur>=0.80*hp.HealthMax)) return false;
             var lotd=me.Powers.GetUsedSkill(Hud.Sno.SnoPowers.Necromancer_LandOfTheDead);
-            if (lotd==null || !lotd.IsOnCooldown || lotd.CooldownStartTick<=0 ||
-                lotd.CooldownStartTick==_spentCast || lotd.CooldownFinishTick-tick<35) return false;
+            if (lotd==null || !lotd.IsOnCooldown || lotd.CooldownStartTick<=0 || lotd.CooldownFinishTick-tick<=48) return false;
             bool passive=false;
             foreach(var p in me.Powers.UsedPassives) if(p!=null && p.Sno==465037u) {passive=true;break;}
             if (!passive) return false;
             var buff=me.Powers.GetBuff(465037u);
             int idx=1+(int)lotd.Key;
-            if (buff==null || buff.IconCounts==null || idx<0 || idx>=buff.IconCounts.Length) return false;
-            if (buff.IconCounts[idx]==1) { _spentCast=lotd.CooldownStartTick; AssistLog("bip=spent cast="+_spentCast); return false; }
-            if (buff.IconCounts[idx]!=0 || !SafeLanding(from) || !AllowedPoint(from) || !BeginGeometry(tick)) return false;
-            var pt=from.Offset(0,0,0);
-            if (!RushTo(pt,spawning || !IsAliveTarget(target) ? null : target,tick,"blood_power")) return false;
-            AssistLog("bip="+(spawning?"spawn":idle?"cooldown":"expiring")+" remaining="+(lotd.CooldownFinishTick-tick)+" charges="+rush.Charges);
-            _nextSacrifice=tick+(idle?42:180);
+            return buff!=null && buff.IconCounts!=null && idx>=0 && idx<buff.IconCounts.Length && buff.IconCounts[idx]==0;
+        }
+
+        private bool TrySacrifice(int tick,IWorldCoordinate from,IPlayerSkill rush)
+        {
+            if (_sacrificeObserveUntil!=0)
+            {
+                if (rush!=null && rush.Charges>=_sacrificeChargeBefore && tick<_sacrificeObserveUntil) return false;
+                _sacrificeObserveUntil=0;
+            }
+            if (tick<_nextSacrifice || tick<_avoidCloseUntil || _hopGoal!=null ||
+                (_pulseActive && _channelTarget==0 && _pulseAckDeadlineWallTimestamp>Stopwatch.GetTimestamp()) ||
+                !SacrificeReady(tick,rush) || !SafeLanding(from) || !AllowedPoint(from) || !BeginGeometry(tick)) return false;
+            var target=_guardian ?? _spaceLeader ?? GetCircleTeleportTarget(tick);
+            if (!_spaceAttackStarted && !IsAliveTarget(target) && _guardian==null) return false;
+            if (CorpsesAvailable(tick,true)) return false;
+            _nextSacrifice=tick+6;
+            if (!RushTo(from.Offset(0,0,0),IsAliveTarget(target)?target:null,tick,"blood_power"))
+            {
+                _nextSacrifice=tick+18;
+                return false;
+            }
+            AssistLog("bip=cooldown charges="+rush.Charges);
             return true;
         }
 
-
         private IMonster _guardian;
-        private uint _guardianId;
+        private uint _guardianId, _guardianReadyAcd;
         private int _lossTick,_damageUntil,_damageRearm,_avoidCloseUntil;
         private double _lossPeak;
         private IWorldCoordinate _recentHitPoint;
@@ -3601,7 +4247,18 @@ namespace Turbo.Plugins.s7o
             if (mob.IsAlive) return true;
             int age=tick-mob.CreatedAtInGameTick;
             return Hud.Game.Me.InGreaterRift && Hud.Game.RiftPercentage>=100 && age>=0 && age<=600 &&
-                mob.AnimationState==AcdAnimationState.Spawn;
+                (mob.AnimationState==AcdAnimationState.Spawn || mob.Untargetable || mob.Invulnerable);
+        }
+
+        private bool GuardianStaging(IMonster boss)
+        {
+            return boss!=null && boss.AcdId!=_guardianReadyAcd && Hud.Game.Me.InGreaterRift &&
+                Hud.Game.RiftPercentage>=100 && boss.WorldId==_assistWorld &&
+                boss.AnimationState!=AcdAnimationState.Dead &&
+                _lastAssist-boss.CreatedAtInGameTick>=0 && _lastAssist-boss.CreatedAtInGameTick<=600 &&
+                (!boss.IsAlive || !boss.Attackable || boss.Invulnerable || boss.Untargetable ||
+                 boss.Hidden || boss.Invisible || boss.Stealthed || boss.AnimationState==AcdAnimationState.Spawn ||
+                 boss.AnimationState==AcdAnimationState.Transform || boss.AnimationState==AcdAnimationState.Cutscene);
         }
 
         private static bool HeavyLoss(double peak,double health)
@@ -3672,25 +4329,86 @@ namespace Turbo.Plugins.s7o
         }
 
         // Remember the intended pack separately from the temporary healing channel.
+        // A remembered single target should not pin the attack away from a better group.
+        private int _groupCheckTick;
+        private IMonster PreferOculusGroup(int tick, IWorldCoordinate from, IMonster current)
+        {
+            if (current==null || _rings.Count==0 || _elites.Count<2 || _manualJuggerLockAcdId!=0 ||
+                current.AcdId==_remoteSiphonTargetAcdId || _hopGoal!=null || _returnUntil>=tick ||
+                (tick>=_groupCheckTick && tick-_groupCheckTick<12)) return current;
+            _groupCheckTick=tick;
+            IMonster best=current;
+            int bestCount=1;
+            float reach=_conduit ? ConduitRange : 49f;
+            foreach (var ring in _rings)
+            {
+                if (RingType(ring)!=1 || !PositionRingUsable(ring,1)) continue;
+                var center=ring.FloorCoordinate;
+                if (center==null || from.XYDistanceTo(center)>100 || Math.Abs(center.Z-from.Z)>10 ||
+                    !SafeLanding(center)) continue;
+                int count=0;
+                bool includesCurrent=false;
+                IMonster candidate=null;
+                float bestDistance=float.MaxValue;
+                foreach (var e in _elites)
+                {
+                    if (!MovementLeader(e) || IsBossLike(e) || IsInvulnerable(e) || IsShieldingActive(e) ||
+                        IsSkipped(e,tick) || IsJuggernautPack(e) || Math.Abs(center.Z-e.FloorCoordinate.Z)>10 ||
+                        center.XYDistanceTo(e.FloorCoordinate)>reach) continue;
+                    float distance=SafeDistance(e);
+                    if (distance>50 || !SafeIsOnScreen(e)) continue;
+                    if (!BeginGeometry(tick) || !ShotPath(center,e.FloorCoordinate,true)) continue;
+                    count++;
+                    if (SameMonster(current,e)) includesCurrent=true;
+                    if (distance<bestDistance) { candidate=e; bestDistance=distance; }
+                }
+                if (count>bestCount || (includesCurrent && count==bestCount))
+                {
+                    bestCount=count;
+                    best=includesCurrent ? current : candidate;
+                }
+            }
+            if (SameMonster(best,current) || !ShotPath(from,best.FloorCoordinate,true)) return current;
+            RememberEngagedElite(best,tick);
+            _lockedTargetAcdId=best.AcdId;
+            _lockedTargetKeepUntilTick=tick+LockedTargetKeepTicks;
+            if (_reacquireAcdId==current.AcdId) _reacquireAcdId=best.AcdId;
+            _probeBody=0;
+            RememberEngagementFocus(best,tick);
+            AssistLog("oculus_group="+bestCount+" from="+current.AcdId+" to="+best.AcdId);
+            return best;
+        }
+
         private void SelectSpaceLeader(int tick,IWorldCoordinate from)
         {
             var previous=_spaceLeader;
+            if (_guardian!=null || _manualJuggerLockAcdId!=0) ClearEngagedElite();
             _spaceLeader=null;
             _blockedLeader=0;
             if (!_spaceActive || !AutoSnapEnabled || _guardian!=null) return;
             float best=float.MaxValue;
+            IMonster remembered=null;
             foreach (var e in _elites)
             {
-                if (!IsLeader(e) || !IsAliveTarget(e) || IsShieldingActive(e) || IsInvulnerable(e)
+                if (!MovementLeader(e) || IsShieldingActive(e) || IsInvulnerable(e)
                     || IsSkipped(e,tick) || IsJuggernautPack(e)) continue;
+                if (_manualJuggerLockAcdId==0 && SameMonster(e,previous) && IsWithinPestilenceTargetRange(e) &&
+                    (_engagedEliteAcd==0 || _engagedEliteAcd==e.AcdId || e.AcdId==_remoteSiphonTargetAcdId) &&
+                    ((_castingLance && _inputTarget==e.AcdId) || (_siphonPulseOwned && _channelTarget==e.AcdId)))
+                    RememberEngagedElite(e,tick);
+                if (e.AcdId==_engagedEliteAcd && _engagedEliteWorld==_assistWorld && tick<=_engagedEliteUntil)
+                    remembered=e;
                 float distance=SafeDistance(e);
-                float rank=distance+(distance>50?150:0)+(e.Rarity==ActorRarity.Rare?0:12)
+                float rank=distance+(distance>50?150:0)+(SafeIsOnScreen(e)?0:35)+(e.Rarity==ActorRarity.Rare?0:12)
                     -(SameMonster(e,previous)?8:0)-(e.AcdId==_remoteSiphonTargetAcdId?25:0);
                 if (SameMonster(e,previous) &&
                     distance<=50 && IsActuallySelectedTarget(e.AcdId)) rank-=40;
                 if (rank<best) { best=rank; _spaceLeader=e; }
             }
-            if (_spaceLeader!=null && BeginGeometry(tick) && !ShotPath(from,_spaceLeader.FloorCoordinate,false))
+            if (remembered!=null && _manualJuggerLockAcdId==0 &&
+                (_spaceLeader==null || _spaceLeader.AcdId!=_remoteSiphonTargetAcdId)) _spaceLeader=remembered;
+            _spaceLeader=PreferOculusGroup(tick,from,_spaceLeader);
+            if (_spaceLeader!=null && SafeDistance(_spaceLeader)<=50 && BeginGeometry(tick) && !LeaderShot(from,_spaceLeader))
                 _blockedLeader=_spaceLeader.AcdId;
         }
 
@@ -3710,6 +4428,7 @@ namespace Turbo.Plugins.s7o
             if (!IsTargetEligibleForLock(hit,tick) ||
                 !ShotPath(Hud.Game.Me.FloorCoordinate,hit.FloorCoordinate,false)) return;
             _spaceLeader=hit;
+            RememberEngagedElite(hit,tick);
             _lockedTargetAcdId=hit.AcdId;
             _lockedTargetKeepUntilTick=tick+LockedTargetKeepTicks;
             if (_reacquireAcdId==old.AcdId) _reacquireAcdId=hit.AcdId;
@@ -3742,11 +4461,12 @@ namespace Turbo.Plugins.s7o
             catch { return false; }
         }
 
-        private static bool FrozenDue(int tick,int created)
+        private static bool FrozenDue(int tick,int created,bool immune)
         {
             // FreeHUD uses a three-second fuse at 60 game ticks per second.
             int age=tick-created;
-            return created>0 && age>=150 && age<180;
+            // Allow one additional tenth of a second for scan and cast latency without CC immunity.
+            return created>0 && age>=(immune?120:114) && age<180;
         }
 
         private void ScanArena(int tick)
@@ -3775,7 +4495,7 @@ namespace Turbo.Plugins.s7o
             foreach (var actor in Hud.Game.Actors)
             {
                 if (actor == null || actor.IsDisabled || actor.WorldId != _assistWorld || actor.SnoActor == null
-                    || !ValidTravelPoint(actor.FloorCoordinate) || me.XYDistanceTo(actor.FloorCoordinate)>100
+                    || !ValidTravelPoint(actor.FloorCoordinate) || me.XYDistanceTo(actor.FloorCoordinate)>(_spaceActive?SpaceAwarenessRange:100f)
                     || Math.Abs(actor.FloorCoordinate.Z-me.Z)>16) continue;
                 if (actor.SnoActor.Sno==ActorSnoEnum._monsteraffix_waller_model)
                 { _waller.Add(actor); continue; }
@@ -3793,15 +4513,25 @@ namespace Turbo.Plugins.s7o
                     if (ice)
                     {
                         if (!protectedFromFrozen.HasValue) protectedFromFrozen=ProtectedFromFrozen();
-                        if (protectedFromFrozen.Value) continue;
+                        if (protectedFromFrozen.Value && (!_spaceActive || !HealthAtOrBelow(0.35))) continue;
+                        if (!protectedFromFrozen.Value) radius+=4.5f;
                     }
-                    if (sno==ActorSnoEnum._x1_monsteraffix_frozenpulse_monster && !SettledPulse(actor,tick)) continue;
+                    if (sno==ActorSnoEnum._x1_monsteraffix_frozenpulse_monster && !SettledPulse(actor,tick))
+                    {
+                        // Avoid landing in a travelling pulse without fleeing it before it settles.
+                        _fields.Add(new Danger { Point=actor.FloorCoordinate, Radius=radius, Persistent=true, Pulse=true });
+                        continue;
+                    }
                     if (Math.Abs(me.Z-actor.FloorCoordinate.Z)<10 && me.XYDistanceTo(actor.FloorCoordinate)<=radius)
                     {
                         if (sno==ActorSnoEnum._x1_monsteraffix_frozenpulse_monster) pulse=true;
-                        if (ice && FrozenDue(tick,actor.CreatedAtInGameTick)) frozen++;
+                        if (ice && FrozenDue(tick,actor.CreatedAtInGameTick,protectedFromFrozen.Value)) frozen++;
                     }
-                    _fields.Add(new Danger { Point=actor.FloorCoordinate, Radius=radius, Persistent=ice || PersistentField(sno), End=0 });
+                    bool soft = PersistentField(sno);
+                    bool isPulse=sno==ActorSnoEnum._x1_monsteraffix_frozenpulse_monster;
+                    bool orb=soft && !isPulse && sno!=ActorSnoEnum._monsteraffix_desecrator_damage_aoe
+                        && sno!=ActorSnoEnum._monsteraffix_plagued_endcloud && sno!=ActorSnoEnum._monsteraffix_molten_trail;
+                    _fields.Add(new Danger { Point=actor.FloorCoordinate, Radius=radius, Persistent=ice || soft, Soft=soft, Pulse=isPulse, Orb=orb, Arcane=IsAssistArcaneActor(actor), End=0 });
                 }
                 else if (RingType(actor)!=0) _rings.Add(actor);
                 else if (IsAssistClosedDoor(actor)) _doors.Add(actor);
@@ -3809,10 +4539,13 @@ namespace Turbo.Plugins.s7o
             foreach (var monster in Hud.Game.Monsters)
             {
                 if (monster==null || monster.WorldId!=_assistWorld || monster.SnoActor==null || monster.Illusion
-                    || !ValidTravelPoint(monster.FloorCoordinate) || me.XYDistanceTo(monster.FloorCoordinate)>100) continue;
+                    || !ValidTravelPoint(monster.FloorCoordinate) || me.XYDistanceTo(monster.FloorCoordinate)>(_spaceActive?SpaceAwarenessRange:100f)) continue;
+                if (monster.AcdId==_engagedEliteAcd && (monster.AnimationState==AcdAnimationState.Dead ||
+                    (!monster.IsAlive && monster.CurHealth<=0 && !IsMorluRecoveryState(monster))))
+                    ClearEngagedElite();
                 if (GuardianPresent(monster,tick) && (_guardian==null || SafeDistance(monster)<SafeDistance(_guardian)))
                 {
-                    if (_guardian==null && _guardianId!=monster.AcdId) _nextPlan=0;
+                    if (_guardian==null && _guardianId!=monster.AcdId) { _nextPlan=0; _nextZeiRange=0; }
                     _guardian=monster;
                 }
                 if (!monster.IsAlive && IsAssistGrotesqueSno(monster.SnoActor.Sno))
@@ -3834,16 +4567,22 @@ namespace Turbo.Plugins.s7o
                     foreach (var other in monster.Pack.MonstersAlive)
                         if (other!=null && other.IsAlive && other.AcdId>monster.AcdId && other.WorldId==_assistWorld
                             && ValidTravelPoint(other.FloorCoordinate) && Math.Abs(other.FloorCoordinate.Z-monster.FloorCoordinate.Z)<8)
-                            _fields.Add(new Danger { Point=monster.FloorCoordinate, Other=other.FloorCoordinate, Radius=4 });
-                if (monster.IsAlive && (monster.IsElite || IsBossLike(monster)) &&
-                    (IsCircleTeleportEliteTarget(monster) || (IsLeader(monster) && monster.Attackable && !monster.Invulnerable
-                        && !monster.Untargetable && !monster.Hidden && !IsJuggernautPack(monster)))) _elites.Add(monster);
+                            _fields.Add(new Danger { Point=monster.FloorCoordinate, Other=other.FloorCoordinate, Radius=4, Soft=true });
+                if (monster.IsAlive && (monster.IsElite || IsBossLike(monster) || (_spaceActive && IsLeader(monster))) &&
+                    (IsCircleTeleportEliteTarget(monster) || (IsLeader(monster) && !IsJuggernautPack(monster) &&
+                    (_spaceActive ? MovementLeader(monster) : monster.Attackable && !monster.Invulnerable &&
+                    !monster.Untargetable && !monster.Hidden)))) _elites.Add(monster);
             }
             var hp=Hud.Game.Me.Defense;
             if (frozen>0 && !_coldRisk) _nextStep=tick;
-            _coldRisk=frozen>0 || (pulse && (!InCircle(me) || (hp!=null && hp.HealthMax>0 && hp.HealthCur<=hp.HealthMax*0.65)));
+            if (pulse && !_pulseHere) _nextPlan=tick;
+            _pulseHere=pulse;
+            _coldRisk=frozen>0 || (pulse && (_spaceActive ? HealthAtOrBelow(0.50) :
+                (!InCircle(me) || (hp!=null && hp.HealthMax>0 && hp.HealthCur<=hp.HealthMax*0.65))));
             if (_rings.Count>previousRings) _nextPlan=tick;
+            if (GuardianCombatReady(_guardian)) _guardianReadyAcd=_guardian.AcdId;
             SelectSpaceLeader(tick,me);
+            UpdateArcaneRecovery(me);
         }
 
         private double FieldRadius(IActor actor)
@@ -3907,12 +4646,26 @@ namespace Turbo.Plugins.s7o
 
         }
 
+        private bool HealthAtOrBelow(double fraction)
+        {
+            var hp = Hud.Game.Me.Defense;
+            return hp == null || !(hp.HealthMax > 0) || !(hp.HealthCur > hp.HealthMax * fraction);
+        }
+
         private bool SafeLanding(IWorldCoordinate point,bool urgentOnly=false)
         {
             if (!ValidTravelPoint(point)) return false;
             if (_shield) return true;
+            bool softDanger = AvoidSoftFields();
             foreach (var zone in _fields)
-                if ((!urgentOnly || !zone.Persistent) && Math.Abs(zone.Point.Z-point.Z)<10 && (zone.Other==null ? zone.Point.XYDistanceTo(point) : SegmentDistance(zone.Point,zone.Other,point))<=zone.Radius) return false;
+            {
+                // A safe destination and a reason to interrupt an attack are different tests.
+                if (_spaceActive && zone.Soft && !softDanger && !(zone.Pulse && !urgentOnly)
+                    && !((zone.Pulse || zone.Orb) && HealthAtOrBelow(0.50))) continue;
+                if (urgentOnly && zone.Persistent && !(_spaceActive && zone.Soft)) continue;
+                if (Math.Abs(zone.Point.Z-point.Z)<10 && (zone.Other==null ? zone.Point.XYDistanceTo(point)
+                    : SegmentDistance(zone.Point,zone.Other,point))<=zone.Radius) return false;
+            }
             return true;
         }
 
@@ -3986,22 +4739,24 @@ namespace Turbo.Plugins.s7o
                 || IsTriuneProxy(actor,Hud.Sno.Attributes.Power_Buff_6_Visual_Effect_None) ? 4 : 0;
         }
 
-        private bool NeedsBlue(int tick)
+        private bool NeedsBlue(int tick,bool nearExpiryOnly=false)
         {
             var skill=Hud.Game.Me.Powers.GetUsedSkill(Hud.Sno.SnoPowers.Necromancer_LandOfTheDead);
             if (skill==null || !skill.IsOnCooldown) return false;
+            if (_guardian!=null) return !IsBuffActive(_snoLandOfTheDead) && skill.CooldownFinishTick-tick>6;
             var buff=Hud.Game.Me.Powers.GetBuff(_snoLandOfTheDead);
             double remaining=0;
             if (buff!=null && buff.Active && buff.TimeLeftSeconds!=null)
                 foreach (var t in buff.TimeLeftSeconds) if (t>remaining) remaining=t;
-            return skill.CooldownFinishTick-tick > remaining*60 + 6;
+            return (!nearExpiryOnly || remaining<=1.0) && skill.CooldownFinishTick-tick > remaining*60 + 6;
         }
 
         // A small score margin prevents repeated hops between equivalent positions.
-        private static double RingValue(int kind,bool hurt,bool blue)
+        private double RingValue(int kind,bool hurt,bool blue)
         {
             if (kind==4 && hurt) return 420;
-            if (kind==3 && blue) return 245;
+            if (PlanningPhase==PositionPhase.Recovery) return kind==3 && blue ? 550 : kind==1 && _guardian==null ? 150 : 0;
+            if (kind==3 && blue && _guardian==null && PlanningPhase!=PositionPhase.Prepare) return 245;
             return kind==1 ? 330 : kind==2 ? 160 : 0;
         }
 
@@ -4011,11 +4766,47 @@ namespace Turbo.Plugins.s7o
             return IsBuffActive(403404u) || IsBuffActive(263029u);
         }
 
-        private bool _conduit, _downtime;
+        private enum PositionPhase { Damage, Recovery, Prepare }
+        private PositionPhase _positionPhase, _guardianPositionPhase;
+        private PositionPhase PlanningPhase { get { return _guardian!=null ? _guardianPositionPhase : _positionPhase; } }
+        private int _lotdReadyTicks=-1;
+        private bool _conduit;
         private int _globeAfter;
-        private bool NoLances(int tick)
+
+        private void UpdatePositionPhase(int tick)
         {
-            return !IsBuffActive(_snoLandOfTheDead) && !CorpsesAvailable(tick) && NeedsBlue(tick);
+            var skill=Hud.Game.Me.Powers.GetUsedSkill(Hud.Sno.SnoPowers.Necromancer_LandOfTheDead);
+            _lotdReadyTicks=skill==null || (skill.IsOnCooldown && skill.CooldownFinishTick<=0) ? -1 :
+                skill.IsOnCooldown ? Math.Max(0,skill.CooldownFinishTick-tick) : 0;
+            var previous=PlanningPhase;
+            bool lotd=IsBuffActive(_snoLandOfTheDead);
+            bool damage=lotd || CorpsesAvailable(tick) || ConduitActive();
+            var downtime=_lotdReadyTicks>=0 && _lotdReadyTicks<=48 &&
+                (_lotdReservationOwner==null || GuardianStaging(_guardian))
+                ? PositionPhase.Prepare : PositionPhase.Recovery;
+            // Preserve existing hazard tolerance; Guardian circle policy depends on LotD, not Conduit or cached corpses.
+            _positionPhase=damage?PositionPhase.Damage:downtime;
+            _guardianPositionPhase=lotd?PositionPhase.Damage:downtime;
+            var phase=PlanningPhase;
+            if (phase==previous) return;
+            _nextPlan=tick;
+            if (phase==PositionPhase.Prepare) _nextZeiRange=tick;
+            if (phase==PositionPhase.Recovery) { _returnRingUntil=0; _returning=false; }
+        }
+
+        private bool _pulseHere;
+        private bool AvoidSoftFields()
+        {
+            return _spaceActive && HealthAtOrBelow(0.35);
+        }
+
+        private bool PositionRingUsable(IActor actor,int kind)
+        {
+            if (actor.IsDisabled) return false;
+            if (kind!=1 && kind!=2) return true;
+            float minimum=PlanningPhase==PositionPhase.Prepare ? _lotdReadyTicks/60f+0.5f : 0f;
+            if (GuardianStaging(_guardian)) minimum=Math.Max(minimum,1.5f);
+            return minimum<=0f || GetMobilityCircleRemainingSeconds(actor)>minimum;
         }
         private bool InCircle(IWorldCoordinate pt)
         {
@@ -4027,13 +4818,21 @@ namespace Turbo.Plugins.s7o
 
         private double CircleScore(IWorldCoordinate pt,bool hurt,bool blue)
         {
+            int kind;
+            return CircleScore(pt,hurt,blue,out kind);
+        }
+
+        private double CircleScore(IWorldCoordinate pt,bool hurt,bool blue,out int bestKind)
+        {
             double score=0;
+            bestKind=0;
             foreach (var a in _rings)
-                if (!a.IsDisabled && pt.XYDistanceTo(a.FloorCoordinate)<=9.5f && Math.Abs(pt.Z-a.FloorCoordinate.Z)<6)
-                    {
-                    int kind=RingType(a);
-                    score=Math.Max(score,kind==3 && blue && _downtime ? 550 : RingValue(kind,hurt,blue));
-                }
+            {
+                if (a.IsDisabled || pt.XYDistanceTo(a.FloorCoordinate)>9.5f || Math.Abs(pt.Z-a.FloorCoordinate.Z)>=6) continue;
+                int kind=RingType(a);
+                double value=RingValue(kind,hurt,blue);
+                if (value>score && PositionRingUsable(a,kind)) { score=value; bestKind=kind; }
+            }
             return score;
         }
 
@@ -4062,84 +4861,116 @@ namespace Turbo.Plugins.s7o
         private readonly List<Choice> _choices=new List<Choice>(56);
         private static readonly Comparison<Choice> ByValue=(x,y)=>y.Value.CompareTo(x.Value);
 
-        private bool PickPosition(int tick,IWorldCoordinate from,IMonster target,bool escape,bool canRush)
+        private bool PickPosition(int tick,IWorldCoordinate from,IMonster target,bool escape,bool canRush,bool arcaneRetreat=false)
         {
             bool boss=target!=null && target==_guardian;
+            bool staging=boss && !escape && GuardianStaging(target);
             bool retreat=escape && tick<_avoidCloseUntil && target!=null;
             bool elite=target!=null && (boss || IsLeader(target) || IsEliteMinionLike(target));
-            _conduit=elite && !escape && ConduitActive();
+            _conduit=elite && !boss && !escape && ConduitActive();
             float limit=Math.Min(_conduit?ConduitRange:50f,PestiPick());
-            bool approach=elite && (target.AcdId==_blockedLeader || from.XYDistanceTo(target.FloorCoordinate)>(_conduit?limit:boss?50:49) ||
-                !TargetVisibleFrom(from,from,target.FloorCoordinate));
-            _downtime=NoLances(tick);
+            float distance=target==null?0:from.XYDistanceTo(target.FloorCoordinate);
+            bool approach=elite && (target.AcdId==_blockedLeader || distance>limit ||
+                !TargetVisibleFrom(from,from,target.FloorCoordinate) || (!boss && !IsAliveTarget(target)));
+            bool preparing=PlanningPhase==PositionPhase.Prepare;
+            bool recovering=PlanningPhase==PositionPhase.Recovery;
             var hp=Hud.Game.Me.Defense;
-            bool healTrip=!escape && _downtime && canRush && _globes.Count>0 && tick>=_globeAfter &&
+            bool healTrip=!escape && (recovering || preparing && HealthAtOrBelow(0.50)) && canRush && _globes.Count>0 && tick>=_globeAfter &&
                 hp!=null && hp.HealthMax>0 && hp.HealthCur<=hp.HealthMax*0.75 &&
                 _pulseActive && !_weaving && _channelTarget!=0 && target!=null &&
                 (from.XYDistanceTo(target.FloorCoordinate)<35 || hp.HealthCur<=hp.HealthMax*0.5);
-            if (!escape && !boss && !approach && _rings.Count==0 && !healTrip) return false;
+            bool blue=NeedsBlue(tick,staging);
+            bool lotd=IsBuffActive(_snoLandOfTheDead);
+            // A productive downtime Siphon can remain held indefinitely. Allow a range correction
+            // only when the Guardian channel is healthy and already has its required stacks.
+            int rangeStacks; float rangeSeconds;
+            bool recoveryRange=boss && recovering && !escape && !approach && _pulseActive && !_weaving &&
+                _channelTarget==target.AcdId && tick>=_nextZeiRange && distance<47f && !HealthAtOrBelow(0.75) &&
+                TryGetPowerShift(out rangeStacks,out rangeSeconds) && rangeStacks>=GetActivePowerShiftTarget();
+            bool zei=(elite || preparing && IsAliveTarget(target)) && !escape && !_conduit && !approach && !HealthAtOrBelow(0.50) &&
+                (staging || (tick>=_nextZeiRange && (preparing || recoveryRange || !_weaving && !_pulseActive))) &&
+                distance<Math.Min(boss || preparing?47f:lotd?45f:40f,limit-2f) && CircleScore(from,false,blue)<=0;
+            bool eliteZei=zei && elite && !boss;
+            bool canWalk=!CanCastBloodRush(ResolveBloodRushSkill());
+            if (!escape && !boss && !approach && !zei && _rings.Count==0 && !healTrip) return false;
             if (!BeginGeometry(tick)) return false;
             var defense=Hud.Game.Me.Defense;
             bool hurt=defense!=null && defense.HealthMax>0 && defense.HealthCur/(double)defense.HealthMax<=0.35;
-            bool blue=NeedsBlue(tick);
-            float ideal=Math.Min(_conduit?28f:boss?49f:45f,limit-0.5f);
+            float ideal=Math.Min(_conduit?28f:elite || preparing?49f:45f,limit-0.5f);
             double current=PositionValue(from,target,hurt,blue,escape);
-            if (approach) current=-1000;
+            if (approach || zei) current=-1000;
             bool settled=!escape && !elite && OnOculus(from);
-            if (settled && !hurt && !_downtime) return false;
+            if (settled && !_pulseHere && !hurt && !recovering && CircleScore(from,hurt,blue)>0 && !zei &&
+                (!preparing || CircleScore(from,hurt,blue)>=RingValue(1,hurt,blue))) return false;
+            if (!escape && !_pulseHere && !approach && !hurt && !_conduit && OnOculus(from)
+                && IsBuffActive(_snoLandOfTheDead) && target != null && ShotPath(from,target.FloorCoordinate,true))
+            {
+                int currentRingKind;
+                if (!boss || (CircleScore(from,hurt,blue,out currentRingKind)>0 && currentRingKind==1)) return false;
+            }
             _choices.Clear();
             foreach (var a in _rings)
             {
                 if (a.IsDisabled) continue;
                 int kind=RingType(a);
-                if (RingValue(kind,hurt,blue)<=0) continue;
+                if (RingValue(kind,hurt,blue)<=0 || !PositionRingUsable(a,kind)) continue;
                 var c=a.FloorCoordinate;
-                AddChoice(c,from,target,hurt,blue,escape,current,true);
+                if (!escape && from.XYDistanceTo(c)>58f && GetMobilityCircleRemainingSeconds(a)<=1.5f) continue;
+                bool sameOculus=escape && kind==1 && from.XYDistanceTo(c)<=9.5f && Math.Abs(from.Z-c.Z)<6;
+                AddChoice(c,from,target,hurt,blue,escape,current,true,sameOculus:sameOculus);
                 var t=target!=null ? target.FloorCoordinate : from;
                 double axis=Math.Atan2(c.Y-t.Y,c.X-t.X);
                 float length=c.XYDistanceTo(t);
                 // Sample the nearest edge explicitly for rings at either cast limit.
                 float span=c.XYDistanceTo(from);
                 if (span>9)
-                    AddChoice(c.Offset((from.X-c.X)*8/span,(from.Y-c.Y)*8/span,0),from,target,hurt,blue,escape,current,true);
+                    AddChoice(c.Offset((from.X-c.X)*8/span,(from.Y-c.Y)*8/span,0),from,target,hurt,blue,escape,current,true,sameOculus:sameOculus);
                 // Include both edges and sides, leaving a margin inside the ring.
                 for (int j=0;j<12;j++)
                 {
                     double angle=axis+j*Math.PI/6;
                     var edge=c.Offset(8*(float)Math.Cos(angle),8*(float)Math.Sin(angle),0);
-                    AddChoice(edge,from,target,hurt,blue,escape,current,true);
-                    if (j%3==0 || CemeteryScene())
-                        AddChoice(c.Offset(4*(float)Math.Cos(angle),4*(float)Math.Sin(angle),0),from,target,hurt,blue,escape,current,true);
+                    AddChoice(edge,from,target,hurt,blue,escape,current,true,sameOculus:sameOculus);
+                    if (sameOculus || j%3==0 || CemeteryScene())
+                        AddChoice(c.Offset(4*(float)Math.Cos(angle),4*(float)Math.Sin(angle),0),from,target,hurt,blue,escape,current,true,sameOculus:sameOculus);
                 }
                 if (Math.Abs(length-ideal)<8)
                     AddChoice(c.Offset((ideal-length)*(float)Math.Cos(axis),(ideal-length)*(float)Math.Sin(axis),0),
-                        from,target,hurt,blue,escape,current,true);
+                        from,target,hurt,blue,escape,current,true,sameOculus:sameOculus);
             }
 
-            // Ordinary enemies never generate open-floor Zei positioning candidates.
-            if (boss || retreat || (!escape && approach))
+            // Range-only repositioning is periodic; circles and survival retain priority.
+            if (boss || zei || retreat || (!escape && approach))
             {
                 var t=target.FloorCoordinate;
-                float distance=from.XYDistanceTo(t);
                 bool close=_conduit;
-                float goal=retreat || (boss && !close && distance>limit) ? Math.Min(45,limit-1) : ideal;
+                float goal=retreat ? Math.Min(45,limit-1) : ideal;
                 // Do not chase ordinary Guardian motion or interrupt an active weave for range alone.
                 bool rangeOnly=boss && !escape && !approach && distance<=limit;
-                if (boss && !escape && !close && distance>limit && tick<_nextBossRange &&
+                if (boss && !escape && !close && distance>limit && tick<_nextZeiRange &&
                     distance<=limit+2 && TargetVisibleFrom(from,from,t)) rangeOnly=true;
-                if (!rangeOnly || (tick>=_nextBossRange && !_weaving && _weaveLanceStart==0 &&
-                    !OnOculus(from) && (!close && distance<Math.Min(40,goal-2))))
+                if (zei || !rangeOnly)
                 {
                     double axis=Math.Atan2(from.Y-t.Y,from.X-t.X);
-                    for (int i=0;i<5;i++)
+                    for (int i=0;i<(eliteZei?8:5);i++)
                     {
-                        float radius=close ? goal+(i==0?0:i==1?4:i==2?7:i==3?-5:-10) : goal-i*5;
-                        if (radius<3) continue;
+                        float radius=close ? goal+(i==0?0:i==1?4:i==2?7:i==3?-5:-10) :
+                            eliteZei && i>=5 ? goal-10f-(i-5)*7f : goal-i*(zei && (boss || eliteZei)?2:5);
+                        bool partial=eliteZei && i>=5;
+                        if (radius<3 || (zei && (radius<=distance+(partial?6f:2f) ||
+                            (!partial && radius<Math.Min(40f,limit-1f))))) continue;
                         for (int j=-4;j<=4;j++)
                         {
                             double angle=axis+j*0.37;
                             var pt=from.Offset(t.X-from.X+radius*(float)Math.Cos(angle),t.Y-from.Y+radius*(float)Math.Sin(angle),0);
+                            int before=_choices.Count;
                             AddChoice(pt,from,target,hurt,blue,escape,current,false);
+                            if (partial && _choices.Count>before)
+                            {
+                                var choice=_choices[before];
+                                choice.Value-=40; // Prefer full-range candidates before intermediate gains.
+                                _choices[before]=choice;
+                            }
                         }
                     }
                 }
@@ -4172,15 +5003,40 @@ namespace Turbo.Plugins.s7o
                         AddChoice(from.Offset(dist*(float)Math.Cos(angle),dist*(float)Math.Sin(angle),0),from,target,hurt,blue,true,current,false);
                 }
             }
+            if (arcaneRetreat)
+            {
+                float here=ArcaneClearance(from);
+                for (int i=_choices.Count-1;i>=0;i--)
+                {
+                    var choice=_choices[i];
+                    float gap=ArcaneClearance(choice.Point);
+                    if (gap<25f && gap<=here+0.5f) { _choices.RemoveAt(i); continue; }
+                    choice.Value+=gap*10000+(gap>=25f?10000:0);
+                    _choices[i]=choice;
+                }
+            }
+            if (zei && !staging && (canRush || canWalk)) _nextZeiRange=tick+(boss?15:eliteZei?30:150);
             _choices.Sort(ByValue);
             IWorldCoordinate fallback=null;
             bool fallbackClear=false;
             int ground=0,far=0;
+            // Reserve checks for intermediate distances; a sorted list otherwise spends the whole budget at 49 yards.
+            int[] zeiBands=eliteZei?new int[6]:null;
             IWorldCoordinate relay=null;
             IActor ringDoor=null;
             foreach (var choice in _choices)
             {
-                if (!choice.Ring && ++ground>(escape?16:9)) continue;
+                if (!choice.Ring)
+                {
+                    if (zeiBands!=null && !choice.Pickup)
+                    {
+                        float shortfall=ideal-choice.Point.XYDistanceTo(target.FloorCoordinate);
+                        int band=shortfall<=2.5f?0:shortfall<=5.5f?1:shortfall<=9f?2:shortfall<=13f?3:shortfall<=20f?4:5;
+                        if (zeiBands[band]>=3) continue;
+                        zeiBands[band]++;
+                    }
+                    if (++ground>(escape?16:zei && (boss || eliteZei)?18:9)) continue;
+                }
                 var pt=choice.Point;
                 if (choice.Ring && !escape && _doors.Count!=0)
                 {
@@ -4195,45 +5051,56 @@ namespace Turbo.Plugins.s7o
                 }
                 if (from.XYDistanceTo(pt)>49.5f)
                 {
-                    if (escape || !canRush || !choice.Ring || ++far>18) continue;
-                    int kind=_downtime && InRing(pt,3)?3:hurt && InRing(pt,4)?4:OnOculus(pt)?1:blue && InRing(pt,3)?3:2;
-                    if (TryFirstHop(tick,from,target,pt,kind)) return true;
-                    if (relay==null && RingShot(pt,target.FloorCoordinate)) relay=pt;
+                    if (escape || !choice.Ring || target==null || ++far>18) continue;
+                    int kind;
+                    if (CircleScore(pt,hurt,blue,out kind)<=0) continue;
+                    float span=from.XYDistanceTo(pt);
+                    if (canRush && span<=96f && TryFirstHop(tick,from,target,pt,kind)) return true;
+                    if ((canRush || canWalk) && RingShot(pt,target.FloorCoordinate) &&
+                        TryProgressToward(tick,from,pt,target,canRush,"circle_approach")) return true;
+                    if (canRush && relay==null && RingShot(pt,target.FloorCoordinate)) relay=pt;
                     continue;
                 }
                 bool returnRing=_returning && choice.Ring && !escape;
-                bool rushReady=canRush && (tick>=_nextRush || returnRing || escape);
+                bool rushReady=canRush && (tick>=_nextRush || returnRing || escape || (choice.Ring && tick>=_nextRush-32 && OnOculus(pt)));
                 bool clear=ClearLine(from,pt,1.6f);
-                if (!clear && (!rushReady || (escape && !hurt && !choice.Ring) || !RushLanding(from,ref pt))) continue;
-                if (choice.Ring && !InCircle(pt)) continue;
+                if (!clear && (!rushReady || (escape && !hurt && !choice.Ring && !arcaneRetreat && !_coldRisk) || !RushLanding(from,ref pt))) continue;
+                if (eliteZei && !choice.Ring && !choice.Pickup)
+                {
+                    float newRange=pt.XYDistanceTo(target.FloorCoordinate);
+                    if (newRange<=distance+(newRange<Math.Min(40f,limit-1f)?6f:2f)) continue;
+                }
+                if (arcaneRetreat && ArcaneClearance(pt)<25f && ArcaneClearance(pt)<=ArcaneClearance(from)+0.5f) continue;
+                if (!escape && _arcaneRecovery && ArcaneClearance(pt)<25f) continue;
+                if (choice.Ring && (!InCircle(pt) || (!choice.Pickup && CircleScore(pt,hurt,blue)<=0))) continue;
                 if (target!=null && (!escape && pt.XYDistanceTo(target.FloorCoordinate)>limit ||
                     !(choice.Ring ? RingShot(pt,target.FloorCoordinate) : ShotPath(pt,target.FloorCoordinate,true))))
                 {
-                    if (!escape || !hurt) continue;
+                    if (!escape) continue;
                     if (fallback==null) { fallback=pt; fallbackClear=clear; }
                     continue;
                 }
 
                 if (choice.Ring && !escape) _ringPending=true;
-                string why=escape ? (retreat?"close_damage":tick<_damageUntil?"damage":"hazard") :
+                string why=escape ? (arcaneRetreat?"arcane_recovery":retreat?"close_damage":tick<_damageUntil?"damage":"hazard") :
                     choice.Pickup?"globe":choice.Ring?"circle":_conduit?"conduit":boss?"boss":"approach";
                 if (rushReady && RushAim(pt) && RushTo(pt,!IsAliveTarget(target)?null:target,tick,why))
                 {
                     if (choice.Pickup) _globeAfter=tick+75;
-                    if (boss && !escape && !choice.Ring) _nextBossRange=tick+150;
+                    if (elite && !escape && !choice.Ring) _nextZeiRange=tick+150;
                     
                     return true;
                 }
                 // GenMonk-style short return when both charges are gone. WalkTo
                 // checks the route for hazards and rechecks the hover before pressing.
                 bool walkBack=returnRing && !canRush && tick>=_ringWalkAfter && from.XYDistanceTo(pt)<=18 &&
-                    !_weaving && _weaveLanceStart==0 && OnOculus(pt);
-                if (clear && (escape || walkBack || ((boss || _blockedLeader!=0) && !choice.Ring && !canRush && tick>=_nextStep)) && AllowedPoint(pt) && WalkTo(from,pt,tick))
+                    !_weaving && !_pulseActive && OnOculus(pt);
+                if (clear && (escape || walkBack || (canWalk && tick>=_nextStep && (boss || approach || zei || _blockedLeader!=0 || (choice.Ring && from.XYDistanceTo(pt)<=18)))) && AllowedPoint(pt) && WalkTo(from,pt,tick))
                 {
                     _nextStep=tick+5;
                     if (walkBack) _ringWalkAfter=tick+30;
                     else if (!escape) _nextPlan=tick+45;
-                    if (boss && !escape && !choice.Ring) _nextBossRange=tick+150;
+                    if (elite && !escape && !choice.Ring) _nextZeiRange=tick+150;
                     
                     return true;
                 }
@@ -4256,12 +5123,13 @@ namespace Turbo.Plugins.s7o
             return false;
         }
 
-        private void AddChoice(IWorldCoordinate pt,IWorldCoordinate from,IMonster target,bool hurt,bool blue,bool escape,double current,bool ring,bool pickup=false)
+        private void AddChoice(IWorldCoordinate pt,IWorldCoordinate from,IMonster target,bool hurt,bool blue,bool escape,double current,bool ring,bool pickup=false,bool sameOculus=false)
         {
             float step=pt.XYDistanceTo(from);
+            if (!escape && _arcaneRecovery && ArcaneClearance(pt)<25f) return;
             if (_failedRush!=null && _lastAssist<_failedUntil && _failedRush.XYDistanceTo(pt)<6) return;
             bool far=step>49.5f;
-            if ((far && (!ring || escape || step>96)) || step<2 || Math.Abs(pt.Z-from.Z)>(far?16:10)
+            if ((far && (!ring || escape || step>SpaceAwarenessRange)) || step<2 || Math.Abs(pt.Z-from.Z)>(far?16:10)
                 || !SafeLanding(pt) || (!far && !IsValidCircleTeleportWorldPoint(pt))) return;
             float range=target==null?0:pt.XYDistanceTo(target.FloorCoordinate);
             if (!escape && (target==null || range>Math.Min(_conduit?ConduitRange:50f,PestiPick()))) return;
@@ -4276,14 +5144,14 @@ namespace Turbo.Plugins.s7o
                 var delta=from.Offset(target.FloorCoordinate.X-pt.X,target.FloorCoordinate.Y-pt.Y,target.FloorCoordinate.Z-pt.Z).ToScreenCoordinate();
                 var origin=from.ToScreenCoordinate();
                 if (delta!=null && origin!=null) score+=Math.Min(1,Math.Abs(delta.X-origin.X)/(Hud.Window.Size.Width*0.17))*7;
-                if (target!=_guardian && range>45) score-=(range-45)*1.7;
+                if (PlanningPhase!=PositionPhase.Prepare && target!=_guardian && !IsLeader(target) && range>45) score-=(range-45)*1.7;
             }
             if (!escape && pickup)
             {
                 if (step<5 || far || range>48 || (range<12 && range<from.XYDistanceTo(target.FloorCoordinate))) return;
                 // Keep cooldown recovery active if a blue circle is already occupied.
-                if (InRing(from,3) && !InRing(pt,3) && !hurt) return;
-                score=InRing(pt,3)?650:180;
+                if (PlanningPhase==PositionPhase.Recovery && InRing(from,3) && !InRing(pt,3) && !hurt) return;
+                score=PlanningPhase==PositionPhase.Recovery && InRing(pt,3)?650:180;
                 score+=GlobeCount(pt)*35-step*0.5;
             }
             else if (!escape)
@@ -4291,8 +5159,10 @@ namespace Turbo.Plugins.s7o
                 if (!ring && target!=_guardian && current>-999) return;
                 if (!ring && target==_guardian && current>-999 && step<8) return;
                 if (current>-999 && !ring && CircleScore(from,hurt,blue)>0 && from.XYDistanceTo(target.FloorCoordinate)<=(_conduit?ConduitRange:50)) return;
-                if (ring && InCircle(from) && CircleScore(pt,hurt,blue)<=CircleScore(from,hurt,blue) && current>-999) return;
-                if (ring && OnOculus(pt) && !OnOculus(from)) score+=40;
+                if (ring && InCircle(from) && CircleScore(pt,hurt,blue)<=CircleScore(from,hurt,blue) && current>-999
+                    && !(_pulseHere && OnOculus(from) && OnOculus(pt))) return;
+                if (ring && _pulseHere && OnOculus(from) && OnOculus(pt)) score+=110;
+                if (ring && PlanningPhase!=PositionPhase.Recovery && OnOculus(pt) && !OnOculus(from)) score+=40;
                 if (score<=current+(ring?6:2) && !(ring && CircleScore(pt,hurt,blue)>CircleScore(from,hurt,blue))) return;
                 if (far) score-=20; // Prefer one cast for equivalent circles.
                 score-=step*0.10;
@@ -4300,7 +5170,7 @@ namespace Turbo.Plugins.s7o
             else
             {
                 // Prefer a safe point inside a buff over an equally reachable open tile.
-                if (ring && visible && range<=50) score+=500;
+                if (ring && visible && range<=50) score+=500 + (sameOculus && !hurt && !retreat ? 800 : 0);
                 else if (retreat) score+=range>=35 && range<=50 ? 200-Math.Abs(range-45) : -100;
                 else if (!ring && target!=_guardian) score=range>50 ? -range : 0;
                 // Score pickups only during an existing escape, never initiate a trip for loot.
@@ -4330,6 +5200,7 @@ namespace Turbo.Plugins.s7o
 
         private bool YieldCombat()
         {
+            _lanceAimAcd = 0;
             if (!ReleaseAssistInput()) return false;
             if (_pulseActive) StopPulseNow("assist_move");
             if (_siphonPulseOwned || _standstillOwned) return false;
@@ -4356,8 +5227,22 @@ namespace Turbo.Plugins.s7o
         {
             if ((_spaceActive && tick<_blockedUntil) || (_travelActive && VirtualKeyForAction(_bloodRushKey)<=2)) return false;
             if (IsKeyPhysicallyDown(ForceStandstillVirtualKey) || !AllowedPoint(pt) || WallerInWalk(from,pt)) return false;
+            if (!WalkHazardsClear(from,pt)) return false;
+            if (!YieldCombat()) return false;
+            ClearProbe();
+            var s=pt.ToScreenCoordinate();
+            if (!AimAt((int)s.X,(int)s.Y,tick)) return false;
+            _walkStarted=0; _walkGap=from.XYDistanceTo(pt); _walkPoint=pt; _walkUntil=tick+9; _aimTick=tick;
+            return true;
+        }
+
+        private bool WalkHazardsClear(IWorldCoordinate from,IWorldCoordinate pt)
+        {
+            bool tolerateSoft = _spaceActive && !AvoidSoftFields();
             foreach (var zone in _fields)
             {
+                if (zone.Pulse && !zone.Soft) continue;
+                if (tolerateSoft && zone.Soft && !zone.Pulse && !(zone.Orb && HealthAtOrBelow(0.50))) continue;
                 if (Math.Abs(zone.Point.Z-from.Z)>10) continue;
                 if (zone.Other!=null)
                 {
@@ -4373,11 +5258,6 @@ namespace Turbo.Plugins.s7o
                 }
                 else if (SegmentDistance(from,pt,zone.Point)<=zone.Radius) return false;
             }
-            if (!YieldCombat()) return false;
-            ClearProbe();
-            var s=pt.ToScreenCoordinate();
-            if (!AimAt((int)s.X,(int)s.Y,tick)) return false;
-            _walkStarted=0; _walkGap=from.XYDistanceTo(pt); _walkPoint=pt; _walkUntil=tick+9; _aimTick=tick;
             return true;
         }
 
@@ -4386,6 +5266,8 @@ namespace Turbo.Plugins.s7o
             if (_aimTick==0 || tick>=_walkUntil) return false;
             if (tick==_aimTick) return true;
             _aimTick=0;
+            if ((HealthAtOrBelow(0.50) || _pulses.Count!=0) && !WalkHazardsClear(Hud.Game.Me.FloorCoordinate,_walkPoint))
+            { _walkPoint=null; return false; }
             ushort move=AssistForceMoveVirtualKey;
             bool force=move>6 && move!=VirtualKeyForAction(_lanceKey) && move!=VirtualKeyForAction(_siphonKey)
                 && move!=VirtualKeyForAction(_bloodRushKey);
@@ -4418,7 +5300,7 @@ namespace Turbo.Plugins.s7o
 
         private void ClearProbe()
         {
-            _aimId=0; _aimTick=_probeIndex=_nextClick=_clickCount=0;
+            _aimId=0; _aimTick=_probeIndex=_nextClick=_clickCount=0; _portalRestaged=false;
         }
 
         private bool AimAt(int x,int y,int tick)
@@ -4444,6 +5326,185 @@ namespace Turbo.Plugins.s7o
                 (selected!=null ? selected.AcdId==actor.AcdId && selected.WorldId==_assistWorld : actor.IsSelected);
         }
 
+        private const int PortalModelProbes=6, PortalLocalProbes=3, PortalRoundTicks=120, PortalRoundClicks=3;
+        private uint _portalClickActor, _portalClickWorld, _portalOriginArea, _portalTargetWorld, _portalTargetArea, _portalDownActor;
+        private long _portalObserveUntil, _portalDownAt;
+        private int _portalClickTick, _portalProgressUntil, _portalAttempts, _portalNextProbe, _portalRetryAt, _portalMissingSince, _portalWaitLogAt;
+        private int _portalOffsetX, _portalOffsetY;
+        private float _portalBestGap;
+        private bool _portalHasOffset, _portalRestaged, _portalRequireProbe;
+
+        private void ClearPortalClick()
+        {
+            _portalClickTick=_portalProgressUntil=_portalAttempts=_portalNextProbe=_portalRetryAt=_portalMissingSince=_portalWaitLogAt=0;
+            _portalBestGap=0; _portalHasOffset=_portalRequireProbe=false;
+        }
+
+        // Arrival evidence survives loading and releasing the travel key, but owns no input.
+        private void ClearPortalObservation()
+        {
+            _portalClickActor=_portalClickWorld=_portalOriginArea=_portalTargetWorld=_portalTargetArea=0;
+            _portalObserveUntil=0;
+        }
+
+        private bool SafePortalPoint(IScreenCoordinate screen)
+        {
+            return screen!=null && IsInsideGameWindow(screen.X,screen.Y)
+                && !IsInsideSiphonClickDangerUi((int)screen.X,(int)screen.Y);
+        }
+
+        private IScreenCoordinate PortalModelPoint(IPortal portal,int index)
+        {
+            if (index==0) return portal.ScreenCoordinate;
+            if (index==1) return ValidTravelPoint(portal.CollisionCoordinate)?portal.CollisionCoordinate.ToScreenCoordinate(true,true):null;
+            return portal.FloorCoordinate.Offset(0,0,index==2?1.25f:index==3?3f:index==4?4.5f:0f).ToScreenCoordinate(true,true);
+        }
+
+        private IScreenCoordinate PortalAnchor(IPortal portal)
+        {
+            for (int i=0;i<PortalModelProbes;i++)
+            {
+                var point=PortalModelPoint(portal,i);
+                if (SafePortalPoint(point)) return point;
+            }
+            return null;
+        }
+
+        private bool PortalPointerStillAtAim()
+        {
+            System.Drawing.Point p;
+            return GetCursorPos(out p) && Math.Abs(p.X-Hud.Window.Offset.X-_aimX)<=4
+                && Math.Abs(p.Y-Hud.Window.Offset.Y-_aimY)<=4;
+        }
+
+        private bool PortalPointWasLastClick(IPortal portal,int x,int y)
+        {
+            if (!_portalHasOffset) return false;
+            var anchor=PortalAnchor(portal);
+            return anchor!=null && Math.Abs(x-(int)anchor.X-_portalOffsetX)<=4 && Math.Abs(y-(int)anchor.Y-_portalOffsetY)<=4;
+        }
+
+        private bool AimPortalProbe(IPortal portal,int index,int tick)
+        {
+            var point=index<PortalLocalProbes?(_portalHasOffset?PortalAnchor(portal):null):
+                index<PortalLocalProbes+PortalModelProbes?PortalModelPoint(portal,index-PortalLocalProbes):portal.FloorCoordinate.ToScreenCoordinate(true,true);
+            if (point==null) return false;
+            float scale=Hud.Window.Size.Height/1080f;
+            int x=(int)point.X, y=(int)point.Y;
+            if (index<PortalLocalProbes)
+            { x+=_portalOffsetX+(int)((index==0?-8:index==1?8:0)*scale); y+=_portalOffsetY+(int)((index==2?10:0)*scale); }
+            else if (index>=PortalLocalProbes+PortalModelProbes)
+            { int i=index-PortalLocalProbes-PortalModelProbes; x+=(int)(ProbeX[i]*scale); y+=(int)(ProbeY[i]*scale); }
+            // Do not retry the same failed model point merely because native hover persists.
+            return !PortalPointWasLastClick(portal,x,y) && AimAt(x,y,tick);
+        }
+
+        private void RememberPortalClick(IPortal portal,int tick)
+        {
+            var me=Hud.Game.Me;
+            float gap=me.FloorCoordinate.XYDistanceTo(portal.FloorCoordinate);
+            if (_portalAttempts==0) { _portalClickTick=tick; _portalBestGap=gap; }
+            _portalAttempts++;
+            _portalProgressUntil=Math.Min(_portalClickTick+PortalRoundTicks,tick+(gap<=6f?18:30));
+            _portalClickActor=portal.AcdId; _portalClickWorld=me.WorldId;
+            _portalOriginArea=PortalAreaId(me.SnoArea); _portalTargetWorld=portal.TargetWorldId;
+            _portalTargetArea=PortalAreaId(portal.TargetArea);
+            _portalObserveUntil=WallClockTimestampAfterMilliseconds(Stopwatch.GetTimestamp(),15000);
+            _lastPortalOrigin=me.WorldId; _lastPortalOriginArea=_portalOriginArea;
+            _reverseUntil=WallClockTimestampAfterMilliseconds(Stopwatch.GetTimestamp(),6000);
+            // Test a nearby hover point once, then continue through the independent model probes.
+            if (!_portalHasOffset) _portalNextProbe=0;
+            else if (_portalNextProbe<PortalLocalProbes) _portalNextProbe=PortalLocalProbes;
+            var anchor=PortalAnchor(portal);
+            _portalHasOffset=anchor!=null;
+            if (_portalHasOffset) { _portalOffsetX=_aimX-(int)anchor.X; _portalOffsetY=_aimY-(int)anchor.Y; }
+            _portalRequireProbe=true;
+            AssistLog("portal_click="+portal.AcdId+" gap="+gap+" attempt="+_portalAttempts+" probe="+_portalNextProbe
+                +" x="+_aimX+" y="+_aimY+" roundUntil="+(_portalClickTick+PortalRoundTicks)
+                +" targetWorld="+_portalTargetWorld+" targetArea="+_portalTargetArea);
+        }
+
+        private void ObservePortalArrival(ISnoArea area)
+        {
+            if (_portalClickActor==0) return;
+            if (Stopwatch.GetTimestamp()>=_portalObserveUntil) { ClearPortalObservation(); return; }
+            if (!Hud.Game.IsInGame || Hud.Game.IsLoading) return;
+            var me=Hud.Game.Me;
+            if (me==null || !me.HasValidActor || !me.CoordinateKnown || me.WorldId==0) return;
+            uint currentArea=PortalAreaId(area);
+            bool worldChanged=me.WorldId!=_portalClickWorld;
+            bool areaChanged=currentArea!=0 && _portalOriginArea!=0 && currentArea!=_portalOriginArea;
+            if (!worldChanged && !areaChanged) return;
+            bool areaMatch=areaChanged && _portalTargetArea!=0 && currentArea==_portalTargetArea;
+            bool worldMatch=worldChanged && _portalTargetWorld!=0 && (me.WorldId==_portalTargetWorld || me.WorldSno==_portalTargetWorld);
+            bool destinationMatch=areaMatch || worldMatch;
+            if (destinationMatch || worldChanged)
+            {
+                AssistLog((destinationMatch?"portal_arrival=":"portal_transition=")+_portalClickActor
+                    +" world="+me.WorldId+" worldSno="+me.WorldSno+" area="+currentArea+" areaMatch="+areaMatch+" worldMatch="+worldMatch
+                    +" evidence="+(areaMatch?"area":worldMatch?"world":"unverified"));
+                ClearPortalObservation();
+            }
+        }
+
+        private bool WaitingForPortal(IPortal portal,int tick,IWorldCoordinate from)
+        {
+            if (_portalAttempts==0 || tick<_portalClickTick || tick>=_portalClickTick+PortalRoundTicks) return false;
+            float gap=from.XYDistanceTo(portal.FloorCoordinate);
+            if (gap+0.75f<_portalBestGap)
+            {
+                _portalBestGap=gap;
+                _portalProgressUntil=Math.Min(_portalClickTick+PortalRoundTicks,tick+(gap<=6f?18:30));
+                AssistLog("portal_progress="+portal.AcdId+" gap="+gap);
+            }
+            return tick<_portalProgressUntil;
+        }
+
+        private bool PortalProbeStep(IPortal portal,int tick)
+        {
+            if (_aimId!=portal.AcdId) { ClearProbe(); _aimId=portal.AcdId; }
+            if (_aimTick==tick || tick<_nextClick) return true;
+            if (!YieldCombat()) return true;
+            _openingSiphonPending=_openingSiphonHandoffPending=false;
+            bool sampled=PointerMatchesSample();
+            if (_aimTick!=0 && !sampled && tick-_aimTick<6) return true;
+            int x=(int)Hud.Window.CursorX, y=(int)Hud.Window.CursorY;
+            bool close=Hud.Game.Me.FloorCoordinate.XYDistanceTo(portal.FloorCoordinate)<=20f;
+            if (!_portalRequireProbe && sampled && (_aimTick==0 || AtAim() || close) && ExactHover(portal)
+                && IsInsideGameWindow(x,y) && !IsCursorOverClickDangerUi() && !PortalPointWasLastClick(portal,x,y))
+            {
+                _aimX=x; _aimY=y;
+                if (!IsKeyPhysicallyDown(ForceStandstillVirtualKey) && PressAssist(ActionKey.LeftSkill,1,tick+5,true))
+                {
+                    _portalDownActor=portal.AcdId; _portalDownAt=Stopwatch.GetTimestamp();
+                    _aimTick=tick; _nextClick=tick+16;
+                    RememberPortalClick(portal,tick);
+                }
+                else if (tick>=_portalWaitLogAt)
+                {
+                    _portalWaitLogAt=tick+12;
+                    AssistLog("portal_click_wait="+portal.AcdId+" leftHeld="+IsKeyPhysicallyDown(1)
+                        +" standstill="+IsKeyPhysicallyDown(ForceStandstillVirtualKey));
+                }
+                return true;
+            }
+            if (!_portalRequireProbe && _aimTick!=0 && !AtAim())
+            {
+                if (!sampled && tick-_aimTick<6) return true;
+                if (!_portalRestaged && AimAt(_aimX,_aimY,tick))
+                { _portalRestaged=true; _aimTick=tick; return true; }
+            }
+            while (_portalNextProbe<PortalLocalProbes+PortalModelProbes+ProbeX.Length)
+            {
+                int i=_portalNextProbe++;
+                if (!AimPortalProbe(portal,i,tick)) continue;
+                _portalRequireProbe=_portalRestaged=false; _aimTick=tick;
+                AssistLog("portal_probe="+portal.AcdId+" index="+i+" x="+_aimX+" y="+_aimY);
+                return true;
+            }
+            return false;
+        }
+
         private bool ProbeStep(IActor actor,int tick,bool breakable)
         {
             if (_aimId!=actor.AcdId) { ClearProbe(); _aimId=actor.AcdId; }
@@ -4451,8 +5512,7 @@ namespace Turbo.Plugins.s7o
             if (breakable && !StartAllowed(Stopwatch.GetTimestamp(),false)) return true;
             if (!YieldCombat()) return true;
             _openingSiphonPending=_openingSiphonHandoffPending=false;
-            if (ExactHover(actor) && (_aimTick!=0 ? AtAim() :
-                PointerMatchesSample()) && !IsCursorOverClickDangerUi())
+            if (ExactHover(actor) && (_aimTick==0 ? PointerMatchesSample() : AtAim()) && !IsCursorOverClickDangerUi())
             {
                 if (_travelActive && _aimTick==0)
                 {
@@ -4463,11 +5523,6 @@ namespace Turbo.Plugins.s7o
                 {
                     _nextClick=tick+(breakable?30:_travelActive?16:13);
                     _clickCount++;
-                    if (_travelActive && actor is IPortal)
-                    {
-                        _lastPortalOrigin=_assistWorld;
-                        _reverseUntil=WallClockTimestampAfterMilliseconds(Stopwatch.GetTimestamp(),6000);
-                    }
                     AssistLog((breakable?"break=":"interact=")+actor.AcdId+" probe="+_probeIndex);
                 }
                 return true;
@@ -4566,7 +5621,7 @@ namespace Turbo.Plugins.s7o
             return ProbeStep(best,tick,breakable);
         }
 
-        private uint _doorSkip, _lastPortalOrigin;
+        private uint _doorSkip, _lastPortalOrigin, _lastPortalOriginArea;
         private int _clickCount;
         private long _reverseUntil;
         [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -4583,49 +5638,84 @@ namespace Turbo.Plugins.s7o
         private void PortalStep(int tick,IWorldCoordinate from)
         {
             if (_travelStart==0) _travelStart=tick;
-            if (tick-_travelStart<6) return;
-            IPortal found=null;
-            float best=40;
+            if (tick-_travelStart<2) return;
             var me=Hud.Game.Me;
             var origin=from.ToScreenCoordinate();
-            if (origin==null) return;
+            IPortal committed=null, hovered=null, close=null, aimed=null;
+            bool closeAmbiguous=false, aimAmbiguous=false;
+            float best=65f;
+            int floor=RiftFloorNumber(me.SnoArea);
+            bool directionalReady=tick-_travelStart>=6;
+            float aimRadius=Math.Max(26,Math.Min(56,Hud.Window.Size.Width/48));
             foreach (var p in TravelPortals())
             {
                 if (!IsFloorLink(p,me) || p.TargetArea!=null && p.TargetArea.IsTown) continue;
-                int floor=RiftFloorNumber(me.SnoArea),next=RiftFloorNumber(p.TargetArea);
+                int next=RiftFloorNumber(p.TargetArea);
                 if (floor>0 && next>0 && next!=floor+1) continue;
-                if (Stopwatch.GetTimestamp()<_reverseUntil && _lastPortalOrigin!=0 && _lastPortalOrigin!=me.WorldId && p.TargetWorldId==_lastPortalOrigin) continue;
+                if (Stopwatch.GetTimestamp()<_reverseUntil && _lastPortalOrigin!=0 && _lastPortalOrigin!=me.WorldId &&
+                    (PortalAreaId(p.TargetArea)!=0?PortalAreaId(p.TargetArea)==_lastPortalOriginArea:p.TargetWorldId==_lastPortalOrigin)) continue;
                 var pt=p.FloorCoordinate;
                 float distance=pt.XYDistanceTo(from);
-                if (distance>best || Math.Abs(pt.Z-from.Z)>24 || !IsValidCircleTeleportWorldPoint(pt)) continue;
-                var screen=pt.ToScreenCoordinate();
-                if (distance>24 && p.AcdId!=_aimId && p.AcdId!=_retryPortal && !ExactHover(p) &&
-                    !ForwardTravel(screen.X-origin.X,screen.Y-origin.Y,Hud.Window.CursorX-origin.X,Hud.Window.CursorY-origin.Y,1,0.70f)) continue;
-                found=p; best=distance;
-                if (p.AcdId==_aimId || ExactHover(p)) break;
+                if (distance>65f || Math.Abs(pt.Z-from.Z)>24f) continue;
+                if (p.AcdId==_retryPortal) { committed=p; break; }
+                if (ExactHover(p) && PointerMatchesSample()) { hovered=p; continue; }
+                var screen=PortalAnchor(p);
+                if (screen==null) continue;
+                // A single nearby visible exit may take over even after the player overshoots it.
+                if (distance<=24f)
+                {
+                    closeAmbiguous|=close!=null && close.AcdId!=p.AcdId;
+                    close=p;
+                }
+                var selected=Hud.Game.SelectedActor;
+                if (!directionalReady || origin==null || Hud.Inventory.HoveredItem!=null || (selected!=null && selected.AcdId!=p.AcdId && Hud.Game.SelectedMonster2==null)) continue;
+                bool aligned=false;
+                for (int i=0;i<=PortalModelProbes && !aligned;i++)
+                {
+                    var point=i==0?screen:PortalModelPoint(p,i-1);
+                    if (!SafePortalPoint(point)) continue;
+                    float dx=point.X-Hud.Window.CursorX, dy=point.Y-Hud.Window.CursorY;
+                    aligned=dx*dx+dy*dy<=aimRadius*aimRadius ||
+                        ((i==0 || i==PortalModelProbes || Math.Abs(pt.Z-from.Z)>=1.5f && distance<=48f) &&
+                         ForwardTravel(point.X-origin.X,point.Y-origin.Y,Hud.Window.CursorX-origin.X,Hud.Window.CursorY-origin.Y,1,0.70f));
+                }
+                if (!aligned) continue;
+                if (aimed!=null && aimed.AcdId!=p.AcdId) aimAmbiguous=true;
+                if (distance<=best) { aimed=p; best=distance; }
+            }
+            var found=committed ?? hovered ?? (!closeAmbiguous?close:null) ?? (!aimAmbiguous?aimed:null);
+            if (_retryPortal!=0 && committed==null)
+            {
+                if (_portalMissingSince==0) _portalMissingSince=tick;
+                if (tick-_portalMissingSince<30 || tick<_portalProgressUntil) return;
+                ClearProbe(); ClearPortalClick(); _retryPortal=0; _portalPass=0;
             }
             if (found==null)
             {
-                if (_retryPortal!=0) { ClearProbe(); _retryPortal=0; _portalPass=0; }
+                if (!directionalReady) return;
                 if (_doors.Count==0 || BossAlive() || !DoorStep(tick,from,null)) ClearProbe();
                 return;
             }
-            if (_retryPortal!=found.AcdId) { _retryPortal=found.AcdId; _portalPass=0; }
-            if (_aimId==found.AcdId && tick>=_nextClick &&
-                (_clickCount>=2 || (_probeIndex>=ProbeX.Length && !ExactHover(found))))
+            _portalMissingSince=0;
+            if (_retryPortal!=found.AcdId)
             {
-                // Reacquire from a different angle even when already beside the portal.
-                ClearProbe();
-                _portalPass=(_portalPass+1)%3;
-                AssistLog("portal_retry="+_portalPass+" distance="+Math.Round(best,1));
-                if (Approach(from,found,tick,false)) return;
-                _aimId=found.AcdId;
-                _probeIndex=_portalPass*3;
-                var screen=found.FloorCoordinate.ToScreenCoordinate();
-                if (screen!=null && AimAt((int)screen.X,(int)(screen.Y+ProbeY[_probeIndex]*Hud.Window.Size.Height/1080f),tick))
-                { _aimTick=tick; return; }
+                ClearProbe(); ClearPortalClick(); _retryPortal=found.AcdId; _portalPass=0;
+                AssistLog("portal_acquire="+found.AcdId+" source="+(found==hovered?"hover":found==close?"proximity":"direction")
+                    +" gap="+from.XYDistanceTo(found.FloorCoordinate));
             }
-            ProbeStep(found,tick,false);
+            if (tick<_portalRetryAt || WaitingForPortal(found,tick,from)) return;
+            bool exhausted=_portalAttempts>=PortalRoundClicks || (_portalAttempts!=0 && tick>=_portalClickTick+PortalRoundTicks);
+            if (!exhausted && PortalProbeStep(found,tick)) return;
+            float gap=from.XYDistanceTo(found.FloorCoordinate);
+            AssistLog("portal_retry="+found.AcdId+" gap="+gap+" attempts="+_portalAttempts+" probes="+_portalNextProbe);
+            bool hadOffset=_portalHasOffset;
+            int nextProbe=_portalNextProbe;
+            ClearProbe(); ClearPortalClick();
+            _portalPass=(_portalPass+1)%3; _portalRetryAt=tick+18;
+            _portalHasOffset=hadOffset; _portalRequireProbe=true;
+            _portalNextProbe=nextProbe<PortalLocalProbes+PortalModelProbes+ProbeX.Length?nextProbe:0;
+            // A close failed interaction needs another model point, not a walk away from the entrance.
+            if (gap>6f) Approach(from,found,tick,false);
         }
 
 
@@ -4806,7 +5896,9 @@ namespace Turbo.Plugins.s7o
             {
                 _hopGoal=null;
                 _nextRush=_nextPlan=tick+6;
-                if (_circleTeleportDestination!=null)
+                if (_circleTeleportSameCircleRecast)
+                    _nextSacrifice=Math.Max(_nextSacrifice,tick+18);
+                else if (_circleTeleportDestination!=null)
                 {
                     _failedRush=_circleTeleportDestination;
                     _failedUntil=tick+18;
@@ -4839,7 +5931,11 @@ namespace Turbo.Plugins.s7o
             {
                 // Reproject the world destination while ownership settles; do not cast
                 // outside the preserved combat target's range.
-                if ((_spaceActive && (!SafeLanding(_circleTeleportDestination) || tick > _circleTeleportAimReadyTick + 9))
+                if ((_spaceActive && (!SafeLanding(_circleTeleportDestination) ||
+                    (_arcaneRecovery && ArcaneClearance(_circleTeleportDestination)<25f &&
+                     ArcaneClearance(_circleTeleportDestination)<=ArcaneClearance(Hud.Game.Me.FloorCoordinate) &&
+                     SafeLanding(Hud.Game.Me.FloorCoordinate,true) && !_coldRisk && tick>=_damageUntil) ||
+                    tick > _circleTeleportAimReadyTick + 9))
                     || !MoveCircleTeleportCursor(tick))
                 {
                     CancelRushAim(tick,"aim");
@@ -4862,7 +5958,7 @@ namespace Turbo.Plugins.s7o
                 // not abort here on a transient skill-state sample after the cursor is ready.
                 if (!BeginCircleTeleportBloodRushPress(tick, false))
                 {
-                    CancelRushAim(tick,"press");
+                    if (_circleTeleportStage != CircleTeleportStage.Idle) CancelRushAim(tick,"press");
                     return true;
                 }
 
@@ -4888,7 +5984,7 @@ namespace Turbo.Plugins.s7o
                 // A confirmed in-place arrival need not hold the circle through the
                 // remaining Transform animation. Keep unconfirmed/travelling casts
                 // on the original path; return before another circle cursor move.
-                if (_circleTeleportSameCircleRecast && _circleTeleportCastAccepted
+                if (!_spaceActive && _circleTeleportSameCircleRecast && _circleTeleportCastAccepted
                     && !_circleTeleportBloodRushKeyOwned
                     && tick >= _circleTeleportCastTick + CircleTeleportPostCastMinTicks
                     && Hud.Game.Me.AnimationState == AcdAnimationState.Transform
@@ -4915,7 +6011,7 @@ namespace Turbo.Plugins.s7o
                 // In-place casts require native acceptance too. Never count a timer as
                 // success or snap back while a transform is still moving the player.
                 // The normal timeout can expire while the server still reports the takeoff point.
-                if (_spaceActive && transforming && !_circleTeleportSameCircleRecast && tick<_circleTeleportTimeoutTick+24)
+                if (_spaceActive && transforming && tick<_circleTeleportTimeoutTick+24)
                     return true;
                 if ((!accepted || transforming || !minimumGuardDone) && tick < _circleTeleportTimeoutTick)
                     return true;
@@ -4943,10 +6039,21 @@ namespace Turbo.Plugins.s7o
             IPlayerSkill bloodRush = ResolveBloodRushSkill();
             if (bloodRush == null)
                 return false;
-            // Space uses same-point recasts only for Blood is Power. Do not
-            // retry a sacrifice or consume the reserved escape charge.
-            if (_spaceActive && _circleTeleportSameCircleRecast &&
-                (retry || bloodRush.Charges<2 || IsBuffActive(266258u))) return false;
+            // Recheck native charge, cooldown, proc and damage availability at key-down.
+            if (_spaceActive && _circleTeleportSameCircleRecast)
+            {
+                if (retry) return false;
+                if (!SacrificeReady(tick,bloodRush,true) || _coldRisk ||
+                    !SafeLanding(Hud.Game.Me.FloorCoordinate) ||
+                    Hud.Game.Me.FloorCoordinate.XYDistanceTo(_circleTeleportDestination)>1f)
+                {
+                    // A deliberate cancellation is not a failed landing.
+                    _nextRush=_nextPlan=tick;
+                    ClearCircleTeleportState();
+                    AssistLog("bip=cancel_not_ready");
+                    return false;
+                }
+            }
             _circleTeleportStartCharges = bloodRush.Charges;
             _circleTeleportStartCooldownTick = bloodRush.CooldownStartTick;
             _circleTeleportStartWasTransform = Hud.Game.Me.AnimationState == AcdAnimationState.Transform;
@@ -4975,7 +6082,9 @@ namespace Turbo.Plugins.s7o
 
             _circleTeleportCastTick = tick;
             _circleTeleportKeyUpTick = tick + CircleTeleportCastHoldTicks;
-            _circleTeleportTimeoutTick = tick + CircleTeleportPostCastTimeoutTicks;
+            _circleTeleportTimeoutTick = tick + (_spaceActive && _circleTeleportSameCircleRecast
+                ? Math.Max(30, Math.Min(42, (int)Math.Ceiling((Math.Max(0.0, Hud.Game.CurrentLatency) + 250.0) * 0.06)))
+                : CircleTeleportPostCastTimeoutTicks);
             _circleTeleportStage = CircleTeleportStage.Casting;
             return true;
         }
@@ -5105,9 +6214,14 @@ namespace Turbo.Plugins.s7o
                 if (_hopGoal!=null && (!_circleTeleportLastAccepted || miss>9)) { _hopGoal=null; _nextPlan=tick; }
                 if (!_circleTeleportLastAccepted || miss>9)
                 {
-                    if (!_circleTeleportSameCircleRecast && !HasCircleTeleportMovement()) MovementBlocked(tick);
-                    _failedRush=_circleTeleportDestination;
-                    _failedUntil=tick+30;
+                    if (_circleTeleportSameCircleRecast)
+                        _nextSacrifice=Math.Max(_nextSacrifice,tick+18);
+                    else
+                    {
+                        if (!HasCircleTeleportMovement()) MovementBlocked(tick);
+                        _failedRush=_circleTeleportDestination;
+                        _failedUntil=tick+30;
+                    }
                 }
                 AssistLog("accepted="+_circleTeleportLastAccepted+" missYards="+miss.ToString("0.0"));
             }
@@ -5119,7 +6233,9 @@ namespace Turbo.Plugins.s7o
             {
                 if (AutoSiphonEnabled && _circleTeleportCastTick > 0)
                 {
-                    _landingUntil = tick + 18;
+                    bool downtimeRecast=_spaceActive && _circleTeleportSameCircleRecast &&
+                        !IsBuffActive(_snoLandOfTheDead) && !CorpsesAvailable(tick);
+                    _landingUntil = downtimeRecast ? 0 : tick + 18;
                     _rushInFlight = me.AnimationState == AcdAnimationState.Transform;
                 }
                 var position = me.FloorCoordinate;
@@ -5129,6 +6245,11 @@ namespace Turbo.Plugins.s7o
                     _lastMeY = position.Y;
                     _haveLastMePos = true;
                 }
+            }
+            if (_spaceActive && _circleTeleportSameCircleRecast && _circleTeleportLastAccepted)
+            {
+                _sacrificeChargeBefore=_circleTeleportStartCharges;
+                _sacrificeObserveUntil=tick+18;
             }
             int pendingRequest = _circleTeleportRequestUntilTick;
             ClearCircleTeleportState();
@@ -5314,7 +6435,7 @@ namespace Turbo.Plugins.s7o
 
             float pointX = targetX + dx;
             float pointY = targetY + dy;
-            if (!IsAutoSnapHoverPoint(pointX, pointY) || !SafeMouseMove(pointX, pointY, tick))
+            if (!IsAutoSnapHoverPoint(pointX, pointY) || !SafeMouseMove(pointX, pointY, tick, _circleReengageAcdId))
                 return false;
 
             uint acd = _circleReengageAcdId;
@@ -6000,6 +7121,8 @@ namespace Turbo.Plugins.s7o
                 return;
             }
 
+            _selectedJuggerId = IsJuggernautPack(monster) ? acd : 0;
+            _selectedJuggerWorld = monster.WorldId;
             _manualJuggerLockAcdId = acd;
             _manualTargetUntilTick = tick + ManualTargetLingerTicks;
             _lockedTargetAcdId = acd;
@@ -6028,7 +7151,32 @@ namespace Turbo.Plugins.s7o
             _lockedTargetKeepUntilTick = Math.Max(_lockedTargetKeepUntilTick, _manualTargetUntilTick);
         }
 
+        // Keep the CTRL choice separate from active aim so normal fallback stays available.
+        private void UpdateJuggerRange(int tick)
+        {
+            IMonster m = FindAliveMonsterByAcdId(_selectedJuggerId);
+            if (m == null || !m.IsAlive || m.WorldId != _selectedJuggerWorld ||
+                Hud.Game.Me.WorldId != _selectedJuggerWorld)
+            {
+                if (_manualJuggerLockAcdId != 0) ArmDeadTargetHandoff(tick);
+                ClearManualJuggerLock();
+                return;
+            }
+            if (!IsWithinPestilenceTargetRange(m) || !IsAliveForScan(m) || IsInvulnerable(m))
+            {
+                if (_manualJuggerLockAcdId != 0) ReleaseManualAim();
+            }
+            else if (_manualJuggerLockAcdId == 0 && IsLeader(m) && !IsIllusionOrClone(m))
+                SetManualEliteLock(m, tick);
+        }
+
         private void ClearManualJuggerLock()
+        {
+            _selectedJuggerId = _selectedJuggerWorld = 0;
+            if (_manualJuggerLockAcdId != 0) ReleaseManualAim();
+        }
+
+        private void ReleaseManualAim()
         {
             uint acd = _manualJuggerLockAcdId;
             if (_lockedTargetAcdId == acd)
@@ -7157,6 +8305,7 @@ namespace Turbo.Plugins.s7o
 
         private void ArmPostTeleportReacquireTarget(uint acd, int tick)
         {
+            _lanceAimAcd = 0;
             _teleportDetectedTick = tick;
             if (acd == 0)
             {
@@ -7192,7 +8341,11 @@ namespace Turbo.Plugins.s7o
             if (acd != 0) return acd;
             acd = FirstAliveTargetAcd(_stableLockAcdId);
             if (acd != 0) return acd;
-            return FirstAliveTargetAcd(_cachedHoverAcdId);
+            acd = FirstAliveTargetAcd(_cachedHoverAcdId);
+            if (acd != 0) return acd;
+            acd = FirstAliveTargetAcd(_snapPhaseAcdId);
+            if (acd != 0) return acd;
+            return FirstAliveTargetAcd(_engagementFocusAcdId);
         }
 
         private uint FirstAliveTargetAcd(uint acd)
@@ -7262,11 +8415,16 @@ namespace Turbo.Plugins.s7o
                 }
             }
 
-            if (!IsAutoSnapHoverPoint(pointX, pointY))
-                return false;
+            if (_spaceActive && (!IsAutoSnapHoverPoint(pointX,pointY) ||
+                IsInsideSiphonClickDangerUi((int)Math.Round(pointX),(int)Math.Round(pointY))))
+            {
+                pointX=x; pointY=y;
+            }
+            if (!IsAutoSnapHoverPoint(pointX,pointY) || (_spaceActive &&
+                IsInsideSiphonClickDangerUi((int)Math.Round(pointX),(int)Math.Round(pointY)))) return false;
 
-            if (!IsCursorAtPoint(pointX, pointY, CursorNoOpTolerancePxSq)
-                && !SafeMouseMove(pointX, pointY, tick))
+            if ((_spaceActive || !IsCursorAtPoint(pointX, pointY, CursorNoOpTolerancePxSq))
+                && !SafeMouseMove(pointX, pointY, tick, acd))
                 return false;
 
             _postTeleportReacquireMoveTick = tick;
@@ -7562,21 +8720,23 @@ namespace Turbo.Plugins.s7o
             catch { return false; }
         }
 
-        private bool IsAliveTarget(IMonster monster)
+        private bool IsAliveTarget(IMonster monster, bool requireOnScreen=true)
         {
             if (monster == null)
                 return false;
 
             try
             {
-                if (!monster.IsAlive || !monster.IsOnScreen)
+                if (!monster.IsAlive || (requireOnScreen && !SafeIsOnScreen(monster)))
                     return false;
 
                 bool morluRecovery = IsMorluRecoveryState(monster);
                 if (monster.Illusion || monster.Invulnerable || monster.Untargetable || monster.Hidden || monster.Stealthed)
                     return false;
 
-                if (!morluRecovery && (monster.Invisible || !monster.Attackable))
+                // Attackable includes the native IsOnScreen flag. Offscreen awareness
+                // is not a hover lock; actual input still needs a safe aim or native selection.
+                if (!morluRecovery && (monster.Invisible || (!monster.Attackable && monster.IsOnScreen)))
                     return false;
 
                 return true;
@@ -8041,7 +9201,16 @@ namespace Turbo.Plugins.s7o
 
         private bool SafeIsOnScreen(IMonster monster)
         {
-            try { return monster != null && monster.IsOnScreen; }
+            try
+            {
+                if (monster==null) return false;
+                if (monster.IsOnScreen) return true;
+                if (!_spaceActive || monster.WorldId!=_assistWorld ||
+                    !(IsLeader(monster) || monster.Rarity==ActorRarity.Boss) || !ValidTravelPoint(monster.FloorCoordinate)) return false;
+                var point=monster.FloorCoordinate.ToScreenCoordinate(true,true);
+                return point!=null && IsAutoSnapHoverPoint(point.X,point.Y) &&
+                    !IsInsideSiphonClickDangerUi((int)Math.Round(point.X),(int)Math.Round(point.Y));
+            }
             catch { return false; }
         }
 
@@ -8431,7 +9600,7 @@ namespace Turbo.Plugins.s7o
 
                 float px = x + dx;
                 float py = y + dy;
-                if (IsAutoSnapHoverPoint(px, py) && SafeMouseMove(px, py, tick))
+                if (IsAutoSnapHoverPoint(px, py) && SafeMouseMove(px, py, tick, acd))
                 {
                     _lastMouseMoveTick = tick;
                     return true;
@@ -8442,7 +9611,7 @@ namespace Turbo.Plugins.s7o
             {
                 float px = x + _stableLockDx;
                 float py = y + _stableLockDy;
-                if (IsAutoSnapHoverPoint(px, py) && SafeMouseMove(px, py, tick))
+                if (IsAutoSnapHoverPoint(px, py) && SafeMouseMove(px, py, tick, acd))
                 {
                     _lastMouseMoveTick = tick;
                     return true;
@@ -8576,6 +9745,24 @@ namespace Turbo.Plugins.s7o
 
             IMonster selected = null;
             try { selected = Hud.Game.SelectedMonster2; } catch { }
+            if (_spaceActive && _postTeleportReacquireAcdId!=0 &&
+                _postTeleportReacquireMoveTick==0 && tick<=_postTeleportReacquireUntilTick &&
+                IsAliveTarget(monster) && (eliteLike || !ReadyLeader(tick)))
+            {
+                if (_lastPluginCursorMoveTick>=tick || (_lastMouseMoveTick>0 &&
+                    tick-_lastMouseMoveTick<MinTicksBetweenMouseMoves)) return;
+                if (_postTeleportReacquireAcdId!=acd)
+                {
+                    // Keep the original expiry when changing to the live combat target.
+                    int until=_postTeleportReacquireUntilTick;
+                    ArmPostTeleportReacquireTarget(acd,tick);
+                    _postTeleportReacquireUntilTick=until;
+                }
+                float rx,ry;
+                if (TryGetMonsterScreen(monster,out rx,out ry))
+                    TryMovePostTeleportReacquire(monster,rx,ry,acd,tick);
+                return;
+            }
             bool postTeleportSelectionStale = IsPostTeleportSelectionStale(acd, tick);
             IMonster selectionForHover = postTeleportSelectionStale ? null : selected;
             bool selectedTargetSame = IsSameAcd(selectionForHover, acd);
@@ -8675,7 +9862,7 @@ namespace Turbo.Plugins.s7o
 
             if (!eliteLike)
             {
-                if (SafeMouseMove(x, y, tick))
+                if (SafeMouseMove(x, y, tick, acd))
                 {
                     _lastMouseMoveTick = tick;
                     _snapPhase = 0;
@@ -8702,7 +9889,7 @@ namespace Turbo.Plugins.s7o
 
             if (canTrustLastPoint && _stableLockAcdId == acd && tick < _stableLockUntilTick)
             {
-                if (SafeMouseMove(x + _stableLockDx, y + _stableLockDy, tick))
+                if (SafeMouseMove(x + _stableLockDx, y + _stableLockDy, tick, acd))
                 {
                     _lastMouseMoveTick = tick;
                 }
@@ -8712,7 +9899,7 @@ namespace Turbo.Plugins.s7o
             bool softWindow = pulseOrAssist || reacquireQuick;
             if (canTrustLastPoint && _softLockAcdId == acd && tick < _softLockUntilTick && softWindow)
             {
-                if (SafeMouseMove(x + _softLockDx, y + _softLockDy, tick))
+                if (SafeMouseMove(x + _softLockDx, y + _softLockDy, tick, acd))
                 {
                     _lastMouseMoveTick = tick;
                 }
@@ -8733,7 +9920,7 @@ namespace Turbo.Plugins.s7o
                 if (leaderLike)
                     return;
 
-                if (SafeMouseMove(x, y, tick))
+                if (SafeMouseMove(x, y, tick, acd))
                 {
                     _lastMouseMoveTick = tick;
                 }
@@ -8769,7 +9956,7 @@ namespace Turbo.Plugins.s7o
 
                 int bin = _rankedProbeBin[idx];
                 int zone = _rankedProbeZone[idx];
-                if (SafeMouseMove(px, py, tick))
+                if (SafeMouseMove(px, py, tick, acd))
                 {
                     _lastHoverDx = dx;
                     _lastHoverDy = dy;
@@ -9368,7 +10555,9 @@ namespace Turbo.Plugins.s7o
 
             try
             {
-                var sc = monster.ScreenCoordinate;
+                bool raw=_spaceActive && !monster.IsOnScreen && (IsLeader(monster) || monster.Rarity==ActorRarity.Boss);
+                var sc=raw ? monster.FloorCoordinate.ToScreenCoordinate(true,true) : monster.ScreenCoordinate;
+                if (raw && (sc==null || !IsAutoSnapHoverPoint(sc.X,sc.Y))) return false;
                 if (sc != null)
                 {
                     x = sc.X;
@@ -9695,7 +10884,7 @@ namespace Turbo.Plugins.s7o
                 return true;
             _verifiedHoverLastTryTick = tick;
             _verifiedHoverRetryCount++;
-            if (!SafeMouseMove(pointX, pointY, tick))
+            if (!SafeMouseMove(pointX, pointY, tick, acd))
                 return false;
             _lastMouseMoveTick = tick;
             return true;
@@ -9736,7 +10925,7 @@ namespace Turbo.Plugins.s7o
             _verifiedHoverRetryCount = 0;
             // A confirmed hit outranks small projection changes. Follow meaningful movement only.
             if (!IsCursorAtPoint(pointX, pointY, 36f)
-                && SafeMouseMove(pointX, pointY, tick))
+                && SafeMouseMove(pointX, pointY, tick, acd))
             {
                 _lastTrackedHoverTick = tick;
                 _lastMouseMoveTick = tick;
@@ -9884,7 +11073,7 @@ namespace Turbo.Plugins.s7o
             catch { return false; }
         }
 
-        private bool SafeMouseMove(float x, float y, int tick)
+        private bool SafeMouseMove(float x, float y, int tick, uint acd)
         {
             try
             {
@@ -9910,16 +11099,25 @@ namespace Turbo.Plugins.s7o
 
                 int targetX = (int)Math.Round((double)x);
                 int targetY = (int)Math.Round((double)y);
-                if (IsCursorAtPoint(targetX, targetY, CursorNoOpTolerancePxSq))
-                    return true;
-
-                BeginCursorOwnershipIfNeeded(tick);
-                if (!SetCursorPosClient(targetX, targetY))
-                    return false;
-                _lastPluginCursorX = targetX;
-                _lastPluginCursorY = targetY;
-                _lastPluginCursorMoveTick = tick;
-                _cursorWasMovedByPlugin = true;
+                if (_spaceActive && _castingLance && IsInsideSiphonClickDangerUi(targetX, targetY)) return false;
+                if (!IsCursorAtPoint(targetX, targetY, CursorNoOpTolerancePxSq))
+                {
+                    BeginCursorOwnershipIfNeeded(tick);
+                    if (!SetCursorPosClient(targetX, targetY))
+                        return false;
+                    _lastPluginCursorX = targetX;
+                    _lastPluginCursorY = targetY;
+                    _lastPluginCursorMoveTick = tick;
+                    _cursorWasMovedByPlugin = true;
+                }
+                // Aim permission is not native hover confirmation for Siphon.
+                if (_spaceActive)
+                {
+                    _lanceAimAcd = acd;
+                    _lanceAimTick = tick;
+                    _lanceAimX = targetX;
+                    _lanceAimY = targetY;
+                }
                 return true;
             }
             catch { return false; }
@@ -10036,6 +11234,7 @@ namespace Turbo.Plugins.s7o
 
         private void ReleaseCursorOwnershipWithoutRestore()
         {
+            _lanceAimAcd = 0;
             _cursorOwned = false;
             _cursorWasMovedByPlugin = false;
             _haveSavedCursor = false;
@@ -10047,6 +11246,7 @@ namespace Turbo.Plugins.s7o
 
         private bool SetCursorPosClient(int x, int y)
         {
+            _lanceAimAcd = 0;
             try
             {
                 long screenX = (long)x + Hud.Window.Offset.X;
@@ -10610,7 +11810,7 @@ namespace Turbo.Plugins.s7o
 
             TrackCursorRestoreTargetSegment(target, tick);
 
-            if (!SafeMouseMove(px, py, tick))
+            if (!SafeMouseMove(px, py, tick, GetMonsterAcdId(target)))
                 return false;
 
             _lastMouseMoveTick = tick;
@@ -10690,7 +11890,7 @@ namespace Turbo.Plugins.s7o
             }
             catch { }
 
-            if (!IsAliveTarget(best) || !SafeMouseMove(bestX, bestY, tick))
+            if (!IsAliveTarget(best) || !SafeMouseMove(bestX, bestY, tick, GetMonsterAcdId(best)))
                 return false;
 
             _lastSiphonTargetAcdId = GetMonsterAcdId(best);
@@ -10862,6 +12062,9 @@ namespace Turbo.Plugins.s7o
                 RecordSiphonStart(wallNow,early);
                 _pulseStartedWallTimestamp = wallNow;
                 _channelTarget = channelTarget;
+                if (_spaceActive && channelTarget!=0 && MovementLeader(_spaceLeader) &&
+                    _spaceLeader.AcdId==channelTarget && (_engagedEliteAcd==0 || _engagedEliteAcd==channelTarget ||
+                    channelTarget==_remoteSiphonTargetAcdId)) RememberEngagedElite(_spaceLeader,tick);
                 _pulseAnchor = pulseRate == SiphonPulseRate.RefreshOneShot ? GetMonsterAcdId(Hud.Game.SelectedMonster2) : channelTarget;
                 if (channelTarget != 0)
                 {
@@ -11055,7 +12258,7 @@ namespace Turbo.Plugins.s7o
             _pulseDownUntilTick = 0;
             _channelTarget = 0;
             _weaving = false;
-            _weaveLanceStart = 0;
+            if (!_spaceActive || !_castingLance) _weaveLanceStart = 0;
             _channelLastGain = 0;
             _channelPriorityTick = 0;
             _channelSeconds = 0;
@@ -11075,6 +12278,8 @@ namespace Turbo.Plugins.s7o
 
         private void ResetRuntime(bool releaseInput)
         {
+            _rushRefreshUntil = 0;
+            _rushRefreshTurn = false;
             ResetAssist();
             _failedAnchor = 0;
             _failedAnchorUntil = 0;
