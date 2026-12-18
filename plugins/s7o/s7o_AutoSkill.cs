@@ -464,6 +464,17 @@ namespace Turbo.Plugins.s7o
                         return;
                 }
                 else if (StringEquals(standardBlockedReason, "player busy")
+                        && Hud.Game.Me.AnimationState == AcdAnimationState.Transform
+                        && Hud.Game.Me.Animation.ToString().IndexOf("bloodrush", StringComparison.OrdinalIgnoreCase)>=0
+                        && !IsHardBusyOrTeleportMovementForLotdDevour()
+                        && !IsOwnBuffActive(Hud.Sno.SnoPowers.Generic_ActorGhostedBuff.Sno))
+                    {
+                        _nextConditionalProfileCheckTick=now+Math.Max(25,ConditionalProfileRecheckMs);
+                        if (IsOwnBuffActive(Hud.Sno.SnoPowers.Necromancer_LandOfTheDead.Sno) &&
+                            TryRunConditionalAutoCastProfiles(now,true)) return;
+                        if (TryRunConditionalAutoCastProfiles(now,false,true)) return;
+                    }
+                    else if (StringEquals(standardBlockedReason, "player busy")
                     && IsOwnBuffActive(Hud.Sno.SnoPowers.Necromancer_LandOfTheDead.Sno)
                     && !IsHardBusyOrTeleportMovementForLotdDevour())
                 {
@@ -1385,7 +1396,7 @@ namespace Turbo.Plugins.s7o
             BuildWizardConditionalProfiles();
         }
 
-        private bool TryRunConditionalAutoCastProfiles(int now, bool lotdDevourOnly = false)
+        private bool TryRunConditionalAutoCastProfiles(int now, bool lotdDevourOnly = false, bool rushOnly = false)
         {
             for (int i = 0; i < _conditionalProfiles.Count; i++)
             {
@@ -1393,6 +1404,7 @@ namespace Turbo.Plugins.s7o
                 if (profile == null || !profile.Enabled || profile.Sno == 0)
                     continue;
 
+                if (rushOnly && !IsCommandSkeletonsProfile(profile)) continue;
                 if (lotdDevourOnly && !StringEquals(profile.Code, DevourProfileCode))
                     continue;
 
@@ -1425,6 +1437,7 @@ namespace Turbo.Plugins.s7o
 
                 try
                 {
+                    if (rushOnly && !ZodiacCommandWindow(slot.Skill)) continue;
                     shouldCast = profile.ShouldCast != null && profile.ShouldCast(ctx);
                 }
                 catch (Exception ex)
@@ -1476,7 +1489,9 @@ namespace Turbo.Plugins.s7o
                         LogDebugCastSkipThrottled("conditional",slot.Skill,profile.Code+": input-owner-or-prerequisite-or-aim",now);
                         continue;
                     }
-                    if (ExecuteImportedAction(slot.ActionKey, profile.UseStandstill && UseForceStandstillForCasts))
+                    bool zodiacKey = IsCommandSkeletonsProfile(profile) && slot.ActionKey!=ActionKey.LeftSkill &&
+                        slot.ActionKey!=ActionKey.RightSkill && ZodiacCommandWindow(slot.Skill);
+                    if (ExecuteImportedAction(slot.ActionKey, !zodiacKey && profile.UseStandstill && UseForceStandstillForCasts))
                     {
                         MarkSkillCast(slot.Skill, now, slot.ActionKey);
                         _lastConditionalProfileCastTickByCode[profile.Code] = now;
@@ -2561,6 +2576,25 @@ namespace Turbo.Plugins.s7o
                 return max;
             }
             catch { return 0; }
+        }
+
+        private bool ZodiacCommandWindow(IPlayerSkill skill)
+        {
+            if (skill.Rune == 3 || !IsOwnBuffActive(402459u) || skill.GetResourceRequirement() > 35) return false;
+            var lotd = Hud.Game.Me.Powers.GetUsedSkill(Hud.Sno.SnoPowers.Necromancer_LandOfTheDead);
+            return lotd != null && (lotd.IsOnCooldown || IsOwnBuffActive(lotd.SnoPower.Sno));
+        }
+
+        private bool ZodiacCommandTarget(IPlayerSkill skill)
+        {
+            if (GetSelectedCommandSkeletonsTarget() != null) return true;
+            // Keyboard only when running past enemies. Never move the cursor or send a ground click.
+            if (skill.Key == ActionKey.LeftSkill || skill.Key == ActionKey.RightSkill ||
+                Hud.Game.SelectedActor != null || Hud.Inventory.HoveredItem != null) return false;
+            foreach (var m in S7oMacroQueries.Monsters(Hud))
+                if (IsValidCommandSkeletonsTarget(m) && m.IsOnScreen && m.FloorCoordinate != null &&
+                    Hud.Game.Me.FloorCoordinate.XYDistanceTo(m.FloorCoordinate) <= 50) return true;
+            return false;
         }
 
         private bool ShouldCastCommandSkeletons(ConditionalCastContext ctx)
@@ -3940,6 +3974,14 @@ namespace Turbo.Plugins.s7o
                 else if(binding.Policy.SupportedPhases.Contains(S7oCastPhase.AutoCast))ctx.Phase=S7oCastPhase.AutoCast;
                 else if(binding.Policy.SupportedPhases.Contains(S7oCastPhase.Collect))ctx.Phase=S7oCastPhase.Collect;
                 else return false;
+            }
+            if (binding.Code==CommandSkeletonsProfileCode && ZodiacCommandWindow(skill))
+            {
+                if (Hud.Game.IsInTown || skill.IsOnCooldown || _autoCastPulse.Active ||
+                    (_lastCommandSkeletonsRequestTick!=0 && (uint)(now-_lastCommandSkeletonsRequestTick)<100u)
+                    || !ZodiacCommandTarget(skill)) return false;
+                _importedEvaluating=binding;
+                return true;
             }
             if(binding.Policy.Evaluate(ctx)){_importedEvaluating=binding;return true;}
             return false;
