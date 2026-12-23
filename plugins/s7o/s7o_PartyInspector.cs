@@ -638,6 +638,36 @@ namespace Turbo.Plugins.s7o
         // Movable party CoE overlays
         // -----------------------------------------------------------------------
 
+        // Shared F2 ownership is decided once on key-down. Never steal a drag in progress.
+        public bool CoeOwnsPointer()
+        {
+            if (!Enabled || !ShowMovableCoELayers) return false;
+            MovableCoeLayer layer;
+            IPlayer player;
+            return _movableCoeStartedOnLayer || _movableCoeStartedOnExistingSource ||
+                TryGetMovableCoELayerUnderCursor(out layer) ||
+                (TryGetMovableCoESourcePlayer(out player) && PlayerHasActiveCoE(player));
+        }
+        
+        public float StackBelowCoe(float x,float y,float halfWidth,float height,float screenHeight)
+        {
+            if (!Enabled || !ShowMovableCoELayers) return y;
+            float above=y,below=y;
+            for(int i=0;i<_movableCoeLayers.Count;i++)
+            {
+                bool changed=false;
+                foreach(var layer in _movableCoeLayers.Values)
+                {
+                    var r=layer.Rectangle;
+                    if(r.Width<=0 || r.Height<=0 || x+halfWidth<r.X || x-halfWidth>r.X+r.Width) continue;
+                    if(below<r.Y+r.Height+5 && below+height>r.Y-5) { below=r.Y+r.Height+5; changed=true; }
+                    if(above<r.Y+r.Height+5 && above+height>r.Y-5) { above=r.Y-height-5; changed=true; }
+                }
+                if(!changed) break;
+            }
+            return below+height<=screenHeight?below:Math.Max(0f,above);
+        }
+        
         private void BeginMovableCoEGesture()
         {
             if (_movableCoeHeld || Hud == null || Hud.Window == null)
