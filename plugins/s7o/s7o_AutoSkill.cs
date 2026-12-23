@@ -113,6 +113,8 @@ namespace Turbo.Plugins.s7o
         private readonly Dictionary<string, RandomNode> _randomNodes = new Dictionary<string, RandomNode>();
         private readonly Dictionary<string, int> _nextSkipLogTickByKey = new Dictionary<string, int>();
         private int _lastCommandSkeletonsRequestTick;
+        private readonly S7oAutoSkillCastPulse _commandPulse = new S7oAutoSkillCastPulse();
+        private const string LotdMacro = "Necro_LandOfTheDead_EliteOrDensity";
         private bool _commandSkeletonsBloodsongLotdCast;
         private bool _commandSkeletonsHasAimTarget;
         private int _commandSkeletonsAimX;
@@ -1398,9 +1400,14 @@ namespace Turbo.Plugins.s7o
 
         private bool TryRunConditionalAutoCastProfiles(int now, bool lotdDevourOnly = false, bool rushOnly = false)
         {
-            for (int i = 0; i < _conditionalProfiles.Count; i++)
+            // Offer the first normal cast opportunity to LotD under Channeling.
+            var first = !rushOnly && !lotdDevourOnly && Hud.Game.Me.HeroClassDefinition.HeroClass == HeroClass.Necromancer
+                && IsOwnBuffActive(Hud.Sno.SnoPowers.Generic_PagesBuffInfiniteCasting.Sno)
+                ? _conditionalProfiles.FirstOrDefault(p => p.Enabled && p.Code == LotdMacro) : null;
+            for (int i = first == null ? 0 : -1; i < _conditionalProfiles.Count; i++)
             {
-                var profile = _conditionalProfiles[i];
+                var profile = i < 0 ? first : _conditionalProfiles[i];
+                if (i >= 0 && profile == first) continue;
                 if (profile == null || !profile.Enabled || profile.Sno == 0)
                     continue;
 
@@ -1462,7 +1469,9 @@ namespace Turbo.Plugins.s7o
                 bool commandSkeletonsCursorMoved = false;
                 try
                 {
-                    if (IsCommandSkeletonsProfile(profile) && CommandSkeletonsMoveCursorToTarget)
+                    bool commandKey = IsCommandSkeletonsProfile(profile) && slot.ActionKey != ActionKey.LeftSkill &&
+                        slot.ActionKey != ActionKey.RightSkill && ZodiacCommandWindow(slot.Skill);
+                    if (!commandKey && IsCommandSkeletonsProfile(profile) && CommandSkeletonsMoveCursorToTarget)
                         commandSkeletonsCursorMoved = TryMoveCursorToCommandSkeletonsTarget();
 
                     string reason;
@@ -1484,22 +1493,23 @@ namespace Turbo.Plugins.s7o
                         continue;
                     }
 
-                    if (!ApplyImportedRequests(slot.Skill))
+                    if (!commandKey && !ApplyImportedRequests(slot.Skill))
                     {
                         LogDebugCastSkipThrottled("conditional",slot.Skill,profile.Code+": input-owner-or-prerequisite-or-aim",now);
                         continue;
                     }
-                    bool zodiacKey = IsCommandSkeletonsProfile(profile) && slot.ActionKey!=ActionKey.LeftSkill &&
-                        slot.ActionKey!=ActionKey.RightSkill && ZodiacCommandWindow(slot.Skill);
-                    if (ExecuteImportedAction(slot.ActionKey, !zodiacKey && profile.UseStandstill && UseForceStandstillForCasts))
+                    if (commandKey ? StartCommandPulse(slot.ActionKey, now)
+                        : ExecuteImportedAction(slot.ActionKey, profile.UseStandstill && UseForceStandstillForCasts))
                     {
-                        MarkSkillCast(slot.Skill, now, slot.ActionKey);
+                        if (commandKey) _lastCastTickByPower[profile.Sno] = now;
+                        else MarkSkillCast(slot.Skill, now, slot.ActionKey);
                         _lastConditionalProfileCastTickByCode[profile.Code] = now;
-                        ImportedCastAccepted(slot.Skill, profile.Code);
+                        if (!commandKey) ImportedCastAccepted(slot.Skill, profile.Code);
                         if (IsCommandSkeletonsProfile(profile))
                             _lastCommandSkeletonsRequestTick = now;
 
                         LogDebug("Conditional profile input sent: " + profile.Code + ", skill=" + SafeSkillCode(slot.Skill));
+                        if (commandKey) continue;
                         return true;
                     }
                     LogDebugCastSkipThrottled("conditional",slot.Skill,profile.Code+": input-not-sent",now);
@@ -2580,9 +2590,7 @@ namespace Turbo.Plugins.s7o
 
         private bool ZodiacCommandWindow(IPlayerSkill skill)
         {
-            if (skill.Rune == 3 || !IsOwnBuffActive(402459u) || skill.GetResourceRequirement() > 35) return false;
-            var lotd = Hud.Game.Me.Powers.GetUsedSkill(Hud.Sno.SnoPowers.Necromancer_LandOfTheDead);
-            return lotd != null && (lotd.IsOnCooldown || IsOwnBuffActive(lotd.SnoPower.Sno));
+            return skill.Rune != 3 && IsOwnBuffActive(Hud.Sno.SnoPowers.ObsidianRingOfTheZodiac.Sno);
         }
 
         private bool ZodiacCommandTarget(IPlayerSkill skill)
@@ -2590,7 +2598,7 @@ namespace Turbo.Plugins.s7o
             if (GetSelectedCommandSkeletonsTarget() != null) return true;
             // Keyboard only when running past enemies. Never move the cursor or send a ground click.
             if (skill.Key == ActionKey.LeftSkill || skill.Key == ActionKey.RightSkill ||
-                Hud.Game.SelectedActor != null || Hud.Inventory.HoveredItem != null) return false;
+                Hud.Inventory.HoveredItem != null) return false;
             foreach (var m in S7oMacroQueries.Monsters(Hud))
                 if (IsValidCommandSkeletonsTarget(m) && m.IsOnScreen && m.FloorCoordinate != null &&
                     Hud.Game.Me.FloorCoordinate.XYDistanceTo(m.FloorCoordinate) <= 50) return true;
@@ -2656,8 +2664,8 @@ namespace Turbo.Plugins.s7o
                         return true;
                 }
 
-                // LM rule 3: Zodiac + low-cost Command Skeletons can keep commanding the player's selected/hovered monster.
-                if (GetSkillResourceRequirementSafe(ctx.Skill) <= 35f && IsOwnBuffActive(402459u))
+                // LM rule 3: Zodiac + Command Skeletons can keep commanding the player's selected/hovered monster.
+                if (ZodiacCommandWindow(ctx.Skill))
                 {
                     if (selected != null && SetCommandSkeletonsAimTarget(selected) && CommandSkeletonsThrottleReady(350))
                         return true;
@@ -2670,12 +2678,6 @@ namespace Turbo.Plugins.s7o
                 return false;
             }
             catch { return false; }
-        }
-
-        private float GetSkillResourceRequirementSafe(IPlayerSkill skill)
-        {
-            try { return skill != null ? skill.GetResourceRequirement() : 0f; }
-            catch { return 0f; }
         }
 
         private bool CommandSkeletonsThrottleReady(int throttleMs)
@@ -3374,6 +3376,7 @@ namespace Turbo.Plugins.s7o
         {
             _nativeCastCandidateMask &= ~mask;
             _nativeCastPendingMask |= mask;
+            if (_commandPulse.Active) _commandPulse.Cancel();
             if ((mask & CastBindingBit(_autoCastPulseAction)) != 0) StopAutoCastPulse();
             if ((mask & CastBindingBit(_importedChannelKey)) != 0) StopImportedChannel();
         }
@@ -3529,6 +3532,15 @@ namespace Turbo.Plugins.s7o
 
         #region Input Layer
 
+        // A keyboard command owns only its key. No mouse, Shift or pickup reservation.
+        private bool StartCommandPulse(ActionKey action, int now)
+        {
+            ushort key = GetCastVirtualKey(action);
+            if (key == 0 || MacroActionHeld(action) || IsKeyPhysicallyDown(key)) return false;
+            return _commandPulse.TryStart(now, AutoCastPulseDurationMs, () => SendKeyDown(key),
+                () => ReleaseAutoCastPulseInput(key, key, 0), null, null);
+        }
+
         private bool StartAutoCastPulse(ActionKey actionKey, bool standStill, int now)
         {
             ushort key = GetCastVirtualKey(actionKey);
@@ -3576,12 +3588,13 @@ namespace Turbo.Plugins.s7o
 
         private void ServiceAutoCastPulse(int now)
         {
-            if (!_autoCastPulse.Active) return;
+            if (!_autoCastPulse.Active && !_commandPulse.Active) return;
             bool cancel = !Enabled || Hud == null || Hud.Game == null || !Hud.Game.IsInGame
                 || Hud.Game.IsLoading || Hud.Game.IsPaused || Hud.Game.Me == null || Hud.Game.Me.IsDead
                 || Hud.Window == null || !Hud.Window.IsForeground;
             if (!cancel && PauseWhileWindowsKeyHeld) cancel = IsWindowsKeyDown();
             if (!cancel) cancel = IsBlockingUiOpen();
+            _commandPulse.Update(now, cancel);
             bool wasActive = _autoCastPulse.Active;
             _autoCastPulse.Update(now, cancel);
             if (wasActive && !_autoCastPulse.Active)
@@ -3594,6 +3607,7 @@ namespace Turbo.Plugins.s7o
 
         private void StopAutoCastPulse()
         {
+            _commandPulse.Cancel();
             if (!_autoCastPulse.Active) return;
             _autoCastPulse.Cancel();
             if (!_autoCastPulse.Active)
@@ -3977,7 +3991,7 @@ namespace Turbo.Plugins.s7o
             }
             if (binding.Code==CommandSkeletonsProfileCode && ZodiacCommandWindow(skill))
             {
-                if (Hud.Game.IsInTown || skill.IsOnCooldown || _autoCastPulse.Active ||
+                if (Hud.Game.IsInTown || skill.IsOnCooldown || _autoCastPulse.Active || _commandPulse.Active ||
                     (_lastCommandSkeletonsRequestTick!=0 && (uint)(now-_lastCommandSkeletonsRequestTick)<100u)
                     || !ZodiacCommandTarget(skill)) return false;
                 _importedEvaluating=binding;
@@ -4058,7 +4072,7 @@ namespace Turbo.Plugins.s7o
         }
         public bool CanYieldForAutoLootPickup { get { return !_autoCastPulse.Active; } }
         public void PauseForAutoLootPickup()
-        {StopAutoCastPulse();StopImportedChannel();_importedLootPauseTick=Hud!=null&&Hud.Game!=null?Hud.Game.CurrentGameTick:0;}
+        {if (_autoCastPulse.Active) StopAutoCastPulse();StopImportedChannel();_importedLootPauseTick=Hud!=null&&Hud.Game!=null?Hud.Game.CurrentGameTick:0;}
         public void StopForAutoLootUrshiHandoff(){StopMacroInputs();_importedUrshiQuiet=true;}
         public void StopMacroInputs(){StopAutoCastPulse();StopImportedChannel();RestoreImportedAim();}
         private void StopImportedChannel()
@@ -10524,8 +10538,8 @@ namespace Turbo.Plugins.s7o
                     }
                     else
                     {
-                        bool ObsidianRingoftheZodiac = ctx.Skill.Player.Powers.BuffIsActive(402459);
-                        if (ctx.Skill.GetResourceRequirement() <= 35 && ObsidianRingoftheZodiac)
+                        bool ObsidianRingoftheZodiac = ctx.Skill.Player.Powers.BuffIsActive(Hud.Sno.SnoPowers.ObsidianRingOfTheZodiac.Sno);
+                        if (ObsidianRingoftheZodiac)
                         {
                             return true;
                         }
@@ -10691,12 +10705,18 @@ namespace Turbo.Plugins.s7o
             base.Load(hud);
             AssignedSnoPower = Hud.Sno.SnoPowers.Necromancer_LandOfTheDead;
             CreateCastRule()
+                .IfInTown().ThenNoCastElseContinue()
+                .IfCastingIdentify().ThenNoCastElseContinue()
+                .IfCastingPortal().ThenNoCastElseContinue()
+                .IfOnCooldown().ThenNoCastElseContinue()
+                .IfSpecificBuffIsActive(Hud.Sno.SnoPowers.Generic_PagesBuffInfiniteCasting).ThenCastElseContinue();
+
+            CreateCastRule()
                 .IfCanCastSkill(100, 150, 1000).ThenContinueElseNoCast()
                 .IfInTown().ThenNoCastElseContinue()
                 .IfCastingIdentify().ThenNoCastElseContinue()
                 .IfCastingPortal().ThenNoCastElseContinue()
                 .IfOnCooldown().ThenNoCastElseContinue()
-                .IfSpecificBuffIsAboutToExpire(Hud.Sno.SnoPowers.Generic_PagesBuffInfiniteCasting, 0, 500, 2000, true).ThenCastElseContinue()
                 .IfSpecificBuffIsActive(Hud.Sno.SnoPowers.Necromancer_LandOfTheDead).ThenNoCastElseContinue()
                 .IfSpecificBuffIsActive(Hud.Sno.SnoPowers.HauntedVisions).ThenNoCastElseContinue()
                 .IfTrue(ctx =>
