@@ -82,6 +82,23 @@ Use the HUD Menu to toggle plugins, change visual options, manage TTS alerts, se
 | **s7o_ZDH_Helper** | zDH helper for Iceblink, Odyssey and Marked for Death uptime, with optional support-skill automation. |
 | **s7o_ZoomAware** | Keeps overlays aligned at extended zoom. Off by default and requires access to Diablo III memory when enabled. Open **F8 > Toggles > Visual > Zoom Aware** for rebindable **Z**, **8**, and **9** hotkeys, custom presets down to **-10.00**, and a temporary map pulse. You can turn off its zoom controls while keeping overlay alignment active. |
 
+## Pandemonium Helper — Seasonal Theme
+
+A customizable seasonal overlay that tracks your current Pandemonium kill streak, the upcoming seasonal effect, progress toward its activation, and the remaining time before your streak expires.
+
+- Configurable size, opacity, individual display elements, and language selection, including automatic language detection.
+- Press **F2** to reposition the overlay using your mouse. Double-tap **F2** to reset its default position.
+- Overlay preferences and positioning are saved between sessions.
+- Configure or disable the overlay under **F8 > Toggles > Visual > Pandemonium Helper**.
+
+### Optional Pestilence RGK integration
+
+Pestilence RGK can temporarily approach eligible elites or nearby monster groups before selected seasonal effects activate. Approach timing adapts to the current kill rate, and proximity can be maintained during applicable effects while respecting combat safety requirements.
+
+Configure or disable seasonal combat assistance under **F8 > Toggles > Macros > Necromancer > Pestilence RGK**. The overlay and seasonal combat assistance can be enabled or disabled independently.
+
+Pandemonium Helper is included in the plugin pack; no separate download is required.
+
 ## Notes
 
 * This plugin pack is built for **TurboHUD Free**.
