@@ -184,10 +184,22 @@ namespace Turbo.Plugins.s7o
             { "macro.raiment_dash_portals", new HelpText("Enter Next Floor","Hold Dash toward a floor portal to approach and click it. Keep holding to resume on the next floor.") },
             { "macro.raiment_dash_navigation", new HelpText("Navigation Assist","Steer around walls and corners along a verified route. Re-aim at any time.") },
             { "macro.sanctified_monk_plugin", new HelpText("Sanctified Raiment Monk","Maintain generator and Dash buffs while attacking. Optional target assistance approaches enemies and helps choose combat positions.") },
+            { "visual.pandemonium", new HelpText("Pandemonium Helper","Show or hide the seasonal killstreak overlay. Seasonal approach is controlled separately in Pestilence RGK.") },
+            { "visual.pandemonium_count", new HelpText("Killstreak counter","Show the current killstreak and the next milestone.") },
+            { "visual.pandemonium_effect", new HelpText("Upcoming effect","Show the name of the next seasonal effect.") },
+            { "visual.pandemonium_progress", new HelpText("Progress bar","Show progress toward the next killstreak milestone.") },
+            { "visual.pandemonium_expiration", new HelpText("Expiration bar","Show the remaining time before the streak expires.") },
+            { "visual.pandemonium_size", new HelpText("Overlay size","Cycle between Small, Normal and Big. Changes apply immediately.") },
+            { "visual.pandemonium_opacity", new HelpText("Opacity","Adjust overlay visibility by 10 percentage points. Zero hides the overlay.") },
+            { "visual.pandemonium_reposition", new HelpText("Allow repositioning","Allow the overlay to be moved with its assigned hotkey.") },
+            { "visual.pandemonium_movekey", new HelpText("Reposition hotkey","Click to assign a key. Hold it to move the overlay, or double tap to reset. Escape cancels assignment; None disables the key.") },
+            { "visual.pandemonium_language", new HelpText("Overlay language","Auto follows the HUD language. Cycle to override the language of seasonal effect names.") },
+            { "macro.pestilence_rgk_seasonal_approach", new HelpText("Seasonal approach","During Auto Assist, approach nearby elites or the densest trash group before applicable seasonal effects. Existing health and hazard safeguards take priority. Turn off to restore normal positioning.") },
             { "macro.pestilence_rgk_autosnap", new HelpText("AutoSnap","Aim Corpse Lance at elites and other priority targets. Turning this off also disables combat with the assist key.") },
             { "macro.pestilence_rgk_autosiphon", new HelpText("AutoSiphon","During Corpse Lance or Auto Assist, channel Siphon Blood when corpses run out and refresh Power Shift before it expires. Weaving has its own switch.") },
             { "macro.pestilence_rgk_normal_stacks", new HelpText("Normal stacks","Choose the Power Shift stack target used outside a Power pylon buff. Higher targets require more Siphon Blood time.") },
             { "macro.pestilence_rgk_power_stacks", new HelpText("Power stacks","Choose the Power Shift stack target used during a Power pylon buff, separately from normal combat.") },
+            { "macro.pestilence_rgk_save_lotd", new HelpText("Save LotD at 90%","At 90% Greater Rift progress in a group, pause the green dot and macro for Land of the Dead. Restore the previous settings when the Guardian is attackable. Channeling bypasses the pause. Solo play is unchanged.") },
             { "macro.pestilence_rgk_weave", new HelpText("Funerary Pick weaving","With AutoSiphon and Funerary Pick, alternate 1 s of Corpse Lance and 0.5 s of Siphon on elites or bosses. Skip this cycle while another living Necromancer with the Pick channels Siphon on the same target. Turning this off keeps normal stack upkeep.") },
             { "macro.pestilence_rgk_travel", new HelpText("Blood Rush travel","Hold Blood Rush to approach portals and open or break blocking doors. Turning this off leaves combat movement unchanged.") },
             { "macro.pestilence_rgk_auto_assist", new HelpText("Auto Assist","Requires AutoSnap. Hold the assist key to attack priority targets, dodge hazards and use Oculus or Triune circles. Release to take control. When off, hold Corpse Lance and tap the key to jump to a circle.") },
@@ -220,6 +232,7 @@ namespace Turbo.Plugins.s7o
             { "macro.auto_loot_pause", new HelpText("Pause Hotkey","Choose the key that pauses or resumes pickup without changing item filters. The pickup status dot can also pause or resume it.") },
             { "macro.auto_loot_normal_radius", new HelpText("Normal Radius","Choose how far away ordinary idle pickup can consider loot. Normal pickup movement remains limited to five yards.") },
             { "macro.auto_loot_event_radius", new HelpText("Event Chests & Boss Radius","Choose the wider pickup area used for Rift Guardian rewards and supported event chests.") },
+            { "macro.auto_loot_shards", new HelpText("Blood Shards","With Talk to Urshi, wait for shards and delayed drops matching your loot filters. Skip capped shards. Turn off for faster runs.") },
             { "macro.auto_loot_urshi", new HelpText("Talk to Urshi","After Greater Rift reward cleanup, approach Urshi and open gem upgrades. Late ordinary items may be left behind to keep the run moving.") },
             { "macro.auto_loot_primals", new HelpText("Primals","Pick up primal ancient legendary/set items.") },
             { "macro.auto_loot_ancients", new HelpText("Ancients","Pick up ancient legendary/set items.") },
@@ -256,6 +269,8 @@ namespace Turbo.Plugins.s7o
             { "visual.zoomaware_minus", new HelpText("Decrease Zoom Level","Move this preset one step farther out. The step size depends on the zoom level, and existing levels are skipped.") },
             { "visual.zoomaware_plus", new HelpText("Increase Zoom Level","Move this preset one step closer. The step size depends on the zoom level, and existing levels are skipped.") },
             { "visual.zoomaware_delete", new HelpText("Delete Zoom Level","Remove this preset from the custom list. 0.00 stays available.") },
+            { "visual.riftkeys", new HelpText("Greater Rift Keys","Show the keystone count next to Blood Shards. Saved across updates.") },
+            { "visual.riftuptime", new HelpText("Buff Uptime","Track and show buff uptime during rifts. Saved across updates.") },
             { "visual.mapviewer", new HelpText("Map Viewer","Show the floor grid and obstacle outlines. Navigation helpers can still use the map when this display is hidden.") },
             { "visual.mapviewer_debug", new HelpText("Debug Logging","Save map troubleshooting information to a log. Leave this off unless you are investigating a problem.") },
             { "visual.minimap", new HelpText("Minimap","Toggle a movable expanded map with its hotkey. The default is the physical key left of 1. While expanded, arrow keys move it and + or - changes its zoom. The chosen color marks unexplored terrain; light outlines mark explored terrain and purple seams mark missing geometry. Entrance and exit hints appear when identified by available map data. Expand this row to change its key, color and opacity. Settings save automatically.") },
@@ -576,6 +591,11 @@ namespace Turbo.Plugins.s7o
                 if(a.StartsWith("visual:minimap:opacity:"))return "visual.minimap_opacity";
                 if(a.StartsWith("visual:tipstoggle:"))return ParentKey(a);
                 if(a.StartsWith("visual:toggle:"))return ParentKey("visual:"+a.Substring(14));
+                if(a.StartsWith("visual:pandemonium:",StringComparison.Ordinal))
+                {
+                    if(a.EndsWith(":expand",StringComparison.Ordinal))return Expand(label,out args);
+                    return pk;
+                }
                 if(a.StartsWith("visual:zoomaware:",StringComparison.Ordinal))
                 {
                     if(a.EndsWith(":expand",StringComparison.Ordinal))return Expand(label,out args);
@@ -585,6 +605,7 @@ namespace Turbo.Plugins.s7o
                     if(a.StartsWith("visual:zoomaware:delete:",StringComparison.Ordinal))return "visual.zoomaware_delete";
                     return pk;
                 }
+                if(a.StartsWith("visual:riftinfo:"))return a.EndsWith(":riftkeys")?"visual.riftkeys":"visual.riftuptime";
                 if(a.StartsWith("visual:mapviewer:"))return a.EndsWith(":debug")?"visual.mapviewer_debug":a.EndsWith(":grid")?"visual.mapviewer":Expand(label,out args);
                 if(a=="visual:xppersist:toggle")return "visual.xptracker_persist";
                 if(a.StartsWith("visual:simhp:toggle:"))return a.EndsWith(":own")?"visual.simhp_own":"visual.simhp_party";
@@ -706,11 +727,11 @@ namespace Turbo.Plugins.s7o
             { "Skill_NecArmyoftheDead", "Skipped with {p:FuneraryPick}. Use the skill near a qualifying elite/goblin by the cursor, a sufficiently valuable dense pack in the elemental window, or supported Grim Scythe/{p:Necromancer_SiphonBlood} attack animations. Rathma 2-piece also considers an incomplete {p:Necromancer_Revive} army near a pack. Cursor ranges vary by rule and rune. This is a conditional damage rule, not an activation whenever the cooldown ends." },
             { "Skill_NecBloodRush", "A narrow boss helper: requires {p:Necromancer_BoneSpear}, {p:Necromancer_Devour} with {r:Necromancer_Devour:Voracious}, a boss within 50 yards and the cursor’s world position within 50 yards. Refresh the detected {p:Necromancer_Devour} buff below 1 second by aiming {p:Necromancer_BloodRush} at your own position. This is not an automatic travel or emergency-escape controller." },
             { "Necro_BoneArmor_NearEnemies", "Use the skill near enemies within 30 yards to build or refresh {p:Necromancer_BoneArmor} stacks; {p:WisdomOfKalan} changes the stack target and required nearby count. The normal rule excludes {r:Limited Immunity}; {r:Thy Flesh Sustained} is suppressed below 50% {res:Life}. {r:Dislocation} with {p:KrysbinsSentence} and {p:ConventionOfElements} has separate timing rules. Inarius, mage gear and high cooldown reduction add build-specific rules." },
-            { "Necro_CommandSkeletons_Elite", "Requires {res:Essence}. Excludes {r:Kill Command}. With {p:ObsidianRingOfTheZodiac} and a cost of 35 or less, commands can repeat while Land of the Dead is active or on cooldown. A keyboard binding allows attempts without hovering if a nearby enemy is visible. Mouse buttons require a target. Jesseth and {p:BloodsongMail} retain their special rules." },
+            { "Necro_CommandSkeletons_Elite", "Requires {res:Essence}. Excludes {r:Kill Command}. With {p:ObsidianRingOfTheZodiac}, commands repeat when you have enough Essence. A keyboard binding allows attempts without hovering if a nearby enemy is visible. Mouse buttons require a target. Jesseth and {p:BloodsongMail} retain their special rules." },
             { "Skill_NecDecrepify", "Curse an eligible elite, boss, goblin or keywarden without {p:Necromancer_Decrepify} within 19 yards of the cursor, accounting for its hitbox. Exclude Juggernauts except with {r:Dizzying Curse}. Requires enough {res:Essence}. The macro checks the detected curse debuff; it does not blindly recast on every enemy in view." },
             { "Necro_Devour_CorpseOrLotD", "Not for {r:Devouring Aura}. Needs combat context or an enemy within 60 yards. During {p:Necromancer_LandOfTheDead}, activate without requiring a visible corpse; otherwise require a corpse within 60 yards and {res:Essence} below maximum. {r:Cannibalize} adds health-based corpse use. Pestilence 4-piece also consumes corpses to maintain its defensive stacks or refresh them below 2 seconds. Other skill owners keep their input priority." },
             { "Skill_NecFrailty", "Not for {r:Aura of Frailty}. Curse a qualifying elite, boss, goblin or keywarden within 18 yards of the cursor when below 15% {res:Life}. {r:Early Grave} raises that threshold to 18% but requires your {res:Life} at least 30%. Requires enough {res:Essence}. This is an execution-focused activate rather than continuous curse maintenance at full enemy health." },
-            { "Necro_LandOfTheDead_EliteOrDensity", "Can activate shortly before {p:Generic_PagesBuffInfiniteCasting} ends. Without {p:HauntedVisions}, the general timing rule casts during the first second of {p:Necromancer_Simulacrum}. Pestilence 6-piece with {p:Necromancer_Passive_BloodIsPower} and cooldown-reset gear refreshes near expiry: at 60% cooldown reduction or less it requires an elite/boss within 60 yards; above that, any enemy there can qualify. {p:MesserschmidtsReaver} adds an enemy-within-100-yards rule." },
+            { "Necro_LandOfTheDead_EliteOrDensity", "Cast as soon as ready during {p:Generic_PagesBuffInfiniteCasting}. Without {p:HauntedVisions}, the general timing rule casts during the first second of {p:Necromancer_Simulacrum}. Pestilence 6-piece with {p:Necromancer_Passive_BloodIsPower} and cooldown-reset gear refreshes near expiry: at 60% cooldown reduction or less it requires an elite/boss within 60 yards; above that, any enemy there can qualify. {p:MesserschmidtsReaver} adds an enemy-within-100-yards rule." },
             { "Skill_NecLeech", "Requires an unlocked Altar potion power, enough {res:Essence} and an eligible elite, boss, goblin or keywarden without {p:Necromancer_Leech} within 19 yards of the cursor. Intended for {r:Blood Flask} potion support, but the current imported rune check does not exclude other runes. This description reflects that limitation; the toggle does not directly drink the potion." },
             { "Necro_NayrsBlackDeath", "One shared toggle maintains poison-skill contributions to {p:NayrsBlackDeath}. Supports the configured poison runes of {p:Necromancer_BoneArmor}, {p:Necromancer_BoneSpear}, {p:Necromancer_BoneSpikes}, {p:Necromancer_CommandSkeletons}, {p:Necromancer_DeathNova}, {p:Necromancer_Revive}, {p:Necromancer_SiphonBlood} and {p:Necromancer_SkeletalMage}. Each rule checks its own contribution, resource/corpse requirements and elemental timing, typically refreshing near expiry. Force Move can suppress these casts. Only equipped supported poison variants participate; this is not a general rotation for those eight skills." },
             { "Skill_NecRevive", "For Rathma 2-piece. Raise a corpse within 20 yards of the cursor while your detected {p:Necromancer_Revive} count is below 10. Requires enough {res:Essence} and an eligible corpse. This is army upkeep, not a damage-targeting controller or an instruction to recast at the cap." },
