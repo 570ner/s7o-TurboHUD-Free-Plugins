@@ -296,6 +296,12 @@ namespace Turbo.Plugins.s7o
         private readonly HashSet<int> _autoUrshiObservedLegendarySeeds = new HashSet<int>();
         private int _autoUrshiObservedLegendaryRewardCount;
         private bool _autoUrshiBloodShardRewardObserved;
+        public bool WaitForBloodShards { get; set; }
+        private long _rewardLastVisibleMs, _nativeShardSinceMs;
+        private bool CompleteRewardMode
+        {
+            get { return WaitForBloodShards && _talkToUrshiAfterLoot && !_autoUrshiTalkDone && _postRiftCleanupStartedMs != 0; }
+        }
 
         private uint _autoUrshiNavigationWorldId;
         private int _autoUrshiReturnProbeTick;
@@ -665,6 +671,12 @@ namespace Turbo.Plugins.s7o
         public void OnItemPicked(IItem item)
         {
             if (item == null) return;
+            if (CompleteRewardMode && IsBloodShard(item))
+            {
+                _autoUrshiBloodShardRewardObserved = true;
+                _rewardLastVisibleMs = Hud.Game.CurrentRealTimeMilliseconds;
+                TraceAutoUrshiHandoff("shards-picked");
+            }
             // Evaluate before the ordinary pickup callback clears player-dropped
             // exclusions. A real reward pickup proves release even if its actor
             // was spawned/preloaded before the kill notification.
@@ -1030,9 +1042,25 @@ namespace Turbo.Plugins.s7o
             if (_materialLiftFallbackSeed != 0 && !candidates.Any(c => c.Item != null && c.Item.Seed == _materialLiftFallbackSeed))
                 ClearMaterialFallback(_materialLiftFallbackSeed);
 
+            // Collect selected rewards throughout the drop sequence. Let in-radius shards
+            // disappear natively first, then fall back to normal pickup if still present.
+            if (postRiftCleanup && CompleteRewardMode && !_autoUrshiHandoffCommitted)
+            {
+                if (candidates.Count > 0) _rewardLastVisibleMs = now;
+                float radius = Hud.Game.Me.Stats.PickupRange;
+                if (!candidates.Any(c => IsBloodShard(c.Item) && c.Item.CentralXyDistanceToMe <= radius))
+                    _nativeShardSinceMs = 0;
+                else
+                {
+                    if (_nativeShardSinceMs == 0) _nativeShardSinceMs = now;
+                    if (now - _nativeShardSinceMs < PickupAcknowledgeMs)
+                        candidates.RemoveAll(c => IsBloodShard(c.Item) && c.Item.CentralXyDistanceToMe <= radius);
+                }
+            }
+
             // Once the established gem/legendary pile is clear, commit before
             // ordinary late drops can hold the Urshi handoff open.
-            if (postRiftCleanup && TryCommitAutoUrshiHandoff(now) && candidates.Count > 0)
+            if (postRiftCleanup && (!CompleteRewardMode || _autoUrshiHandoffCommitted) && TryCommitAutoUrshiHandoff(now) && candidates.Count > 0)
                 candidates = candidates.Where(c => IsAutoUrshiHandoffLoot(c.Item)).ToList();
 
             if (_itemRecoverySeed != 0 && !candidates.Any(c => c.Item.Seed == _itemRecoverySeed &&
@@ -1266,6 +1294,7 @@ namespace Turbo.Plugins.s7o
             _autoUrshiObservedLegendarySeeds.Clear();
             _autoUrshiObservedLegendaryRewardCount = 0;
             _autoUrshiBloodShardRewardObserved = false;
+            _rewardLastVisibleMs = _nativeShardSinceMs = 0;
         }
 
         private uint _guardianRewardWorld,_guardianRewardAcd,_guardianRewardAnn;
@@ -1395,6 +1424,12 @@ namespace Turbo.Plugins.s7o
                     // GR Blood Shards are guardian rewards and cannot be player-dropped.
                     // Their first floor appearance is a native reward-sequence cue even when
                     // the pile is off-screen or the player is shard-capped.
+                    if (CompleteRewardMode)
+                    {
+                        if (item.WorldId != Hud.Game.Me.WorldId) continue;
+                        _rewardLastVisibleMs = Hud.Game.CurrentRealTimeMilliseconds;
+                        TraceAutoUrshiHandoff("shards-seen");
+                    }
                     _autoUrshiBloodShardRewardObserved = true;
                     return;
                 }
@@ -4016,6 +4051,7 @@ private void TrackAutoUrshiNavigationWorld()
         {
             return !_talkToUrshiAfterLoot
                 || !_autoUrshiHandoffCommitted
+                || CompleteRewardMode
                 || (IsGem(item) && !_autoUrshiTalkDone)
                 || IsProtectedAutoUrshiLoot(item);
         }
@@ -5418,6 +5454,17 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
                 _autoUrshiRewardGateStartedMs == 0)
                 return false;
 
+            if (CompleteRewardMode)
+            {
+                // Missing shard notifications must never strand the player. A full pouch
+                // skips the pickup, but still waits for the final reward wave.
+                if (!_autoUrshiBloodShardRewardObserved && now - _autoUrshiRewardGateStartedMs < AutoUrshiHandoffFallbackMs)
+                    return false;
+                if (now - Math.Max(_rewardLastVisibleMs, _autoUrshiRewardGateStartedMs) < NephalemRiftRewardEmptyConfirmMs)
+                    return false;
+                return !HasVisibleEligibleLootBlockingUrshiTalk();
+            }
+
             // Reward cues describe the drop batch. Eligible items still on the floor
             // must finish pickup before the handoff starts filtering ordinary loot.
             if (HasLiveAutoUrshiPrimaryReward())
@@ -5531,7 +5578,7 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
                 return;
 
             var me = Hud.Game.Me;
-            if (KeepAutoUrshiMobilityHandoff(now, me.FloorCoordinate, me.WorldId, Hud.Game.CurrentGameTick))
+            if (!CompleteRewardMode && KeepAutoUrshiMobilityHandoff(now, me.FloorCoordinate, me.WorldId, Hud.Game.CurrentGameTick))
             {
                 TraceAutoUrshiDeferredLoot(now);
                 return;
@@ -5539,7 +5586,7 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
 
             // The initial cleanup and a failed cast can still recover ordinary late rewards.
             // Gems and protected loot remain eligible through the committed candidate filter.
-            if (!HasLiveAutoUrshiPrimaryReward(ignoredByHandoffOnly: true))
+            if (CompleteRewardMode ? !HasVisibleEligibleLootBlockingUrshiTalk() : !HasLiveAutoUrshiPrimaryReward(ignoredByHandoffOnly: true))
                 return;
 
 #if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
@@ -5632,7 +5679,7 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
             _autoUrshiLootReopened = false;
             _lastAutoUrshiHandoffPickupSeed = null;
 #endif
-            TraceAutoUrshiHandoff("committed");
+            TraceAutoUrshiHandoff("committed", " complete="+CompleteRewardMode+" shardCue="+_autoUrshiBloodShardRewardObserved+" elapsed="+(now-_autoUrshiRewardGateStartedMs));
             StopDhStrafeForUrshiHandoff();
             return true;
         }
