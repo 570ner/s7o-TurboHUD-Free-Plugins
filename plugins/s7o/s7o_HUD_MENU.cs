@@ -23,7 +23,7 @@ namespace Turbo.Plugins.s7o
     public class s7o_HUD_MENU : BasePlugin, IKeyEventHandler, IAfterCollectHandler, IInGameWorldPainter, IInGameTopPainter, IMouseClickHandler, IMouseClickBlocker, INewAreaHandler
     {
         // Update this to the new GitHub release version when packaging the plugin pack.
-        private const string DefaultS7oVersion = "1.6.7";
+        private const string DefaultS7oVersion = "1.6.8";
 
         public bool MouseWheelScrollingEnabled = true;
         // Consume vertical wheel input over the HUD window. Set false to use the DirectInput-only reader.
@@ -1108,6 +1108,7 @@ namespace Turbo.Plugins.s7o
         private int _tipsAncientDurationSec = 5;
         private bool _tipsHealthGlobes = true;
         private int _riftInfoOffsetY;
+        private bool _riftKeys = true, _riftUptime = true;
         private bool _tipsProgressOrbs = true;
         private bool _tipsBloodIsPowerTracker = true;
         private float _tipsHealthDotSize = 0.80f;
@@ -1210,6 +1211,7 @@ namespace Turbo.Plugins.s7o
         private bool _autoLootTrash = false;
         private bool _autoLootMaterials = true;
         private bool _autoLootDeathsBreath = false;
+        private bool _autoLootWaitShards;
         private bool _autoLootTalkToUrshi = false;
         private int _autoLootNormalRangeYards = s7o_AutoLoot.DefaultNormalPickupRangeYards;
         private int _autoLootEventRangeYards = s7o_AutoLoot.DefaultEventPickupRangeYards;
@@ -1226,6 +1228,7 @@ namespace Turbo.Plugins.s7o
         private bool _pestilenceRgkAutoSnap = true;
         private bool _pestilenceRgkAutoSiphon = true;
         private bool _pestilenceRgkWeave = true;
+        private bool _pestilenceRgkSaveLotd = true;
         private bool _pestilenceRgkTravel = true;
         private bool _pestilenceRgkAutoAssist = true;
         private bool _pestilenceRgkLateRefreshAssist = true;
@@ -1921,6 +1924,8 @@ namespace Turbo.Plugins.s7o
             bool active = CanBlockMenuClicks();
             if (_waveOfLightAssistCapture && (!active || IsChatEntryOpen()))
                 EndWaveOfLightAssistCapture();
+            if (_pandemoniumKeyCapture && (!active || !_visible || IsChatEntryOpen() || _showUpdateChangelog))
+                EndPandemoniumKeyCapture();
             if (_zoomAwareKeyCapture >= 0 && (!active || !_visible || IsChatEntryOpen() || _showUpdateChangelog))
                 EndZoomAwareKeyCapture();
             if (!active)
@@ -2119,6 +2124,11 @@ namespace Turbo.Plugins.s7o
                 return;
             }
 
+            if (_pandemoniumKeyCapture)
+            {
+                CapturePandemoniumKey(keyEvent);
+                return;
+            }
             if (_zoomAwareKeyCapture >= 0)
             {
                 CaptureZoomAwareKey(keyEvent);
@@ -2929,6 +2939,7 @@ namespace Turbo.Plugins.s7o
 
         private void HandleMenuClick(MenuLayout layout, float x, float y)
         {
+            if (_pandemoniumKeyCapture) EndPandemoniumKeyCapture();
             if (_zoomAwareKeyCapture >= 0) EndZoomAwareKeyCapture();
             if (_waveOfLightAssistCapture && !string.Equals(FindToggleHit(x, y), WaveOfLightAssistHotkey, StringComparison.Ordinal))
                 EndWaveOfLightAssistCapture();
@@ -4949,6 +4960,7 @@ namespace Turbo.Plugins.s7o
                 }
 
                 SetPluginFloatProperty(FindPluginByTypeName("s7o_RiftInfo"), "NearbyRpOffsetY", _riftInfoOffsetY);
+                ApplyRiftLabels();
                 ReconcileFavoritesWithPlugins();
                 ApplyPersistedPluginStates();
                 ApplyDefaultPluginPerformancePolicy();
@@ -7101,6 +7113,122 @@ namespace Turbo.Plugins.s7o
         }
 
 
+        private Func<string,int,string> _seasonOptions;
+        private int _nextSeasonCheck;
+        private bool _pandemoniumExpanded, _pandemoniumKeyCapture;
+        private static readonly string[] PandemoniumRows={"overlay","count","effect","progress","expiration","size","opacity","reposition","movekey","language"};
+        private static readonly string[] PandemoniumTitles={"Pandemonium Helper","Killstreak counter","Upcoming effect","Progress bar","Expiration bar","Overlay size","Opacity","Allow repositioning","Reposition hotkey","Overlay language"};
+        private void FindSeasonModule()
+        {
+            int now=Environment.TickCount;
+            if(_nextSeasonCheck!=0 && unchecked(now-_nextSeasonCheck)<0) return;
+            _nextSeasonCheck=unchecked(now+2000);
+            var prior=_seasonOptions;
+            _seasonOptions=null;
+            foreach(var plugin in Hud.AllPlugins)
+            {
+                if(plugin==null || !plugin.Enabled) continue;
+                var p=plugin.GetType().GetProperty("SeasonalMenuOptions");
+                if(p==null || p.PropertyType!=typeof(Func<string,int,string>)) continue;
+                try { _seasonOptions=p.GetValue(plugin,null) as Func<string,int,string>; } catch { }
+                if(_seasonOptions!=null) break;
+            }
+            if(_seasonOptions==null && _pandemoniumKeyCapture)
+            {
+                _pandemoniumKeyCapture=false;
+                try { if(prior!=null) prior("capture",0); } catch { }
+            }
+        }
+        private string SeasonOption(string id,int action=0)
+        {
+            FindSeasonModule();
+            try {return _seasonOptions==null?null:_seasonOptions(id,action);}
+            catch {return null;}
+        }
+        private void EndPandemoniumKeyCapture()
+        {
+            if(!_pandemoniumKeyCapture) return;
+            _pandemoniumKeyCapture=false;
+            SeasonOption("capture",0);
+        }
+        private void CapturePandemoniumKey(IKeyEvent e)
+        {
+            if(IsCaptureCancelKey(e.Key)) { EndPandemoniumKeyCapture(); return; }
+            Keys key=KeyToWinKeys(e.Key);
+            if(key==Keys.None || key==Keys.ShiftKey || key==Keys.ControlKey || key==Keys.Menu ||
+                key==Keys.LWin || key==Keys.RWin || key==KeyToWinKeys(MenuHotkey) ||
+                e.ControlPressed || e.AltPressed || e.ShiftPressed) return;
+            FindSeasonModule();
+            if(_seasonOptions==null) {EndPandemoniumKeyCapture();return;}
+            if(SeasonOption("movekey",1000+(int)key)!=null) EndPandemoniumKeyCapture();
+        }
+        private void HandlePandemoniumVisualAction(string id)
+        {
+            if(_seasonOptions==null) return;
+            if(id=="expand") {_pandemoniumExpanded=!_pandemoniumExpanded;return;}
+            if(id=="movekey")
+            {
+                CancelMenuHotkeyCaptures();
+                _pandemoniumKeyCapture=true;
+                SeasonOption("capture",1);
+                return;
+            }
+            if(id=="clear_key") {SeasonOption("movekey",1000);return;}
+            if(id=="opacity_minus") {SeasonOption("opacity",-1);return;}
+            if(id=="opacity_plus") {SeasonOption("opacity",1);return;}
+            if(Array.IndexOf(PandemoniumRows,id)>=0) SeasonOption(id,1);
+        }
+        private string PandemoniumValue(string value)
+        {
+            if(value==null) return "";
+            if(value=="Small" || value=="Normal" || value=="Big" || value=="Auto" || value=="None")
+                return T("pandemonium.value."+value.ToLowerInvariant(),value);
+            return DisplayText(value);
+        }
+        private void DrawPandemoniumRow(RectangleF row,int rowIndex,int part)
+        {
+            string id=PandemoniumRows[part], key="visual.pandemonium"+(part==0?"":"_"+id);
+            string title=T("help."+key+".title",PandemoniumTitles[part]);
+            string value=SeasonOption(id);
+            if(value==null) return;
+            (rowIndex%2==0?_bRow:_bRowAlt).DrawRectangle(row.Left,row.Top,row.Width,row.Height);
+            SetHoverHelpContext("cat:"+key,title);
+            RegisterHoverHelp("row",row);
+            const string prefix="visual:pandemonium:";
+            float textX=row.Left+(part==0?12f:44f);
+            var state=new RectangleF(row.Right-(part==0?202f:164f),row.Top+6f,156f,row.Height-12f);
+            float textRight=state.Left;
+            if(id=="movekey")
+            {
+                state.Width=102f;
+                var clear=new RectangleF(state.Right+4f,state.Top,50f,state.Height);
+                DrawGlossButton(clear,T("pandemonium.value.none","None"),value=="None",false,true);
+                RegisterToggleHit(prefix+"clear_key",clear);
+            }
+            if(id=="opacity")
+            {
+                var minus=new RectangleF(state.Left,state.Top,30f,state.Height);
+                var plus=new RectangleF(state.Right-30f,state.Top,30f,state.Height);
+                DrawGlossButton(minus,"-",false,false,true); DrawGlossButton(plus,"+",false,false,true);
+                RegisterToggleHit(prefix+"opacity_minus",minus); RegisterToggleHit(prefix+"opacity_plus",plus);
+                var center=new RectangleF(minus.Right+3f,state.Top,state.Width-66f,state.Height);
+                DrawGlossButton(center,value,false,false,false);
+            }
+            else
+            {
+                bool capture=id=="movekey" && _pandemoniumKeyCapture;
+                DrawGlossButton(state,capture?T("hud.text.press","PRESS"):PandemoniumValue(value),value=="ON"||capture,false,true);
+                RegisterToggleHit(prefix+id,state);
+            }
+            DrawOutlinedFittedText(part==0?_fRowTitle:_fRowText,part==0?_fRowTitleShadow:_fRowTextShadow,
+                _fSmall,_fSmallShadow,title,textX,row.Top+10f,Math.Max(40f,textRight-textX-8f));
+            if(part==0)
+            {
+                var expand=new RectangleF(row.Right-38f,row.Top+6f,30f,row.Height-12f);
+                DrawGlossButton(expand,_pandemoniumExpanded?"-":"+",_pandemoniumExpanded,false,true);
+                RegisterToggleHit(prefix+"expand",expand);
+            }
+        }
         private enum MainPanelKind
         {
             Updates = 0,
@@ -7116,13 +7244,14 @@ namespace Turbo.Plugins.s7o
 
         private List<MainPanelItem> BuildMainPanelItems()
         {
-            return new List<MainPanelItem>
+            var panels=new List<MainPanelItem>
             {
                 new MainPanelItem { Kind = MainPanelKind.Updates },
                 new MainPanelItem { Kind = MainPanelKind.AutoGem },
                 new MainPanelItem { Kind = MainPanelKind.AutoSnap },
                 new MainPanelItem { Kind = MainPanelKind.Hotkeys }
             };
+            return panels;
         }
 
         private float GetMainPanelHeight(MainPanelKind kind)
@@ -8118,6 +8247,7 @@ namespace Turbo.Plugins.s7o
                 if (!_autoLootEnabled)
                     _autoLootPaused = false;
 
+                plugin.WaitForBloodShards = _autoLootWaitShards;
                 plugin.ConfigureAutoLoot(
                     _autoLootEnabled,
                     _autoLootPrimals,
@@ -8277,6 +8407,7 @@ namespace Turbo.Plugins.s7o
                 case 7: _autoLootTrash = !_autoLootTrash; _status = "AUTO LOOT TRASH ITEMS: " + (_autoLootTrash ? "ON" : "OFF"); break;
                 case 8: _autoLootMaterials = !_autoLootMaterials; _status = "AUTO LOOT MATERIALS: " + (_autoLootMaterials ? "ON" : "OFF"); break;
                 case 9: _autoLootDeathsBreath = !_autoLootDeathsBreath; _status = "AUTO LOOT DEATH'S BREATH: " + (_autoLootDeathsBreath ? "ON" : "OFF"); break;
+                case 13: _autoLootWaitShards = !_autoLootWaitShards; break;
                 case 10: _autoLootTalkToUrshi = !_autoLootTalkToUrshi; _status = "AUTO LOOT TALK TO URSHI: " + (_autoLootTalkToUrshi ? "ON" : "OFF"); break;
                 default: return;
             }
@@ -8322,6 +8453,7 @@ namespace Turbo.Plugins.s7o
                 case 8: return _autoLootMaterials;
                 case 9: return _autoLootDeathsBreath;
                 case 10: return _autoLootTalkToUrshi;
+                case 13: return _autoLootWaitShards;
                 default: return false;
             }
         }
@@ -8444,6 +8576,7 @@ namespace Turbo.Plugins.s7o
                     _pestilenceRgkOculusHotkeyVk);
 
                 plugin.FuneraryPickWeaving = _pestilenceRgkWeave;
+                plugin.SaveLandOfTheDeadAfter90Percent = _pestilenceRgkSaveLotd;
                 plugin.BloodRushPortalAssist = _pestilenceRgkTravel;
                 plugin.SpaceCombatEnabled = _pestilenceRgkAutoAssist;
                 plugin.ShowTargetLineReticle = _pestilenceRgkShowTargetLineReticle;
@@ -8527,6 +8660,9 @@ namespace Turbo.Plugins.s7o
 
             switch (kind)
             {
+                case 25:
+                    SeasonOption("approach",1);
+                    return;
                 case 15:
                     _pestilenceRgkAutoSnap = !_pestilenceRgkAutoSnap;
                     _status = "PESTILENCE AUTOSNAP: " + (_pestilenceRgkAutoSnap ? "ON" : "OFF");
@@ -8534,6 +8670,10 @@ namespace Turbo.Plugins.s7o
                 case 21:
                     _pestilenceRgkWeave = !_pestilenceRgkWeave;
                     _status = T("help.macro.pestilence_rgk_weave.title", "Funerary Pick weaving") + " " + DisplayText(_pestilenceRgkWeave ? "ON" : "OFF");
+                    break;
+                case 24:
+                    _pestilenceRgkSaveLotd = !_pestilenceRgkSaveLotd;
+                    _status = T("help.macro.pestilence_rgk_save_lotd.title", "Save LotD at 90%") + " " + DisplayText(_pestilenceRgkSaveLotd ? "ON" : "OFF");
                     break;
                 case 23:
                     _pestilenceRgkTravel = !_pestilenceRgkTravel;
@@ -8693,9 +8833,11 @@ namespace Turbo.Plugins.s7o
 
             switch (kind)
             {
+                case 25: return DisplayText(SeasonOption("approach")??"OFF");
                 case 15: return _pestilenceRgkAutoSnap ? "ON" : "OFF";
                 case 1: return _pestilenceRgkAutoSiphon ? "ON" : "OFF";
                 case 21: return _pestilenceRgkWeave ? "ON" : "OFF";
+                case 24: return _pestilenceRgkSaveLotd ? "ON" : "OFF";
                 case 23: return _pestilenceRgkTravel ? "ON" : "OFF";
                 case 22: return _pestilenceRgkAutoAssist ? "ON" : "OFF";
                 case 2: return _pestilenceRgkNormalStacks.ToString(CultureInfo.InvariantCulture);
@@ -8739,9 +8881,11 @@ namespace Turbo.Plugins.s7o
         {
             switch (kind)
             {
+                case 25: return SeasonOption("approach")=="ON";
                 case 15: return _pestilenceRgkAutoSnap;
                 case 1: return _pestilenceRgkAutoSiphon;
                 case 21: return _pestilenceRgkWeave;
+                case 24: return _pestilenceRgkSaveLotd;
                 case 23: return _pestilenceRgkTravel;
                 case 22: return _pestilenceRgkAutoAssist;
                 case 4: return _pestilenceRgkLateRefreshAssist;
@@ -10993,10 +11137,44 @@ namespace Turbo.Plugins.s7o
         // VISUAL ACTION HANDLER
         // ════════════════════════════════════════════════════════════════════════
 
+        private void ApplyRiftLabels()
+        {
+            var info = FindPluginByTypeName("s7o_RiftInfo");
+            SetPluginBoolProperty(info, "ShowGreaterRiftKeys", _riftKeys);
+            SetPluginBoolProperty(info, "ShowBuffUptime", _riftUptime);
+        }
+
+        private void DrawRiftLabel(RectangleF r, int index, bool keys)
+        {
+            (index%2==0?_bRow:_bRowAlt).DrawRectangle(r.Left,r.Top,r.Width,r.Height);
+            var state = new RectangleF(r.Right-164f,r.Top+6f,156f,r.Height-12f);
+            string id = keys ? "riftkeys" : "riftuptime";
+            string title = T("help.visual."+id+".title", keys ? "Greater Rift Keys" : "Buff Uptime");
+            string desc = T("riftinfo."+id, keys ? "Show the Greater Rift Keystone count." : "Track and show buff uptime in rifts.");
+            SetHoverHelpContext("cat:visual."+id,title);
+            RegisterHoverHelp("row",r);
+            DrawOutlinedTextAt(_fRowTitle,_fRowTitleShadow,title,r.Left+12f,r.Top+8f);
+            var lines=WrapToggleDescription(desc,ApproxCharsForToggleDescription(Math.Max(40f,state.Left-r.Left-24f)),3);
+            for(int i=0;i<lines.Length&&i<3;i++) DrawOutlinedTextAt(_fRowText,_fRowTextShadow,lines[i],r.Left+12f,r.Top+29f+15f*i);
+            bool on=keys?_riftKeys:_riftUptime;
+            DrawGlossButton(state,DisplayText(on?"ON":"OFF"),on,false,true);
+            RegisterToggleHit("visual:riftinfo:"+id,state);
+        }
+
         private void HandleVisualAction(string action)
         {
             string[] p = action.Split(':');
             if (p.Length < 3) return;
+            if (p[1] == "riftinfo")
+            {
+                if (p[2]=="riftkeys") _riftKeys=!_riftKeys;
+                else if (p[2]=="riftuptime") _riftUptime=!_riftUptime;
+                else return;
+                ApplyRiftLabels();
+                SaveSettings();
+                return;
+            }
+            if (p[1] == "pandemonium") { FindSeasonModule(); HandlePandemoniumVisualAction(p[2]); return; }
             if (p[1] == "zoomaware") { HandleZoomAwareVisualAction(p); return; }
             if(p[1]=="minimap") {HandleMinimapAction(p);return;}
             if(p[1]=="mapviewer") {
@@ -13999,7 +14177,10 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             var mapControls=MapViewerControls();
             int mapRows=mapControls==null?0:(_mapViewerExpanded?2:1);
             // Count fixed rows, favorites, the favorites-end separator, and normal rows.
-            int totalItems = zoomRows+mapRows+(languageFeatureIndex >= 0 ? 1 : 0);
+            int riftRows = FindPluginByTypeName("s7o_RiftInfo")==null ? 0 : 2;
+            FindSeasonModule();
+            int pandemoniumRows=_seasonOptions==null?0:(_pandemoniumExpanded?PandemoniumRows.Length:1);
+            int totalItems = zoomRows+mapRows+riftRows+pandemoniumRows+(languageFeatureIndex >= 0 ? 1 : 0);
             if (languageFeatureIndex >= 0 && fexpanded[languageFeatureIndex])
                 totalItems += GetCustomVisualExpandedRowCount("hudlanguage");
             totalItems += (favIdx.Count > 0 ? 1 : 0);
@@ -14067,6 +14248,22 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                         itemIdx++;
                     }
                 }
+            }
+
+            for(int part=0;part<pandemoniumRows;part++,ri++,itemIdx++)
+            {
+                if(itemIdx<_visualScroll) continue;
+                if(drawY>=clipTop && drawY+VisualListSlotH<=clipBot)
+                    DrawPandemoniumRow(new RectangleF(x,drawY,w,VisualListSlotH-8f),ri,part);
+                drawY+=VisualListSlotH;
+            }
+
+            for (int part=0;part<riftRows;part++,ri++,itemIdx++)
+            {
+                if (itemIdx<_visualScroll) continue;
+                if (drawY>=clipTop && drawY+VisualListSlotH<=clipBot)
+                    DrawRiftLabel(new RectangleF(x,drawY,w,VisualListSlotH-8f),ri,part==0);
+                drawY+=VisualListSlotH;
             }
 
             // Favorites header
@@ -15429,6 +15626,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
         private void CancelMenuHotkeyCaptures()
         {
             EndWaveOfLightAssistCapture();
+            EndPandemoniumKeyCapture();
             EndZoomAwareKeyCapture();
             EndGenMonkHotkeyCapture();
             _capturingHotkey=false;_capturingHudHotkeyIdx=-1;
@@ -15648,6 +15846,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             AddAutoLootChildEntry(entries, "Normal Radius", "Idle pickup radius. Movement remains capped at 5 yards.", "auto_loot_normal_radius", 11);
             AddAutoLootChildEntry(entries, "Event Chests & Boss Radius", "Pickup radius after Rift Guardians and special event chests.", "auto_loot_event_radius", 12);
             AddAutoLootChildEntry(entries, "Talk to Urshi", "After post-rift loot cleanup, talk to Urshi so Auto Gem Upgrade can start.", "auto_loot_urshi", 10);
+            AddAutoLootChildEntry(entries, T("help.macro.auto_loot_shards.title","Blood Shards"), T("help.macro.auto_loot_shards.description","Wait for shards and delayed selected loot before talking to Urshi."), "auto_loot_shards", 13);
             AddAutoLootChildEntry(entries, "Primals", "Pick up primal ancient legendary/set items.", "auto_loot_primals", 1);
             AddAutoLootChildEntry(entries, "Ancients", "Pick up ancient legendary/set items.", "auto_loot_ancients", 2);
             AddAutoLootChildEntry(entries, "Legendaries", "Pick up normal legendary/set items and legendary potions.", "auto_loot_legendaries", 3);
@@ -15677,6 +15876,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             AddAutoLootChildItem(items, favoriteDisplay, "Normal Radius", "Idle pickup radius. Movement remains capped at 5 yards.", "auto_loot_normal_radius", 11);
             AddAutoLootChildItem(items, favoriteDisplay, "Event Chests & Boss Radius", "Pickup radius after Rift Guardians and special event chests.", "auto_loot_event_radius", 12);
             AddAutoLootChildItem(items, favoriteDisplay, "Talk to Urshi", "After post-rift loot cleanup, talk to Urshi so Auto Gem Upgrade can start.", "auto_loot_urshi", 10);
+            AddAutoLootChildItem(items, favoriteDisplay, T("help.macro.auto_loot_shards.title","Blood Shards"), T("help.macro.auto_loot_shards.description","Wait for shards and delayed selected loot before talking to Urshi."), "auto_loot_shards", 13);
             AddAutoLootChildItem(items, favoriteDisplay, "Primals", "Pick up primal ancient legendary/set items.", "auto_loot_primals", 1);
             AddAutoLootChildItem(items, favoriteDisplay, "Ancients", "Pick up ancient legendary/set items.", "auto_loot_ancients", 2);
             AddAutoLootChildItem(items, favoriteDisplay, "Legendaries", "Pick up normal legendary/set items and legendary potions.", "auto_loot_legendaries", 3);
@@ -15754,9 +15954,12 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
 
         private void AddPestilenceChildItems(List<MacroListItem> items, bool favoriteDisplay)
         {
+            if(SeasonOption("approach")!=null)
+                AddPestilenceChildItem(items,favoriteDisplay,T("help.macro.pestilence_rgk_seasonal_approach.title","Seasonal approach"),"","pestilence_rgk_seasonal_approach",25);
             AddPestilenceChildItem(items, favoriteDisplay, "AutoSnap", T("help.macro.pestilence_rgk_autosnap.short", "Aim at priority targets. Required for Auto Assist."), "pestilence_rgk_autosnap", 15);
             AddPestilenceChildItem(items, favoriteDisplay, "AutoSiphon", T("help.macro.pestilence_rgk_autosiphon.short", "Channel Siphon Blood to maintain Power Shift."), "pestilence_rgk_autosiphon", 1);
             AddPestilenceChildItem(items, favoriteDisplay, T("help.macro.pestilence_rgk_weave.title", "Funerary Pick weaving"), T("help.macro.pestilence_rgk_weave.short", "Alternate Lance and Siphon when needed."), "pestilence_rgk_weave", 21);
+            AddPestilenceChildItem(items, favoriteDisplay, T("help.macro.pestilence_rgk_save_lotd.title", "Save LotD at 90%"), T("help.macro.pestilence_rgk_save_lotd.short", "Group GRs only. Save LotD for the Guardian."), "pestilence_rgk_save_lotd", 24);
             AddPestilenceChildItem(items, favoriteDisplay, "Normal stacks", "Power Shift target without Power pylon.", "pestilence_rgk_normal_stacks", 2);
             AddPestilenceChildItem(items, favoriteDisplay, "Power stacks", "Power Shift target while Power pylon is active.", "pestilence_rgk_power_stacks", 3);
             AddPestilenceChildItem(items, favoriteDisplay, "Late refresh assist", "Allow late refresh pulses when AutoSiphon is off.", "pestilence_rgk_late_refresh", 4);
@@ -16105,7 +16308,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
 
         private static bool PestilenceHasDescription(int kind)
         {
-            return kind == 1 || kind == 15 || (kind >= 20 && kind <= 23);
+            return kind == 1 || kind == 15 || (kind >= 20 && kind <= 24);
         }
 
         private void DrawPestilenceChildRow(RectangleF r, MacroEntry entry, int rowIdx)
@@ -17779,6 +17982,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
         private void HideMenuStateOnly()
         {
             EndWaveOfLightAssistCapture();
+            EndPandemoniumKeyCapture();
             EndZoomAwareKeyCapture();
             EndGenMonkHotkeyCapture();
             DisposeMenuWheel();
@@ -20621,6 +20825,8 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 lines.Add(string.Empty);
                 lines.Add("VISIBLE=False"); // start closed after HUD restart
                 lines.Add("SHOW_DOT=" + _showDot);
+                lines.Add("RIFT_INFO_KEYS=" + _riftKeys);
+                lines.Add("RIFT_INFO_UPTIME=" + _riftUptime);
                 lines.Add("RIFT_INFO_OFFSET_Y=" + _riftInfoOffsetY.ToString(CultureInfo.InvariantCulture));
                 lines.Add("XP_TRACKER_ENABLED=" + _xpTrackerEnabled);
                 lines.Add("MINIMAP_EXPANDED=" + _minimapExpanded);
@@ -20855,6 +21061,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 lines.Add("AUTO_LOOT_TRASH=" + _autoLootTrash.ToString(CultureInfo.InvariantCulture));
                 lines.Add("AUTO_LOOT_MATERIALS=" + _autoLootMaterials.ToString(CultureInfo.InvariantCulture));
                 lines.Add("AUTO_LOOT_DEATHS_BREATH=" + _autoLootDeathsBreath.ToString(CultureInfo.InvariantCulture));
+                lines.Add("AUTO_LOOT_WAIT_SHARDS=" + _autoLootWaitShards);
                 lines.Add("AUTO_LOOT_TALK_TO_URSHI=" + _autoLootTalkToUrshi.ToString(CultureInfo.InvariantCulture));
                 lines.Add("AUTO_LOOT_NORMAL_RANGE=" + _autoLootNormalRangeYards.ToString(CultureInfo.InvariantCulture));
                 lines.Add("AUTO_LOOT_EVENT_RANGE=" + _autoLootEventRangeYards.ToString(CultureInfo.InvariantCulture));
@@ -20900,6 +21107,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 lines.Add("PESTILENCE_RGK_AUTOSNAP=" + _pestilenceRgkAutoSnap.ToString(CultureInfo.InvariantCulture));
                 lines.Add("PESTILENCE_RGK_AUTOSIPHON=" + _pestilenceRgkAutoSiphon.ToString(CultureInfo.InvariantCulture));
             lines.Add("PESTILENCE_RGK_WEAVE=" + _pestilenceRgkWeave.ToString(CultureInfo.InvariantCulture));
+            lines.Add("PESTILENCE_RGK_SAVE_LOTD=" + _pestilenceRgkSaveLotd.ToString(CultureInfo.InvariantCulture));
             lines.Add("PESTILENCE_RGK_TRAVEL=" + _pestilenceRgkTravel.ToString(CultureInfo.InvariantCulture));
             lines.Add("PESTILENCE_RGK_AUTO_ASSIST=" + _pestilenceRgkAutoAssist.ToString(CultureInfo.InvariantCulture));
                 lines.Add("PESTILENCE_RGK_LATE_REFRESH=" + _pestilenceRgkLateRefreshAssist.ToString(CultureInfo.InvariantCulture));
@@ -21171,6 +21379,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             bool settingsMigrationApplied = false;
             bool s7oVersionSettingFound = false;
             bool riftInfoOffsetFound = false;
+            _riftKeys = _riftUptime = true;
             _riftInfoOffsetY = 0;
             bool updateSavedS7oVersion = false;
             Version bundledVersion = Version.Parse(DefaultS7oVersion);
@@ -21232,6 +21441,8 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                         }
                     }
                     else if (key == "SHOW_DOT") _showDot = ParseBool(val, _showDot);
+                    else if (key == "RIFT_INFO_KEYS") _riftKeys=ParseBool(val,true);
+                    else if (key == "RIFT_INFO_UPTIME") _riftUptime=ParseBool(val,true);
                     else if (key == "RIFT_INFO_OFFSET_Y")
                     {
                         riftInfoOffsetFound = true;
@@ -21667,6 +21878,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                     {
                         _autoLootDeathsBreath = ParseBool(val, _autoLootDeathsBreath);
                     }
+                    else if (key == "AUTO_LOOT_WAIT_SHARDS") _autoLootWaitShards = ParseBool(val, false);
                     else if (string.Equals(key, "AUTO_LOOT_TALK_TO_URSHI", StringComparison.OrdinalIgnoreCase))
                     {
                         _autoLootTalkToUrshi = ParseBool(val, _autoLootTalkToUrshi);
@@ -21833,6 +22045,11 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                     {
                         bool tmp;
                         if (bool.TryParse(val, out tmp)) _pestilenceRgkWeave = tmp;
+                    }
+                    else if (string.Equals(key, "PESTILENCE_RGK_SAVE_LOTD", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool tmp;
+                        if (bool.TryParse(val, out tmp)) _pestilenceRgkSaveLotd = tmp;
                     }
                     else if (string.Equals(key, "PESTILENCE_RGK_TRAVEL", StringComparison.OrdinalIgnoreCase))
                     {
