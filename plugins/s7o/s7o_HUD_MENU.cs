@@ -23,7 +23,7 @@ namespace Turbo.Plugins.s7o
     public class s7o_HUD_MENU : BasePlugin, IKeyEventHandler, IAfterCollectHandler, IInGameWorldPainter, IInGameTopPainter, IMouseClickHandler, IMouseClickBlocker, INewAreaHandler
     {
         // Update this to the new GitHub release version when packaging the plugin pack.
-        private const string DefaultS7oVersion = "1.6.8";
+        private const string DefaultS7oVersion = "1.6.9";
 
         public bool MouseWheelScrollingEnabled = true;
         // Consume vertical wheel input over the HUD window. Set false to use the DirectInput-only reader.
@@ -769,7 +769,7 @@ namespace Turbo.Plugins.s7o
                 || _partyInspectorHotkeyCapture || _tipsPlayerMarkerHotkeyCapture
                 || _autoLootPauseHotkeyCapture || _pestilenceRgkJuggerHotkeyCapture
                 || _pestilenceRgkOculusHotkeyCapture || _inariusRgkJuggerHotkeyCapture
-                || _autoSkillKeybindCaptureSlot>=0 || _ttsCustomMessageHotkeyCaptureIndex>=0
+                || _autoSkillKeybindCaptureSlot>=0
                 || _asHotkeyCaptureActive.Any(x=>x) || _capturingHudHotkeyIdx>=0; }
         }
         private struct HoverHelpRegion
@@ -1227,6 +1227,7 @@ namespace Turbo.Plugins.s7o
         private int _pestilenceRgkPowerStacks = 6;
         private bool _pestilenceRgkAutoSnap = true;
         private bool _pestilenceRgkAutoSiphon = true;
+        private int _ordinaryHp=35,_hazardHp=100;
         private bool _pestilenceRgkWeave = true;
         private bool _pestilenceRgkSaveLotd = true;
         private bool _pestilenceRgkTravel = true;
@@ -1278,24 +1279,13 @@ namespace Turbo.Plugins.s7o
         private int _lastMacrosScrollDownTick = int.MinValue;
         private bool _globalTtsEnabled = true;
         private int _globalTtsVolume = 50;
-        private bool _ttsBroadcastExpanded = false;
-        private int _ttsCustomMessageHotkeyCaptureIndex = -1;
-        private int _ttsCustomMessageEditIndex = -1;
-        private bool _ttsCustomDefaultsSeeded = false;
-        private int _ttsCustomDefaultsSeedVersion = 0;
-        private bool _ttsPendingKeyboardAutoScroll = false;
-
-        private const int MaxTtsCustomMessages = 12;
-        private const int TtsCustomDefaultsCurrentVersion = 3;
-        private const int MaxTtsCustomMessageChars = 64;
-        private const char TtsKeyboardFakeSpaceChar = '\u00A0'; // legacy editor-space marker from prior builds
-        private const string TtsDuplicateLineSalt = "\u00A0";
         private const int TtsScrollStepPx = 42;
 
-        private string _lastTtsBroadcastNormalizedPayload = string.Empty;
-        private bool _ttsBroadcastDuplicateSaltOn = false;
 
         private int _ttsAlertsScrollPx = 0;
+        private static readonly string[] SeasonVoiceKeys={"voice0","voice1","voice2","voice3","voice4","voice5","voice6","voice7"};
+        private static readonly string[] SeasonVoiceNames={"Chickens","Frost Nova","Corpse Rain","Twisters","Geysers","Chests","Fire Ring","Meteors"};
+        private bool _seasonVoiceOpen;
         private int _ttsAlertsContentHeightPx = 0;
         private int _ttsAlertsViewportHeightPx = 0;
 
@@ -1308,18 +1298,6 @@ namespace Turbo.Plugins.s7o
         private int _lastTtsScrollUpTick = int.MinValue;
         private int _lastTtsScrollDownTick = int.MinValue;
 
-        private bool _ttsKeyboardCaps = false;
-        private bool _ttsKeyboardShiftOnce = false;
-
-        private sealed class TtsCustomMessage
-        {
-            public string Text = string.Empty;
-            public Key Hotkey = Key.Unknown;
-        }
-
-        private readonly List<TtsCustomMessage> _ttsCustomMessages = new List<TtsCustomMessage>();
-        private readonly List<bool> _ttsCustomHotkeyDownLatch = new List<bool>();
-        private readonly Dictionary<string, int> _ttsButtonFlashTicks = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, int> _visualButtonFlashTicks = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         private RectangleF _globalTtsSliderTrack = RectangleF.Empty;
         private RectangleF _globalTtsSliderThumb = RectangleF.Empty;
@@ -1918,7 +1896,6 @@ namespace Turbo.Plugins.s7o
                 _nextStartupPluginRefreshTick = int.MinValue;
             }
 
-            RunCustomTtsBroadcastHotkeys();
             UpdateMenuMouseWheel();
 
             bool active = CanBlockMenuClicks();
@@ -2155,27 +2132,6 @@ namespace Turbo.Plugins.s7o
                 return;
             }
 
-            if (_ttsCustomMessageHotkeyCaptureIndex >= 0)
-            {
-                if (IsCaptureCancelKey(keyEvent.Key))
-                {
-                    _ttsCustomMessageHotkeyCaptureIndex = -1;
-                    _status = "TTS HOTKEY CAPTURE CANCELLED";
-                    return;
-                }
-
-                int idx = _ttsCustomMessageHotkeyCaptureIndex;
-                _ttsCustomMessageHotkeyCaptureIndex = -1;
-
-                if (idx >= 0 && idx < _ttsCustomMessages.Count)
-                {
-                    _ttsCustomMessages[idx].Hotkey = keyEvent.Key;
-                    _status = "TTS HOTKEY SET TO " + CaptureKeyLabel(keyEvent.Key);
-                    SaveSettings();
-                }
-
-                return;
-            }
 
             if (_zbarbAutoSnapHotkeyCapture)
             {
@@ -3643,8 +3599,19 @@ namespace Turbo.Plugins.s7o
             if (action == "main:plugin:banner" || action == "toggles:plugin:banner" )
                 return TogglePluginByTypeName("BANNER SOUND", "s7o_BannerSoundPlugin", "BannerSoundPlugin");
 
+            if(action=="toggles:season:expand") { _seasonVoiceOpen=!_seasonVoiceOpen; return true; }
+            if(action!=null && action.StartsWith("toggles:season:timing:",StringComparison.Ordinal))
+            {
+                string[] parts=action.Split(':');
+                int slot;
+                if(parts.Length!=5 || !int.TryParse(parts[3],out slot) || slot<0 || slot>=SeasonVoiceKeys.Length ||
+                    (parts[4]!="minus" && parts[4]!="plus")) return false;
+                return SeasonOption(SeasonVoiceKeys[slot],parts[4]=="minus"?-1:1)!=null;
+            }
+            if(action=="toggles:season:reset") return SeasonOption("resetvoice",1)!=null;
+            if(action=="toggles:season:voice") return SeasonOption("voice",1)!=null;
             if (action == "main:plugin:ttsbroadcast" || action == "toggles:plugin:ttsbroadcast")
-                return TogglePluginByTypeName("TTS BROADCAST", "s7o_TTS_Broadcast");
+                return TogglePluginByTypeName(T("help.tts.party.title","GR Party Chat TTS"), "s7o_TTS_Broadcast");
 
             if (action == "main:plugin:party" || action == "toggles:plugin:party")
                 return TogglePluginByTypeName("PARTY INSPECTOR", "s7o_PartyInspector");
@@ -4182,11 +4149,6 @@ namespace Turbo.Plugins.s7o
                 return;
             }
 
-            if (action.StartsWith("tts:", StringComparison.OrdinalIgnoreCase))
-            {
-                HandleTtsCustomMessageAction(action);
-                return;
-            }
 
             if (action == "autoskill:keybinds:expand")
             {
@@ -4472,223 +4434,6 @@ namespace Turbo.Plugins.s7o
                 SetRiftMapGroupEnabled(group, enabled);
                 _status = "OPEN GR: " + group.Title + (enabled ? " selected" : " unselected");
             }
-        }
-
-        private void HandleTtsCustomMessageAction(string action)
-        {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(action))
-                    return;
-
-                if (action == "tts:expand")
-                {
-                    _ttsBroadcastExpanded = !_ttsBroadcastExpanded;
-                    SeedDefaultTtsCustomMessagesIfNeeded();
-                    EnsureAtLeastOneTtsCustomMessageRowIfExpanded();
-                    if (!_ttsBroadcastExpanded)
-                    {
-                        _ttsCustomMessageEditIndex = -1;
-                        _ttsCustomMessageHotkeyCaptureIndex = -1;
-                        _draggingTtsScrollThumb = false;
-                    }
-                    SaveSettings();
-                    return;
-                }
-
-                if (action == "tts:add")
-                {
-                    _ttsButtonFlashTicks["tts:add"] = Environment.TickCount;
-
-                    if (_ttsCustomMessages.Count < MaxTtsCustomMessages)
-                    {
-                        _ttsCustomMessages.Add(new TtsCustomMessage());
-                        SyncTtsCustomRuntimeLists();
-                        // ADD only adds a row. It must not open the keyboard.
-                        // The keyboard opens only when the user clicks the message text box.
-                        _ttsCustomMessageHotkeyCaptureIndex = -1;
-                        SaveSettings();
-                    }
-                    return;
-                }
-
-                if (action.StartsWith("tts:delete:", StringComparison.OrdinalIgnoreCase))
-                {
-                    int idx;
-                    if (int.TryParse(action.Substring("tts:delete:".Length), NumberStyles.Integer, CultureInfo.InvariantCulture, out idx) &&
-                        idx >= 0 && idx < _ttsCustomMessages.Count)
-                    {
-                        string deleteAction = "tts:delete:" + idx.ToString(CultureInfo.InvariantCulture);
-                        _ttsButtonFlashTicks[deleteAction] = Environment.TickCount;
-
-                        _ttsCustomMessages.RemoveAt(idx);
-                        SyncTtsCustomRuntimeLists();
-                        if (_ttsCustomMessageEditIndex == idx) _ttsCustomMessageEditIndex = -1;
-                        else if (_ttsCustomMessageEditIndex > idx) _ttsCustomMessageEditIndex--;
-                        if (_ttsCustomMessageHotkeyCaptureIndex == idx) _ttsCustomMessageHotkeyCaptureIndex = -1;
-                        else if (_ttsCustomMessageHotkeyCaptureIndex > idx) _ttsCustomMessageHotkeyCaptureIndex--;
-                        EnsureAtLeastOneTtsCustomMessageRowIfExpanded();
-                        SyncTtsCustomRuntimeLists();
-                        SaveSettings();
-                    }
-                    return;
-                }
-
-                if (action.StartsWith("tts:edit:", StringComparison.OrdinalIgnoreCase))
-                {
-                    int idx;
-                    if (int.TryParse(action.Substring("tts:edit:".Length), NumberStyles.Integer, CultureInfo.InvariantCulture, out idx) &&
-                        idx >= 0 && idx < _ttsCustomMessages.Count)
-                    {
-                        string editAction = "tts:edit:" + idx.ToString(CultureInfo.InvariantCulture);
-                        _ttsButtonFlashTicks[editAction] = Environment.TickCount;
-
-                        if (_ttsCustomMessageEditIndex == idx)
-                        {
-                            // Clicking the active message box again closes the keyboard, like DONE.
-                            _ttsCustomMessageEditIndex = -1;
-                            _ttsKeyboardShiftOnce = false;
-                            _ttsPendingKeyboardAutoScroll = false;
-                            SaveSettings();
-                            return;
-                        }
-
-                        _ttsCustomMessageEditIndex = idx;
-                        _ttsCustomMessageHotkeyCaptureIndex = -1;
-                        _ttsPendingKeyboardAutoScroll = true;
-                        SaveSettings();
-                        return;
-                    }
-                    return;
-                }
-
-                if (action.StartsWith("tts:reset:", StringComparison.OrdinalIgnoreCase))
-                {
-                    int idx;
-                    if (int.TryParse(action.Substring("tts:reset:".Length), NumberStyles.Integer, CultureInfo.InvariantCulture, out idx) &&
-                        idx >= 0 && idx < _ttsCustomMessages.Count)
-                    {
-                        string resetAction = "tts:reset:" + idx.ToString(CultureInfo.InvariantCulture);
-                        _ttsButtonFlashTicks[resetAction] = Environment.TickCount;
-                        _ttsCustomMessages[idx].Hotkey = Key.Unknown;
-                        if (_ttsCustomMessageHotkeyCaptureIndex == idx)
-                            _ttsCustomMessageHotkeyCaptureIndex = -1;
-
-                        _status = "TTS HOTKEY RESET";
-                        SaveSettings();
-                    }
-                    return;
-                }
-
-                if (action.StartsWith("tts:hotkey:", StringComparison.OrdinalIgnoreCase))
-                {
-                    int idx;
-                    if (int.TryParse(action.Substring("tts:hotkey:".Length), NumberStyles.Integer, CultureInfo.InvariantCulture, out idx) &&
-                        idx >= 0 && idx < _ttsCustomMessages.Count)
-                    {
-                        string hotkeyAction = "tts:hotkey:" + idx.ToString(CultureInfo.InvariantCulture);
-                        _ttsButtonFlashTicks[hotkeyAction] = Environment.TickCount;
-                        _ttsCustomMessageHotkeyCaptureIndex = idx;
-                        _ttsCustomMessageEditIndex = -1;
-                        _status = "PRESS TTS MESSAGE HOTKEY";
-                    }
-                    return;
-                }
-
-                if (action.StartsWith("tts:key:", StringComparison.OrdinalIgnoreCase))
-                {
-                    _ttsButtonFlashTicks[action] = Environment.TickCount;
-                    string token = action.Substring("tts:key:".Length);
-                    HandleTtsKeyboardToken(token);
-                    return;
-                }
-            }
-            catch
-            {
-                _status = "TTS MESSAGE ACTION FAILED";
-            }
-        }
-
-        private void HandleTtsKeyboardToken(string token)
-        {
-            if (_ttsCustomMessageEditIndex < 0 || _ttsCustomMessageEditIndex >= _ttsCustomMessages.Count)
-                return;
-
-            TtsCustomMessage msg = _ttsCustomMessages[_ttsCustomMessageEditIndex];
-            if (msg == null)
-                return;
-
-            if (string.Equals(token, "DONE", StringComparison.OrdinalIgnoreCase))
-            {
-                _ttsCustomMessageEditIndex = -1;
-                _ttsKeyboardShiftOnce = false;
-                SaveSettings();
-                return;
-            }
-
-            if (string.Equals(token, "SPACE", StringComparison.OrdinalIgnoreCase))
-            {
-                AppendTtsKeyboardText(msg, " ");
-                if (_ttsKeyboardShiftOnce)
-                    _ttsKeyboardShiftOnce = false;
-
-                SaveSettings();
-                return;
-            }
-
-            if (string.Equals(token, "CAPS", StringComparison.OrdinalIgnoreCase))
-            {
-                _ttsKeyboardCaps = !_ttsKeyboardCaps;
-                return;
-            }
-
-            if (string.Equals(token, "SHIFT", StringComparison.OrdinalIgnoreCase))
-            {
-                _ttsKeyboardShiftOnce = true;
-                return;
-            }
-
-            if (string.Equals(token, "BKSP", StringComparison.OrdinalIgnoreCase))
-            {
-                if (!string.IsNullOrEmpty(msg.Text))
-                    msg.Text = msg.Text.Substring(0, msg.Text.Length - 1);
-                SaveSettings();
-                return;
-            }
-
-            if (string.Equals(token, "CLR", StringComparison.OrdinalIgnoreCase))
-            {
-                msg.Text = string.Empty;
-                SaveSettings();
-                return;
-            }
-
-            bool upper = _ttsKeyboardCaps || _ttsKeyboardShiftOnce;
-            string add = TtsKeyboardTokenToText(token, upper);
-            if (_ttsKeyboardShiftOnce)
-                _ttsKeyboardShiftOnce = false;
-
-            if (string.IsNullOrEmpty(add))
-                return;
-
-            AppendTtsKeyboardText(msg, add);
-            SaveSettings();
-        }
-
-        private void AppendTtsKeyboardText(TtsCustomMessage msg, string add)
-        {
-            if (msg == null || string.IsNullOrEmpty(add))
-                return;
-
-            string current = msg.Text ?? string.Empty;
-
-            if (current.Length >= MaxTtsCustomMessageChars)
-                return;
-
-            msg.Text = current + add;
-
-            if (msg.Text.Length > MaxTtsCustomMessageChars)
-                msg.Text = msg.Text.Substring(0, MaxTtsCustomMessageChars);
         }
 
         private void HandlePluginsClick(MenuLayout layout, float x, float y)
@@ -8085,24 +7830,6 @@ namespace Turbo.Plugins.s7o
             return e >= 0 && e < 150;
         }
 
-        private bool IsTtsButtonFlashActive(string action)
-        {
-            try
-            {
-                int tick;
-                if (string.IsNullOrWhiteSpace(action))
-                    return false;
-
-                if (!_ttsButtonFlashTicks.TryGetValue(action, out tick))
-                    return false;
-
-                return IsFlashActive(tick);
-            }
-            catch
-            {
-                return false;
-            }
-        }
 
         private bool IsVisualButtonFlashAction(string action)
         {
@@ -8575,6 +8302,7 @@ namespace Turbo.Plugins.s7o
                     _pestilenceRgkJuggerHotkeyVk,
                     _pestilenceRgkOculusHotkeyVk);
 
+            plugin.OrdinaryAvoidanceHp=_ordinaryHp; plugin.HazardAvoidanceHp=_hazardHp;
                 plugin.FuneraryPickWeaving = _pestilenceRgkWeave;
                 plugin.SaveLandOfTheDeadAfter90Percent = _pestilenceRgkSaveLotd;
                 plugin.BloodRushPortalAssist = _pestilenceRgkTravel;
@@ -8660,6 +8388,10 @@ namespace Turbo.Plugins.s7o
 
             switch (kind)
             {
+                case 26: SeasonOption("boss",1);return;
+                case 27: _ordinaryHp=(_ordinaryHp+5)%105;break;
+                case 29: SeasonOption("percent",1);return;
+                case 28: _hazardHp=(_hazardHp+5)%105;break;
                 case 25:
                     SeasonOption("approach",1);
                     return;
@@ -8717,7 +8449,7 @@ namespace Turbo.Plugins.s7o
                     break;
                 case 10:
                     _pestilenceRgkJuggerHotkeyEnabled = !_pestilenceRgkJuggerHotkeyEnabled;
-                    _status = "PESTILENCE ELITE CYCLING: " + (_pestilenceRgkJuggerHotkeyEnabled ? "ON" : "OFF");
+                    _status = T("help.macro.pestilence_rgk_jugger_lock.title","Trash / Elite cycling")+" : " + (_pestilenceRgkJuggerHotkeyEnabled ? "ON" : "OFF");
                     break;
                 case 11:
                     BeginPestilenceJuggerHotkeyCapture();
@@ -8790,7 +8522,7 @@ namespace Turbo.Plugins.s7o
 
             _pestilenceRgkOculusHotkeyCapture = false;
             _pestilenceRgkJuggerHotkeyCapture = true;
-            _status = "PRESS PESTILENCE ELITE CYCLING HOTKEY";
+            _status = T("help.macro.pestilence_rgk_jugger_hotkey.title","Trash / Elite hotkey")+" …";
         }
 
         private void BeginPestilenceOculusHotkeyCapture()
@@ -8833,6 +8565,10 @@ namespace Turbo.Plugins.s7o
 
             switch (kind)
             {
+                case 26:return SeasonOption("boss")??"OFF";
+                case 27:return _ordinaryHp+"%";
+                case 29:return SeasonOption("percent")??"97%";
+                case 28:return _hazardHp+"%";
                 case 25: return DisplayText(SeasonOption("approach")??"OFF");
                 case 15: return _pestilenceRgkAutoSnap ? "ON" : "OFF";
                 case 1: return _pestilenceRgkAutoSiphon ? "ON" : "OFF";
@@ -8881,6 +8617,10 @@ namespace Turbo.Plugins.s7o
         {
             switch (kind)
             {
+                case 26:return SeasonOption("boss")=="ON";
+                case 27:return _ordinaryHp>0;
+                case 29:return SeasonOption("approach")=="ON";
+                case 28:return _hazardHp>0;
                 case 25: return SeasonOption("approach")=="ON";
                 case 15: return _pestilenceRgkAutoSnap;
                 case 1: return _pestilenceRgkAutoSiphon;
@@ -9471,12 +9211,14 @@ namespace Turbo.Plugins.s7o
 
         private void DrawTogglePluginButtonRow(RectangleF r, string title, string description, string actionKey, params string[] typeNames)
         {
+            IPlugin plugin = FindPluginByTypeName(typeNames);
+            DrawTtsOptionRow(r,title,description,actionKey,plugin!=null,plugin!=null && SafePluginEnabled(plugin));
+        }
+
+        private void DrawTtsOptionRow(RectangleF r,string title,string description,string actionKey,bool installed,bool enabled,bool expandVoice=false)
+        {
             SetHoverHelpContext(actionKey,DisplayText(title));
             RegisterHoverHelp("row",r);
-            IPlugin plugin = FindPluginByTypeName(typeNames);
-            bool installed = plugin != null;
-            bool enabled   = installed && SafePluginEnabled(plugin);
-
             (enabled ? _bRow : _bRowAlt).DrawRectangle(r.Left, r.Top, r.Width, r.Height);
 
             const float stateW = 146f;
@@ -9485,6 +9227,14 @@ namespace Turbo.Plugins.s7o
 
             float textX = r.Left + 12f;
             float textRight = stateR.Left - 12f;
+            if(expandVoice)
+            {
+                var exp=new RectangleF(stateR.Left-44f,stateR.Top,38f,stateR.Height);
+                DrawGlossButton(exp,_seasonVoiceOpen?"-":"+",_seasonVoiceOpen,false,false);
+                RegisterToggleHit("toggles:season:expand",exp);
+                RegisterHoverHelp("toggles:season:expand",exp);
+                textRight-=44f;
+            }
             float textW = Math.Max(40f, textRight - textX);
 
             DrawOutlinedFittedText(_fRowTitle, _fRowTitleShadow, _fRowText, _fRowTextShadow,
@@ -15630,7 +15380,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             EndZoomAwareKeyCapture();
             EndGenMonkHotkeyCapture();
             _capturingHotkey=false;_capturingHudHotkeyIdx=-1;
-            _ttsCustomMessageHotkeyCaptureIndex=-1;_autoSkillKeybindCaptureSlot=-1;
+            _autoSkillKeybindCaptureSlot=-1;
             _zbarbAutoSnapHotkeyCapture=_autoLootPauseHotkeyCapture=false;
             _playerCoeHotkeyCapture=_playerCoeElementHotkeyCapture=_playerBuffsHotkeyCapture=false;
             _partyInspectorHotkeyCapture=_tipsPlayerMarkerHotkeyCapture=_minimapHotkeyCapture=false;
@@ -15955,7 +15705,12 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
         private void AddPestilenceChildItems(List<MacroListItem> items, bool favoriteDisplay)
         {
             if(SeasonOption("approach")!=null)
-                AddPestilenceChildItem(items,favoriteDisplay,T("help.macro.pestilence_rgk_seasonal_approach.title","Seasonal approach"),"","pestilence_rgk_seasonal_approach",25);
+                AddPestilenceChildItem(items,favoriteDisplay,T("help.macro.pestilence_rgk_seasonal_approach.title","Seasonal approach"),T("help.macro.pestilence_rgk_seasonal_approach.description","Hold the Assist hotkey to move close to elites and hit them with the next seasonal effect."),"pestilence_rgk_seasonal_approach",25);
+            if(SeasonOption("percent")!=null) AddPestilenceChildItem(items,favoriteDisplay,T("help.macro.pestilence_rgk_approach_percent.title","Seasonal approach %"),T("help.macro.pestilence_rgk_approach_percent.description","Set the percentage of the next kill goal at which you move in. Lower means earlier."),"pestilence_rgk_approach_percent",29);
+            if(SeasonOption("boss")!=null)
+                AddPestilenceChildItem(items,favoriteDisplay,T("help.macro.pestilence_rgk_boss.title","Boss approach"),T("help.macro.pestilence_rgk_boss.description","Moves close to the Rift Guardian when nearby enemies can trigger the next seasonal effect."),"pestilence_rgk_boss",26);
+            AddPestilenceChildItem(items,favoriteDisplay,T("help.macro.pestilence_rgk_damage_hp.title","Avoidance: Normal Damage"),T("help.macro.pestilence_rgk_damage_hp.description","Fire Chains, Frozen Pulse and health loss from Electrified or unknown sources. Burst protection stays on above the threshold unless set to 0%. Set both to 0% to disable dodging."),"pestilence_rgk_damage_hp",27);
+            AddPestilenceChildItem(items,favoriteDisplay,T("help.macro.pestilence_rgk_hazard_hp.title","Avoidance: High Damage"),T("help.macro.pestilence_rgk_hazard_hp.description","Molten and Grotesque explosions, Arcane Sentry cores and large Orbiter cores. Click to add 5%. After 100% comes 0% (off)."),"pestilence_rgk_hazard_hp",28);
             AddPestilenceChildItem(items, favoriteDisplay, "AutoSnap", T("help.macro.pestilence_rgk_autosnap.short", "Aim at priority targets. Required for Auto Assist."), "pestilence_rgk_autosnap", 15);
             AddPestilenceChildItem(items, favoriteDisplay, "AutoSiphon", T("help.macro.pestilence_rgk_autosiphon.short", "Channel Siphon Blood to maintain Power Shift."), "pestilence_rgk_autosiphon", 1);
             AddPestilenceChildItem(items, favoriteDisplay, T("help.macro.pestilence_rgk_weave.title", "Funerary Pick weaving"), T("help.macro.pestilence_rgk_weave.short", "Alternate Lance and Siphon when needed."), "pestilence_rgk_weave", 21);
@@ -15967,8 +15722,8 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             AddPestilenceChildItem(items, favoriteDisplay, "Trash fallback", "Target close trash/high-value trash only after elite leaders are gone.", "pestilence_rgk_trash_fallback", 7);
             AddPestilenceChildItem(items, favoriteDisplay, "Target range", "Target selection range in yards.", "pestilence_rgk_target_range", 8);
             AddPestilenceChildItem(items, favoriteDisplay, "Cursor restore", "Restore cursor after short Pestilence target-assist holds.", "pestilence_rgk_cursor_restore", 9);
-            AddPestilenceChildItem(items, favoriteDisplay, "Juggernaut / Elite cycling", "Hotkey locks/cycles elites by lowest HP first; orange 10y Juggernaut ring, green 5y elite ring.", "pestilence_rgk_jugger_lock", 10);
-            AddPestilenceChildItem(items, favoriteDisplay, "Elite cycle hotkey", "Click to change the Juggernaut / Elite cycling hotkey.", "pestilence_rgk_jugger_hotkey", 11);
+            AddPestilenceChildItem(items, favoriteDisplay, T("help.macro.pestilence_rgk_jugger_lock.title","Trash / Elite cycling"), T("help.macro.pestilence_rgk_jugger_lock.description","CTRL by default. Press once for weak trash, then Juggernaut if present, then other elites by lowest HP%, then auto."), "pestilence_rgk_jugger_lock", 10);
+            AddPestilenceChildItem(items, favoriteDisplay, T("help.macro.pestilence_rgk_jugger_hotkey.title","Trash / Elite hotkey"), T("help.macro.pestilence_rgk_jugger_hotkey.description","Click to rebind. Esc cancels. CTRL by default. Press once for weak trash, then Juggernaut if present, then other elites by lowest HP%, then auto."), "pestilence_rgk_jugger_hotkey", 11);
             AddPestilenceChildItem(items, favoriteDisplay, T("help.macro.pestilence_rgk_auto_assist.title", "Auto Assist"), T("help.macro.pestilence_rgk_auto_assist.short", "Hold the assist key to fight and dodge."), "pestilence_rgk_auto_assist", 22);
             AddPestilenceChildItem(items, favoriteDisplay, T("help.macro.pestilence_rgk_oculus_hotkey.title", "Auto Assist hotkey"), T("help.macro.pestilence_rgk_oculus_hotkey.short", "Set the assist key. Default is Space."), "pestilence_rgk_oculus_hotkey", 20);
             AddPestilenceChildItem(items, favoriteDisplay, T("help.macro.pestilence_rgk_travel.title", "Blood Rush travel"), T("help.macro.pestilence_rgk_travel.short", "Hold Blood Rush to use doors and portals."), "pestilence_rgk_travel", 23);
@@ -16308,7 +16063,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
 
         private static bool PestilenceHasDescription(int kind)
         {
-            return kind == 1 || kind == 15 || (kind >= 20 && kind <= 24);
+            return kind == 1 || kind == 10 || kind == 11 || kind == 15 || (kind >= 20 && kind <= 24) || (kind>=26 && kind<=29);
         }
 
         private void DrawPestilenceChildRow(RectangleF r, MacroEntry entry, int rowIdx)
@@ -16751,11 +16506,52 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             y += rowH + gap;
             contentBottom = Math.Max(contentBottom, y + _ttsAlertsScrollPx - viewport.Top);
 
-            DrawTtsBroadcastExpandedRow(
-                new RectangleF(viewport.Left, y, viewport.Width, rowH),
-                detail,
-                viewport,
-                ref contentBottom);
+            var partyR=new RectangleF(viewport.Left,y,viewport.Width,rowH);
+            if(FullyInsideViewport(partyR,viewport))
+                DrawTogglePluginButtonRow(partyR,T("help.tts.party.title","GR Party Chat TTS"),
+                    T("hud.party_gr.description","Reads party chat aloud only during Greater Rifts."),
+                    "toggles:plugin:ttsbroadcast","s7o_TTS_Broadcast");
+            contentBottom=Math.Max(contentBottom,partyR.Bottom+_ttsAlertsScrollPx-viewport.Top);
+            string seasonVoice=SeasonOption("voice");
+            if(seasonVoice!=null)
+            {
+                string timing=SeasonOption(SeasonVoiceKeys[0]);
+                var voiceRow=new RectangleF(viewport.Left,partyR.Bottom+gap,viewport.Width,rowH);
+                if(FullyInsideViewport(voiceRow,viewport))
+                {
+                    DrawTtsOptionRow(voiceRow,T("help.tts.season.title","Seasonal Effect TTS"),
+                        T("hud.season_tts.description","Announces the next effect at your chosen stack count of its kill goal."),"toggles:season:voice",true,seasonVoice=="ON",timing!=null);
+                }
+                contentBottom=Math.Max(contentBottom,voiceRow.Bottom+_ttsAlertsScrollPx-viewport.Top);
+                if(timing!=null && _seasonVoiceOpen) for(int slot=0;slot<SeasonVoiceKeys.Length;slot++)
+                {
+                    var child=new RectangleF(voiceRow.Left+16f,voiceRow.Bottom+4f+slot*52f,voiceRow.Width-16f,48f);
+                    if(FullyInsideViewport(child,viewport))
+                    {
+                        string caption=T("hud.season_voice."+slot,SeasonVoiceNames[slot]);
+                        string rowAction="toggles:season:timing:"+slot;
+                        string value=slot==0?timing:SeasonOption(SeasonVoiceKeys[slot]);
+                        SetHoverHelpContext(rowAction,caption);
+                        RegisterHoverHelp("row",child);
+                        _bRowAlt.DrawRectangle(child.Left,child.Top,child.Width,child.Height);
+                        DrawOutlinedFittedText(_fRowTitle,_fRowTitleShadow,_fRowText,_fRowTextShadow,
+                            caption,child.Left+12f,child.Top+13f,Math.Max(30f,child.Width-204f));
+                        DrawToggleStepper(new RectangleF(child.Right-176f,child.Top+6f,168f,36f),value??"OFF",
+                            rowAction+":minus",rowAction+":plus",value!=null,30f,4f);
+                    }
+                    contentBottom=Math.Max(contentBottom,child.Bottom+_ttsAlertsScrollPx-viewport.Top);
+                }
+                if(timing!=null && _seasonVoiceOpen)
+                {
+                    var reset=new RectangleF(voiceRow.Left+16f,voiceRow.Bottom+4f+SeasonVoiceKeys.Length*52f,voiceRow.Width-16f,40f);
+                    if(FullyInsideViewport(reset,viewport))
+                    {
+                        DrawGlossButton(reset,T("hud.season_voice_reset","Reset to defaults"),false,false,true);
+                        RegisterToggleHit("toggles:season:reset",reset);
+                    }
+                    contentBottom=Math.Max(contentBottom,reset.Bottom+_ttsAlertsScrollPx-viewport.Top);
+                }
+            }
 
             _ttsAlertsViewportHeightPx = (int)Math.Ceiling(viewport.Height);
             _ttsAlertsContentHeightPx = Math.Max(0, (int)Math.Ceiling(contentBottom));
@@ -16766,304 +16562,6 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             DrawTtsAlertsScrollbar(detail, viewport);
             _bPaneBorder.DrawRectangle(detail.Left, detail.Top, detail.Width, detail.Height);
                     _hoverHelpClip=RectangleF.Empty;
-        }
-
-
-        private void DrawTtsBroadcastExpandedRow(RectangleF r, RectangleF detail, RectangleF viewport, ref float contentBottom)
-        {
-            IPlugin plugin = FindPluginByTypeName("s7o_TTS_Broadcast");
-            bool installed = plugin != null;
-            bool enabled = installed && SafePluginEnabled(plugin);
-
-            if (FullyInsideViewport(r, viewport))
-            {
-                SetHoverHelpContext("cat:tts.broadcast",DisplayText("TTS Broadcast"));
-                RegisterHoverHelp("row",r);
-                (enabled ? _bRow : _bRowAlt).DrawRectangle(r.Left, r.Top, r.Width, r.Height);
-
-                const float stateW = 146f;
-                const float expandW = 38f;
-                const float gap = 8f;
-
-                RectangleF stateR = new RectangleF(r.Right - stateW - 8f, r.Top + 6f, stateW, Math.Max(34f, r.Height - 12f));
-                RectangleF expandR = new RectangleF(stateR.Left - expandW - gap, r.Top + 6f, expandW, Math.Max(34f, r.Height - 12f));
-
-                float textX = r.Left + 12f;
-                float textRight = expandR.Left - 12f;
-                float textW = Math.Max(40f, textRight - textX);
-
-                DrawOutlinedFittedText(_fRowTitle, _fRowTitleShadow, _fRowText, _fRowTextShadow,
-                    "TTS Broadcast", textX, r.Top + 8f, textW);
-
-                string[] lines = WrapToggleDescription("Type \".tts message\" in chat, or add hotkey messages below.", ApproxCharsForToggleDescription(textW), 3);
-                if (lines.Length > 0) DrawOutlinedTextAt(_fRowText, _fRowTextShadow, lines[0], textX, r.Top + 29f);
-                if (lines.Length > 1) DrawOutlinedTextAt(_fRowText, _fRowTextShadow, lines[1], textX, r.Top + 44f);
-                if (lines.Length > 2) DrawOutlinedTextAt(_fRowText, _fRowTextShadow, lines[2], textX, r.Top + 59f);
-
-                DrawGlossButton(expandR, _ttsBroadcastExpanded ? "-" : "+", _ttsBroadcastExpanded, false, true);
-                RegisterToggleHit("tts:expand", expandR);
-
-                string state = installed ? (enabled ? "ON" : "OFF") : "NOT INSTALLED";
-                DrawGlossButton(stateR, state, enabled, false, false);
-                if (installed)
-                    RegisterToggleHit("toggles:plugin:ttsbroadcast", stateR);
-            }
-
-            contentBottom = Math.Max(contentBottom, r.Bottom + _ttsAlertsScrollPx - viewport.Top);
-
-            if (!_ttsBroadcastExpanded)
-                return;
-
-            SeedDefaultTtsCustomMessagesIfNeeded();
-            EnsureAtLeastOneTtsCustomMessageRowIfExpanded();
-            TrimTtsCustomMessages();
-
-            float y = r.Bottom + 8f;
-            float left = r.Left + 12f;
-            float right = r.Right - 8f;
-            float rowH = 36f;
-
-            RectangleF addR = new RectangleF(left, y, 72f, 30f);
-            if (FullyInsideViewport(addR, viewport))
-            {
-                DrawGlossButton(addR, "ADD", IsTtsButtonFlashActive("tts:add"), false, true);
-
-                if (_ttsCustomMessages.Count < MaxTtsCustomMessages)
-                    RegisterToggleHit("tts:add", addR);
-            }
-
-            y += 38f;
-            contentBottom = Math.Max(contentBottom, y + _ttsAlertsScrollPx - viewport.Top);
-
-            for (int i = 0; i < _ttsCustomMessages.Count; i++)
-            {
-                TtsCustomMessage msg = _ttsCustomMessages[i];
-                if (msg == null)
-                    continue;
-
-                RectangleF rowR = new RectangleF(left, y, Math.Max(1f, right - left), rowH);
-
-                DrawTtsCustomMessageRowIfVisible(i, rowR, viewport);
-
-                y += rowH + 6f;
-                contentBottom = Math.Max(contentBottom, y + _ttsAlertsScrollPx - viewport.Top);
-
-                if (_ttsCustomMessageEditIndex == i)
-                {
-                    RectangleF keyboardR = new RectangleF(left, y + 2f, Math.Max(1f, right - left), 148f);
-                    RectangleF targetR = RectangleF.Union(rowR, keyboardR);
-
-                    float keyboardContentBottom = keyboardR.Bottom + _ttsAlertsScrollPx - viewport.Top + 10f;
-                    int anticipatedContentHeightPx = Math.Max(
-                        _ttsAlertsContentHeightPx,
-                        (int)Math.Ceiling(Math.Max(contentBottom, keyboardContentBottom)));
-
-                    if (_ttsPendingKeyboardAutoScroll)
-                    {
-                        _ttsPendingKeyboardAutoScroll = false;
-
-                        if (AutoScrollTtsRectIntoView(targetR, viewport, anticipatedContentHeightPx))
-                        {
-                            contentBottom = Math.Max(contentBottom, keyboardContentBottom);
-                            return;
-                        }
-                    }
-
-                    if (FullyInsideViewport(keyboardR, viewport))
-                        DrawTtsMiniKeyboard(keyboardR, viewport);
-
-                    y = keyboardR.Bottom + 10f;
-                    contentBottom = Math.Max(contentBottom, y + _ttsAlertsScrollPx - viewport.Top);
-                }
-            }
-
-            contentBottom = Math.Max(contentBottom, y + _ttsAlertsScrollPx - viewport.Top);
-        }
-
-        private void DrawTtsCustomMessageRowIfVisible(int i, RectangleF rowR, RectangleF viewport)
-        {
-            if (!FullyInsideViewport(rowR, viewport))
-                return;
-
-            if (i < 0 || i >= _ttsCustomMessages.Count)
-                return;
-
-            SetHoverHelpContext("cat:tts.broadcast",DisplayText("TTS Broadcast"));
-            RegisterHoverHelp("row",rowR);
-            TtsCustomMessage msg = _ttsCustomMessages[i];
-            if (msg == null)
-                return;
-
-            RectangleF delR = new RectangleF(rowR.Left, rowR.Top + 3f, 32f, rowR.Height - 6f);
-
-            const float resetW = 54f;
-            const float hotW = 76f;
-            const float btnGap = 6f;
-
-            RectangleF resetR = new RectangleF(rowR.Right - resetW, rowR.Top + 3f, resetW, rowR.Height - 6f);
-            RectangleF hotR = new RectangleF(resetR.Left - hotW - btnGap, rowR.Top + 3f, hotW, rowR.Height - 6f);
-            RectangleF editR = new RectangleF(delR.Right + 8f, rowR.Top + 3f, Math.Max(50f, hotR.Left - delR.Right - 16f), rowR.Height - 6f);
-
-            string deleteAction = "tts:delete:" + i.ToString(CultureInfo.InvariantCulture);
-            DrawGlossButton(delR, "X", IsTtsButtonFlashActive(deleteAction), true, true);
-            RegisterToggleHit(deleteAction, delR);
-
-            bool editing = _ttsCustomMessageEditIndex == i;
-            string text = GetTtsMessageEditDisplayText(msg.Text, editing);
-            string editAction = "tts:edit:" + i.ToString(CultureInfo.InvariantCulture);
-
-            DrawGlossButton(editR, string.Empty, editing || IsTtsButtonFlashActive(editAction), false, true);
-            DrawOutlinedTextAt(
-                _fRowText,
-                _fRowTextShadow,
-                TrimRightPreserveSpaces(text, ApproxCharsForWidth(editR.Width - 12f, 5.8f)),
-                editR.Left + 7f,
-                editR.Top + 7f);
-
-            RegisterToggleHit(editAction, editR);
-
-            bool capturing = _ttsCustomMessageHotkeyCaptureIndex == i;
-            string hk = capturing ? "PRESS" : (msg.Hotkey == Key.Unknown ? "SET" : CaptureKeyLabel(msg.Hotkey));
-            string hotkeyAction = "tts:hotkey:" + i.ToString(CultureInfo.InvariantCulture);
-
-            DrawGlossButton(hotR, hk, capturing || IsTtsButtonFlashActive(hotkeyAction), false, true);
-            RegisterToggleHit(hotkeyAction, hotR);
-
-            string resetAction = "tts:reset:" + i.ToString(CultureInfo.InvariantCulture);
-            DrawGlossButton(resetR, "RST", IsTtsButtonFlashActive(resetAction), false, true);
-            RegisterToggleHit(resetAction, resetR);
-        }
-
-        private static string GetTtsMessageEditDisplayText(string text, bool editing)
-        {
-            string s = text ?? string.Empty;
-            s = s.Replace('\u00A0', ' ');
-
-            if (!editing)
-                return string.IsNullOrEmpty(s) ? "message text..." : s;
-
-            // Blinking underscore caret. When hidden, keep one blank character so
-            // trailing spaces still visibly move the cursor position.
-            bool showCaret = ((Environment.TickCount / 500) & 1) == 0;
-            return s + (showCaret ? "_" : " ");
-        }
-
-        private static string TrimRightPreserveSpaces(string text, int maxChars)
-        {
-            if (string.IsNullOrEmpty(text))
-                return string.Empty;
-
-            if (maxChars <= 0)
-                return string.Empty;
-
-            if (text.Length <= maxChars)
-                return text;
-
-            if (maxChars <= 1)
-                return text.Substring(0, maxChars);
-
-            return text.Substring(0, maxChars - 1) + "…";
-        }
-
-        private void DrawTtsMiniKeyboard(RectangleF area, RectangleF viewport)
-        {
-            if (area.Height <= 16f)
-                return;
-
-            string[][] rows = new string[][]
-            {
-                new string[] { "CAPS", "SHIFT", "Backspace", "Clear", "DONE" },
-                new string[] { "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P" },
-                new string[] { "A", "S", "D", "F", "G", "H", "J", "K", "L" },
-                new string[] { "Z", "X", "C", "V", "B", "N", "M" },
-                new string[] { "SPACE", ".", ",", "!", "?", "'", "-", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" },
-            };
-
-            float y = area.Top;
-            float keyH = 25f;
-            float gap = 4f;
-
-            for (int r = 0; r < rows.Length; r++)
-            {
-                string[] row = rows[r];
-                float totalUnits = 0f;
-                for (int i = 0; i < row.Length; i++)
-                    totalUnits += TtsKeyboardKeyUnits(row[i]);
-
-                float keyW = Math.Max(18f, (area.Width - gap * Math.Max(0, row.Length - 1)) / Math.Max(1f, totalUnits));
-                float x = area.Left;
-
-                for (int i = 0; i < row.Length; i++)
-                {
-                    string label = row[i];
-                    float w = keyW * TtsKeyboardKeyUnits(label);
-                    RectangleF keyR = new RectangleF(x, y, w, keyH);
-
-                    if (FullyInsideViewport(keyR, viewport))
-                    {
-                        bool active =
-                            (string.Equals(label, "CAPS", StringComparison.OrdinalIgnoreCase) && _ttsKeyboardCaps) ||
-                            (string.Equals(label, "SHIFT", StringComparison.OrdinalIgnoreCase) && _ttsKeyboardShiftOnce);
-
-                        string keyAction = "tts:key:" + TtsKeyboardToken(label);
-                        bool flash = IsTtsButtonFlashActive(keyAction);
-
-                        DrawGlossButton(keyR, label, active || flash, false, true);
-                        RegisterToggleHit(keyAction, keyR);
-                    }
-
-                    x += w + gap;
-                }
-
-                y += keyH + gap;
-                if (y > area.Bottom - keyH)
-                    break;
-            }
-        }
-
-        private static float TtsKeyboardKeyUnits(string label)
-        {
-            if (string.Equals(label, "CAPS", StringComparison.OrdinalIgnoreCase)) return 1.8f;
-            if (string.Equals(label, "SHIFT", StringComparison.OrdinalIgnoreCase)) return 2.0f;
-            if (string.Equals(label, "SPACE", StringComparison.OrdinalIgnoreCase)) return 2.6f;
-            if (string.Equals(label, "Backspace", StringComparison.OrdinalIgnoreCase)) return 2.7f;
-            if (string.Equals(label, "Clear", StringComparison.OrdinalIgnoreCase)) return 1.8f;
-            if (string.Equals(label, "BKSP", StringComparison.OrdinalIgnoreCase)) return 2.7f;
-            if (string.Equals(label, "DONE", StringComparison.OrdinalIgnoreCase)) return 1.8f;
-            if (string.Equals(label, "CLR", StringComparison.OrdinalIgnoreCase)) return 1.8f;
-            return 1.0f;
-        }
-
-        private static string TtsKeyboardToken(string label)
-        {
-            if (string.Equals(label, "Backspace", StringComparison.OrdinalIgnoreCase)) return "BKSP";
-            if (string.Equals(label, "Clear", StringComparison.OrdinalIgnoreCase)) return "CLR";
-            if (label == ".") return "DOT";
-            if (label == ",") return "COMMA";
-            if (label == "!") return "BANG";
-            if (label == "?") return "QUESTION";
-            if (label == "'") return "APOS";
-            if (label == "-") return "DASH";
-            return label;
-        }
-
-        private static string TtsKeyboardTokenToText(string token, bool upper)
-        {
-            if (string.Equals(token, "SPACE", StringComparison.OrdinalIgnoreCase)) return " ";
-            if (string.Equals(token, "DOT", StringComparison.OrdinalIgnoreCase)) return ".";
-            if (string.Equals(token, "COMMA", StringComparison.OrdinalIgnoreCase)) return ",";
-            if (string.Equals(token, "BANG", StringComparison.OrdinalIgnoreCase)) return "!";
-            if (string.Equals(token, "QUESTION", StringComparison.OrdinalIgnoreCase)) return "?";
-            if (string.Equals(token, "APOS", StringComparison.OrdinalIgnoreCase)) return "'";
-            if (string.Equals(token, "DASH", StringComparison.OrdinalIgnoreCase)) return "-";
-            if (!string.IsNullOrEmpty(token) && token.Length == 1)
-            {
-                char c = token[0];
-                if (char.IsLetter(c))
-                    return upper ? char.ToUpperInvariant(c).ToString() : char.ToLowerInvariant(c).ToString();
-                return c.ToString();
-            }
-            return string.Empty;
         }
 
 
@@ -17994,7 +17492,6 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             _editMode = false;
             _capturingHotkey = false;
             _capturingHudHotkeyIdx = -1;
-            _ttsCustomMessageHotkeyCaptureIndex = -1;
             _zbarbAutoSnapHotkeyCapture = false;
             _autoLootPauseHotkeyCapture = false;
             _playerCoeHotkeyCapture = false; _playerBuffsHotkeyCapture = false;
@@ -18018,452 +17515,6 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             _hideButtonMouseDown = false;
             ClearAnySnapHotkeyCapture();
         }
-
-        private void RunCustomTtsBroadcastHotkeys()
-        {
-            try
-            {
-                SyncTtsCustomRuntimeLists();
-
-                bool blocked = IsTtsCustomHotkeyBlocked();
-
-                for (int i = 0; i < _ttsCustomMessages.Count; i++)
-                {
-                    TtsCustomMessage msg = _ttsCustomMessages[i];
-
-                    if (msg == null || msg.Hotkey == Key.Unknown)
-                    {
-                        if (i < _ttsCustomHotkeyDownLatch.Count)
-                            _ttsCustomHotkeyDownLatch[i] = false;
-
-                        continue;
-                    }
-
-                    bool down = IsTtsCustomHotkeyPhysicallyDown(msg.Hotkey);
-
-                    if (!down)
-                    {
-                        _ttsCustomHotkeyDownLatch[i] = false;
-                        continue;
-                    }
-
-                    if (blocked)
-                    {
-                        // Consume the hold while blocked so it does not fire late
-                        // when chat/menu/map closes.
-                        _ttsCustomHotkeyDownLatch[i] = true;
-                        continue;
-                    }
-
-                    if (_ttsCustomHotkeyDownLatch[i])
-                        continue;
-
-                    _ttsCustomHotkeyDownLatch[i] = true;
-
-                    if (!string.IsNullOrWhiteSpace(msg.Text))
-                    {
-                        SendTtsBroadcastChatMessage(msg.Text);
-                        _ttsButtonFlashTicks["tts:hotkey-fired:" + i.ToString(CultureInfo.InvariantCulture)] = Environment.TickCount;
-                    }
-                }
-            }
-            catch
-            {
-            }
-        }
-
-        private bool IsTtsCustomHotkeyBlocked()
-        {
-            try
-            {
-                if (_visible)
-                    return true;
-
-                if (IsChatEntryOpen())
-                    return true;
-
-                if (IsFreeHudBlockingUiVisible())
-                    return true;
-
-                IPlugin plugin = FindPluginByTypeName("s7o_TTS_Broadcast");
-                if (plugin == null || !SafePluginEnabled(plugin))
-                    return true;
-
-                return false;
-            }
-            catch
-            {
-                return true;
-            }
-        }
-
-        private bool IsTtsCustomHotkeyPhysicallyDown(Key key)
-        {
-            try
-            {
-                if (key == Key.Unknown)
-                    return false;
-
-                Keys winKey = KeyToWinKeys(key);
-
-                if (winKey != Keys.None)
-                    return (GetAsyncKeyState((int)winKey) & 0x8000) != 0;
-
-                // Fallback for keys not mapped in KeyToWinKeys.
-                return ZbIsKeyDown(key, winKey);
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        private void SendTtsBroadcastChatMessage(string text)
-        {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(text))
-                    return;
-
-                string clean = SanitizeTtsCustomMessage(text);
-                if (string.IsNullOrWhiteSpace(clean))
-                    return;
-
-                string payload = BuildTtsBroadcastChatCommand(clean);
-                if (string.IsNullOrWhiteSpace(payload))
-                    return;
-
-                if (TrySetClipboardTextSta(payload))
-                {
-                    FastPasteChatLine();
-                    _status = "TTS BROADCAST SENT";
-                    return;
-                }
-
-                // Fallback only if clipboard paste fails.
-                SendKeys.SendWait("{ENTER}");
-                Thread.Sleep(15);
-                SendKeys.SendWait(EscapeSendKeysText(payload));
-                Thread.Sleep(15);
-                SendKeys.SendWait("{ENTER}");
-
-                _status = "TTS BROADCAST SENT";
-            }
-            catch
-            {
-                _status = "TTS BROADCAST FAILED";
-            }
-        }
-
-        private void FastPasteChatLine()
-        {
-            try
-            {
-                TapVirtualKey(VK_RETURN, 8);
-                Thread.Sleep(18);
-
-                keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
-                Thread.Sleep(4);
-
-                TapVirtualKey(VK_V, 8);
-
-                Thread.Sleep(4);
-                keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP_SIMPLE, UIntPtr.Zero);
-
-                Thread.Sleep(18);
-                TapVirtualKey(VK_RETURN, 8);
-            }
-            catch
-            {
-                try { keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP_SIMPLE, UIntPtr.Zero); } catch { }
-                try { keybd_event(VK_V, 0, KEYEVENTF_KEYUP_SIMPLE, UIntPtr.Zero); } catch { }
-                try { keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP_SIMPLE, UIntPtr.Zero); } catch { }
-            }
-        }
-
-        private void TapVirtualKey(byte vk, int holdMs)
-        {
-            try
-            {
-                keybd_event(vk, 0, 0, UIntPtr.Zero);
-                Thread.Sleep(Math.Max(1, holdMs));
-                keybd_event(vk, 0, KEYEVENTF_KEYUP_SIMPLE, UIntPtr.Zero);
-            }
-            catch
-            {
-                try { keybd_event(vk, 0, KEYEVENTF_KEYUP_SIMPLE, UIntPtr.Zero); } catch { }
-            }
-        }
-
-        private static bool TrySetClipboardTextSta(string text)
-        {
-            if (string.IsNullOrEmpty(text))
-                return false;
-
-            bool ok = false;
-
-            try
-            {
-                Thread t = new Thread(delegate()
-                {
-                    try
-                    {
-                        Clipboard.SetText(text);
-                        ok = true;
-                    }
-                    catch
-                    {
-                        ok = false;
-                    }
-                });
-
-                t.SetApartmentState(ApartmentState.STA);
-                t.IsBackground = true;
-                t.Start();
-                t.Join(150);
-            }
-            catch
-            {
-                ok = false;
-            }
-
-            return ok;
-        }
-
-        private static string SanitizeTtsCustomMessage(string text)
-        {
-            if (string.IsNullOrWhiteSpace(text))
-                return string.Empty;
-
-            text = text.Replace(TtsKeyboardFakeSpaceChar, ' ');
-            text = text.Replace('\r', ' ').Replace('\n', ' ');
-            text = text.Trim();
-
-            if (text.Length > MaxTtsCustomMessageChars)
-                text = text.Substring(0, MaxTtsCustomMessageChars);
-
-            return text;
-        }
-
-        private static string NormalizeTtsCustomMessageForEditor(string text)
-        {
-            if (text == null)
-                return string.Empty;
-
-            // Convert old fake spaces from prior builds into normal editable spaces.
-            text = text.Replace(TtsKeyboardFakeSpaceChar, ' ');
-
-            // Do not allow line breaks inside one macro row.
-            text = text.Replace('\r', ' ').Replace('\n', ' ');
-
-            if (text.Length > MaxTtsCustomMessageChars)
-                text = text.Substring(0, MaxTtsCustomMessageChars);
-
-            // Important: do NOT Trim(). Leading/trailing/interior spaces are valid while editing.
-            return text;
-        }
-
-        private string BuildTtsBroadcastChatCommand(string clean)
-        {
-            if (string.IsNullOrWhiteSpace(clean))
-                return string.Empty;
-
-            string normalized = NormalizeTtsDuplicateCompareText(clean);
-            bool duplicate = !string.IsNullOrEmpty(normalized)
-                && string.Equals(normalized, _lastTtsBroadcastNormalizedPayload, StringComparison.Ordinal);
-
-            string suffix = string.Empty;
-
-            if (duplicate)
-            {
-                _ttsBroadcastDuplicateSaltOn = !_ttsBroadcastDuplicateSaltOn;
-                suffix = _ttsBroadcastDuplicateSaltOn ? TtsDuplicateLineSalt : string.Empty;
-            }
-            else
-            {
-                _ttsBroadcastDuplicateSaltOn = false;
-            }
-
-            _lastTtsBroadcastNormalizedPayload = normalized;
-
-            return ".tts " + clean + suffix;
-        }
-
-        private static string NormalizeTtsDuplicateCompareText(string text)
-        {
-            if (string.IsNullOrWhiteSpace(text))
-                return string.Empty;
-
-            return text
-                .Replace(TtsKeyboardFakeSpaceChar, ' ')
-                .Trim();
-        }
-
-        private static string EscapeSendKeysText(string text)
-        {
-            if (string.IsNullOrEmpty(text))
-                return string.Empty;
-
-            var sb = new StringBuilder();
-
-            foreach (char c in text)
-            {
-                switch (c)
-                {
-                    case '+':
-                    case '^':
-                    case '%':
-                    case '~':
-                    case '(':
-                    case ')':
-                    case '{':
-                    case '}':
-                    case '[':
-                    case ']':
-                        sb.Append('{').Append(c).Append('}');
-                        break;
-
-                    case '\n':
-                    case '\r':
-                        sb.Append(' ');
-                        break;
-
-                    default:
-                        sb.Append(c);
-                        break;
-                }
-            }
-
-            return sb.ToString();
-        }
-
-        private void SeedDefaultTtsCustomMessagesIfNeeded()
-        {
-            if (_ttsCustomDefaultsSeedVersion >= TtsCustomDefaultsCurrentVersion)
-                return;
-
-            string[] defaults =
-            {
-                "Next floor",
-                "Take pylon",
-                "Skip"
-            };
-
-            // Only seed into an empty list or a list that only contains blank rows.
-            bool hasRealMessage = false;
-            for (int i = 0; i < _ttsCustomMessages.Count; i++)
-            {
-                if (_ttsCustomMessages[i] != null && !string.IsNullOrWhiteSpace(_ttsCustomMessages[i].Text))
-                {
-                    hasRealMessage = true;
-                    break;
-                }
-            }
-
-            if (!hasRealMessage)
-            {
-                _ttsCustomMessages.Clear();
-
-                for (int i = 0; i < defaults.Length && _ttsCustomMessages.Count < MaxTtsCustomMessages; i++)
-                {
-                    _ttsCustomMessages.Add(new TtsCustomMessage
-                    {
-                        Text = defaults[i],
-                        Hotkey = Key.Unknown
-                    });
-                }
-            }
-
-            _ttsCustomDefaultsSeeded = true;
-            _ttsCustomDefaultsSeedVersion = TtsCustomDefaultsCurrentVersion;
-            SyncTtsCustomRuntimeLists();
-        }
-
-        private void TrimTtsCustomMessages()
-        {
-            try
-            {
-                while (_ttsCustomMessages.Count > MaxTtsCustomMessages)
-                    _ttsCustomMessages.RemoveAt(_ttsCustomMessages.Count - 1);
-
-                for (int i = 0; i < _ttsCustomMessages.Count; i++)
-                {
-                    if (_ttsCustomMessages[i] == null)
-                        _ttsCustomMessages[i] = new TtsCustomMessage();
-
-                    _ttsCustomMessages[i].Text = NormalizeTtsCustomMessageForEditor(_ttsCustomMessages[i].Text);
-                }
-
-                if (_ttsCustomMessageEditIndex >= _ttsCustomMessages.Count)
-                    _ttsCustomMessageEditIndex = -1;
-
-                if (_ttsCustomMessageHotkeyCaptureIndex >= _ttsCustomMessages.Count)
-                    _ttsCustomMessageHotkeyCaptureIndex = -1;
-
-                SyncTtsCustomRuntimeLists();
-            }
-            catch { }
-        }
-
-        private void EnsureAtLeastOneTtsCustomMessageRowIfExpanded()
-        {
-            if (!_ttsBroadcastExpanded)
-            {
-                SyncTtsCustomRuntimeLists();
-                return;
-            }
-
-            if (_ttsCustomMessages.Count <= 0)
-                _ttsCustomMessages.Add(new TtsCustomMessage());
-
-            SyncTtsCustomRuntimeLists();
-        }
-
-        private void SyncTtsCustomRuntimeLists()
-        {
-            try
-            {
-                while (_ttsCustomHotkeyDownLatch.Count < _ttsCustomMessages.Count)
-                    _ttsCustomHotkeyDownLatch.Add(false);
-
-                while (_ttsCustomHotkeyDownLatch.Count > _ttsCustomMessages.Count)
-                    _ttsCustomHotkeyDownLatch.RemoveAt(_ttsCustomHotkeyDownLatch.Count - 1);
-            }
-            catch
-            {
-            }
-        }
-
-        private static string EncodeSettingText(string text)
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(text))
-                    return string.Empty;
-
-                return Convert.ToBase64String(Encoding.UTF8.GetBytes(text));
-            }
-            catch
-            {
-                return string.Empty;
-            }
-        }
-
-        private static string DecodeSettingText(string text)
-        {
-            try
-            {
-                if (string.IsNullOrEmpty(text))
-                    return string.Empty;
-
-                return Encoding.UTF8.GetString(Convert.FromBase64String(text));
-            }
-            catch
-            {
-                return string.Empty;
-            }
-        }
-
 
         private bool IsChatEntryOpen()
         {
@@ -21077,21 +20128,6 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 lines.Add("ZBARB_AUTOSNAP_HOTKEY=" + _zbarbAutoSnapHotkey);
                 lines.Add("ZBARB_AUTOSNAP_EXPANDED=" + _zbarbAutoSnapExpanded.ToString(CultureInfo.InvariantCulture));
                 lines.Add("ZBARB_AUTOSNAP_CONE_DEGREES=" + _zbarbAutoSnapConeDegrees.ToString(CultureInfo.InvariantCulture));
-                TrimTtsCustomMessages();
-                lines.Add("TTS_BROADCAST_EXPANDED=" + _ttsBroadcastExpanded);
-                lines.Add("TTS_CUSTOM_DEFAULTS_SEEDED=" + _ttsCustomDefaultsSeeded.ToString(CultureInfo.InvariantCulture));
-                lines.Add("TTS_CUSTOM_DEFAULTS_SEED_VERSION=" + _ttsCustomDefaultsSeedVersion.ToString(CultureInfo.InvariantCulture));
-                lines.Add("TTS_CUSTOM_COUNT=" + _ttsCustomMessages.Count.ToString(CultureInfo.InvariantCulture));
-
-                for (int i = 0; i < _ttsCustomMessages.Count; i++)
-                {
-                    var msg = _ttsCustomMessages[i];
-                    if (msg == null)
-                        continue;
-
-                    lines.Add("TTS_CUSTOM_" + i.ToString(CultureInfo.InvariantCulture) + "_HOTKEY=" + msg.Hotkey);
-                    lines.Add("TTS_CUSTOM_" + i.ToString(CultureInfo.InvariantCulture) + "_TEXT=" + EncodeSettingText(msg.Text));
-                }
 
                 lines.Add("INVENTORY_DROP_EXPANDED=" + _inventoryDropExpanded.ToString(CultureInfo.InvariantCulture));
                 lines.Add("INVENTORY_DROP_ENABLED=" + _inventoryDropEnabled.ToString(CultureInfo.InvariantCulture));
@@ -21106,6 +20142,8 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 lines.Add("PESTILENCE_RGK_POWER_STACKS=" + _pestilenceRgkPowerStacks.ToString(CultureInfo.InvariantCulture));
                 lines.Add("PESTILENCE_RGK_AUTOSNAP=" + _pestilenceRgkAutoSnap.ToString(CultureInfo.InvariantCulture));
                 lines.Add("PESTILENCE_RGK_AUTOSIPHON=" + _pestilenceRgkAutoSiphon.ToString(CultureInfo.InvariantCulture));
+                lines.Add("PESTILENCE_DAMAGE_HP="+_ordinaryHp);
+            lines.Add("PESTILENCE_HAZARD_HP="+_hazardHp);
             lines.Add("PESTILENCE_RGK_WEAVE=" + _pestilenceRgkWeave.ToString(CultureInfo.InvariantCulture));
             lines.Add("PESTILENCE_RGK_SAVE_LOTD=" + _pestilenceRgkSaveLotd.ToString(CultureInfo.InvariantCulture));
             lines.Add("PESTILENCE_RGK_TRAVEL=" + _pestilenceRgkTravel.ToString(CultureInfo.InvariantCulture));
@@ -21391,10 +20429,6 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             _collapsedMacroSections.Clear();
             _favorites.Clear();
             _pluginEnabledOverrides.Clear();
-            _ttsCustomMessages.Clear();
-            SyncTtsCustomRuntimeLists();
-            _ttsCustomMessageHotkeyCaptureIndex = -1;
-            _ttsCustomMessageEditIndex = -1;
 
             string officialPath = SettingsPath();
             string readPath = SelectSettingsReadPath();
@@ -21406,9 +20440,6 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                     _activePage = NormalizeMenuPage(_activePage);
                     NormalizePluginsTabForEmptyFavorites();
                     SeedDefaultDisabledPluginOverrides();
-                    SeedDefaultTtsCustomMessagesIfNeeded();
-                    EnsureAtLeastOneTtsCustomMessageRowIfExpanded();
-                    SyncTtsCustomRuntimeLists();
                     RequestPluginCacheRefresh();
                     SaveSettings();
                     return;
@@ -21945,36 +20976,6 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                         if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv))
                             _zbarbAutoSnapConeDegrees = ClampZBarbAutoSnapCone(iv);
                     }
-                    else if (key == "TTS_BROADCAST_EXPANDED")
-                    {
-                        _ttsBroadcastExpanded = ParseBool(val, _ttsBroadcastExpanded);
-                    }
-                    else if (key == "TTS_CUSTOM_DEFAULTS_SEEDED")
-                    {
-                        _ttsCustomDefaultsSeeded = ParseBool(val, _ttsCustomDefaultsSeeded);
-                    }
-                    else if (key == "TTS_CUSTOM_DEFAULTS_SEED_VERSION")
-                    {
-                        int v;
-                        if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out v))
-                            _ttsCustomDefaultsSeedVersion = Math.Max(0, v);
-                    }
-                    else if (key == "TTS_CUSTOM_COUNT")
-                    {
-                        int count;
-                        if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out count))
-                        {
-                            count = Math.Max(0, Math.Min(MaxTtsCustomMessages, count));
-                            while (_ttsCustomMessages.Count < count)
-                                _ttsCustomMessages.Add(new TtsCustomMessage());
-                            while (_ttsCustomMessages.Count > count)
-                                _ttsCustomMessages.RemoveAt(_ttsCustomMessages.Count - 1);
-                        }
-                    }
-                    else if (key.StartsWith("TTS_CUSTOM_", StringComparison.OrdinalIgnoreCase))
-                    {
-                        TryLoadTtsCustomMessageSetting(key, val);
-                    }
                     else if (string.Equals(key, "INVENTORY_DROP_EXPANDED", StringComparison.OrdinalIgnoreCase))
                     {
                         bool tmp;
@@ -22041,6 +21042,8 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                         bool tmp;
                         if (bool.TryParse(val, out tmp)) _pestilenceRgkAutoSiphon = tmp;
                     }
+                    else if(key=="PESTILENCE_DAMAGE_HP"){int v;if(int.TryParse(val,out v)) _ordinaryHp=Math.Min(100,Math.Max(0,v));}
+                    else if(key=="PESTILENCE_HAZARD_HP"){int v;if(int.TryParse(val,out v)) _hazardHp=Math.Min(100,Math.Max(0,v));}
                     else if (string.Equals(key, "PESTILENCE_RGK_WEAVE", StringComparison.OrdinalIgnoreCase))
                     {
                         bool tmp;
@@ -22328,10 +21331,6 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
 
                 SeedDefaultDisabledPluginOverrides();
                 _globalTtsVolume = ClampGlobalTtsVolume(_globalTtsVolume);
-                TrimTtsCustomMessages();
-                SeedDefaultTtsCustomMessagesIfNeeded();
-                EnsureAtLeastOneTtsCustomMessageRowIfExpanded();
-                SyncTtsCustomRuntimeLists();
                 RequestPluginCacheRefresh();
 
                 // Migrate older OpenGR selector settings.
@@ -22385,46 +21384,6 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             }
         }
 
-        private void TryLoadTtsCustomMessageSetting(string key, string val)
-        {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(key))
-                    return;
-
-                string rest = key.Substring("TTS_CUSTOM_".Length);
-                int us = rest.IndexOf('_');
-                if (us <= 0)
-                    return;
-
-                int idx;
-                if (!int.TryParse(rest.Substring(0, us), NumberStyles.Integer, CultureInfo.InvariantCulture, out idx))
-                    return;
-
-                if (idx < 0 || idx >= MaxTtsCustomMessages)
-                    return;
-
-                while (_ttsCustomMessages.Count <= idx)
-                    _ttsCustomMessages.Add(new TtsCustomMessage());
-
-                string field = rest.Substring(us + 1);
-
-                if (string.Equals(field, "HOTKEY", StringComparison.OrdinalIgnoreCase))
-                {
-                    Key k;
-                    if (Enum.TryParse<Key>(val, true, out k))
-                        _ttsCustomMessages[idx].Hotkey = k;
-                    return;
-                }
-
-                if (string.Equals(field, "TEXT", StringComparison.OrdinalIgnoreCase))
-                {
-                    _ttsCustomMessages[idx].Text = NormalizeTtsCustomMessageForEditor(DecodeSettingText(val));
-                    return;
-                }
-            }
-            catch { }
-        }
 
 
         private string S7oPluginDirectory()
