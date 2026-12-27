@@ -1,47 +1,16 @@
-// s7o_TTS_Broadcast.cs
-// Standalone .tts broadcaster for TurboHUD Free / FREEHUD and LightningMOD.
-// Drop into: TurboHUD\plugins\s7o\s7o_TTS_Broadcast.cs
-//
-// Usage:
-//   Type .tts your message here in chat.
-//
-// This isolated baseline is intentionally compact and conservative:
-//   - no anti-spam
-//   - no duplicate-message suppression
-//   - no queue
-//   - no channel filters
-//   - .tts messages speak immediately
-//   - native Hud.Sound.Speak fallback is OFF by default to avoid conflicts
-//     with other HUD TTS plugins such as pylon/item/goblin alerts.
-//
-// Safety model:
-//   The plugin only speaks text after a real .tts command token. It will not
-//   repeat generic HUD/native TTS lines such as "you have conduit" unless that
-//   text was explicitly sent as: .tts you have conduit
-
+// Greater Rift party chat and shared speech service for banner and pylon alerts.
 using System;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading;
-using SharpDX.DirectInput;
 using Turbo.Plugins;
 using Turbo.Plugins.Default;
 
 namespace Turbo.Plugins.s7o
 {
-    public class s7o_TTS_Broadcast : BasePlugin, IChatLineChangedHandler, IKeyEventHandler, IAfterCollectHandler
+    public class s7o_TTS_Broadcast : BasePlugin, IChatLineChangedHandler
     {
-        // ------------------------------------------------------------------
-        // USER SETTINGS - edit these in Notepad if needed
-        // ------------------------------------------------------------------
-
-        // Chat command. Everything after this command is spoken.
-        public string Prefix = ".tts";
-
-        // Independent Windows SAPI voice settings. This does NOT modify
-        // Hud.Sound.VolumeMultiplier or any native HUD TTS volume setting.
         public bool UseIndependentSapiVoice = true;
         public int Volume = 100;       // SAPI only: 0-100
         public int Rate = 0;           // SAPI only: -10 to 10
@@ -55,36 +24,6 @@ namespace Turbo.Plugins.s7o
         // Respect HUD MENU Global TTS master enable/volume when HUD MENU is installed.
         // This is set by HUD MENU through optional reflection; no compile-time dependency.
         public bool RespectGlobalTtsSettings = true;
-
-        // Reads the local chat edit box on Enter so repeated identical .tts messages
-        // still speak even when FreeHUD does not fire a chat-line-changed event.
-        public bool EnableLocalInputListener = true;
-
-        // Chat line listener lets you hear .tts messages from other players.
-        public bool EnableChatLineListener = true;
-
-        // Strict command parsing rejects accidental matches inside plugin names,
-        // paths, debug lines, or native HUD TTS labels. Recommended true.
-        public bool StrictCommandToken = true;
-
-        // If true, your own chat-line echo is ignored after the local Enter path
-        // already spoke it. This prevents double-speaking your own message.
-        // It does NOT block repeated Enter sends.
-        public bool IgnoreOwnChatEchoAfterLocalSpeak = true;
-
-        // ------------------------------------------------------------------
-        // Internal constants
-        // ------------------------------------------------------------------
-        private const string ChatInputPath = "Root.NormalLayer.chatentry_dialog_backgroundScreen.chatentry_content.chat_editline";
-        private const int CachedInputMaxAgeMs = 350;
-        private const int LocalEchoWindowMs = 800;
-
-        private IUiElement _chatInput;
-        private bool _chatWasOpen;
-        private string _cachedInputText;
-        private int _cachedInputTick = int.MinValue;
-        private string _lastLocalPayload;
-        private int _lastLocalSpeakTick = int.MinValue;
         private bool _sapiUnavailable;
 
         private bool _globalTtsEnabled = true;
@@ -99,12 +38,6 @@ namespace Turbo.Plugins.s7o
             Order = 0;
         }
 
-        public override void Load(IController hud)
-        {
-            base.Load(hud);
-            try { _chatInput = Hud.Render.RegisterUiElement(ChatInputPath, null, null); }
-            catch { _chatInput = null; }
-        }
 
         public void SetGlobalTtsSettings(bool enabled, int volume)
         {
@@ -127,182 +60,60 @@ namespace Turbo.Plugins.s7o
             catch { }
         }
 
-        public void AfterCollect()
+        private static readonly System.Text.RegularExpressions.Regex PartyLine =
+            new System.Text.RegularExpressions.Regex(
+            @"^\s*(?:[\[(]?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?[\])]?\s*:?\s*)?" +
+            @"(?:(?<party>\[Party\])\s*[:\-]?\s*)?(?:<[^<>\r\n]{1,24}>\s*)?(?<br>\[)?\s*(?:<[^<>\r\n]{1,24}>\s*)?" +
+            @"(?<who>[\p{L}\p{M}\d_'-]{1,48}(?:#\d{2,12})?)(?(br)\s*:?\s*\])" +
+            @"(?(party)(?:\s*[:\-]\s*|[ \t]+)|\s*:?\s*\[Party\]\s*:?\s*)(?<msg>[^\r\n]{1,240})\z",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        private static bool MatchesSender(string who,string name)
         {
-            CacheChatInputOnly();
+            if(string.IsNullOrWhiteSpace(name)) return false;
+            name=name.Trim();
+            int clan=name.LastIndexOf('>');
+            if(clan>=0) name=name.Substring(clan+1).Trim();
+            if(who.IndexOf('#')>=0 && name.IndexOf('#')>=0)
+                return string.Equals(who,name,StringComparison.OrdinalIgnoreCase);
+            return string.Equals(who.Split('#')[0],name.Split('#')[0],StringComparison.OrdinalIgnoreCase);
         }
-
+        private void ReadParty(string line)
+        {
+            var g=Hud.Game;
+            if(string.IsNullOrWhiteSpace(line) || !g.IsInGame || g.IsLoading || g.IsInTown ||
+                g.Me==null || !g.Me.InGreaterRift) return;
+            if(!Hud.Window.IsForeground || !CanSpeakByGlobalTts()) { return; }
+            string plain=System.Text.RegularExpressions.Regex.Replace(line,@"\|c[0-9a-fA-F]{8}|\|r|\{/?c(?::[a-zA-Z0-9]+)?\}","").Trim();
+            if(plain.IndexOf("[Party]",StringComparison.OrdinalIgnoreCase)<0) { return; }
+            if(plain.Length>1024 || plain.IndexOfAny(new[]{'\r','\n'})>=0) { return; }
+            plain=System.Text.RegularExpressions.Regex.Replace(plain,@"[\u200B-\u200F\uFEFF]","")
+                .Replace('\u00A0',' ').Replace('\uFF1A',':');
+            // Strip link wrappers, retaining the displayed sender. Never search inside arbitrary chat for a command.
+            plain=System.Text.RegularExpressions.Regex.Replace(plain,@"\|H[^|\r\n]{1,256}\|h([^|\r\n]{1,160})\|h","$1");
+            plain=System.Text.RegularExpressions.Regex.Replace(plain,@"\{(?:a:[^{}\r\n]{1,256}|/a|icon:[^{}\r\n]{1,96})\}","",System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
+            var hit=PartyLine.Match(plain);
+            if(!hit.Success) { return; }
+            string who=hit.Groups["who"].Value;
+            // Speak the delivered party line once, including our own. Never monitor typed drafts.
+            bool self=MatchesSender(who,g.Me.HeroName) || MatchesSender(who,Hud.MyBattleTag) ||
+                MatchesSender(who,g.Me.BattleTagAbovePortrait);
+            bool member=self;
+            if(!self) foreach(var player in g.Players)
+            {
+                if(player==null || player.IsMe) continue;
+                if(MatchesSender(who,player.HeroName) || MatchesSender(who,player.BattleTagAbovePortrait))
+                { member=true; break; }
+            }
+            if(!member) { return; }
+            string msg=hit.Groups["msg"].Value.Trim();
+            if(msg.Length==0) return;
+            switch(msg.ToUpperInvariant()){case "M":msg="Move";break;case "T":msg="Take";break;case "S":msg="Skip";break;case "J":msg="Juggernaut";break;}
+            SpeakNow(msg);return;
+        }
         public void OnChatLineChanged(string currentLine, string previousLine)
         {
-            if (!EnableChatLineListener)
-                return;
-            if (!CanSpeakByGlobalTts())
-                return;
-
-            string payload;
-            if (!TryExtractTtsFromChatLine(currentLine, out payload))
-                return;
-
-            if (IgnoreOwnChatEchoAfterLocalSpeak && LooksLikeOwnEcho(currentLine, payload))
-                return;
-
-            SpeakNow(payload);
+            if(Enabled) ReadParty(currentLine);
         }
-
-        public void OnKeyEvent(IKeyEvent keyEvent)
-        {
-            if (!EnableLocalInputListener)
-                return;
-            if (!CanSpeakByGlobalTts())
-                return;
-            if (keyEvent == null || !keyEvent.IsPressed || !IsEnter(keyEvent.Key))
-                return;
-
-            string raw = null;
-
-            // Prefer live read while the chat box is still visible.
-            if (IsChatInputVisible())
-                raw = ReadChatInput();
-
-            // If Enter already closed/cleared the edit box, use the last value
-            // captured while the chat box was open. This cache is intentionally
-            // very short-lived so it cannot replay stale unrelated text later.
-            if (string.IsNullOrWhiteSpace(raw) && IsFreshCachedInput())
-                raw = _cachedInputText;
-
-            string payload;
-            if (!TryExtractTtsFromTypedInput(raw, out payload))
-                return;
-
-            _lastLocalPayload = payload;
-            _lastLocalSpeakTick = NowTick();
-            SpeakNow(payload);
-        }
-
-        private void CacheChatInputOnly()
-        {
-            bool open = IsChatInputVisible();
-
-            if (open)
-            {
-                string raw = ReadChatInput();
-                if (!string.IsNullOrWhiteSpace(raw))
-                {
-                    _cachedInputText = raw;
-                    _cachedInputTick = NowTick();
-                }
-            }
-            else if (_chatWasOpen)
-            {
-                // Do not clear immediately: OnKeyEvent may arrive just after
-                // the game closes the chat edit box. Freshness gate prevents
-                // old text from being reused later.
-            }
-
-            _chatWasOpen = open;
-        }
-
-        private bool TryExtractTtsFromTypedInput(string raw, out string payload)
-        {
-            payload = null;
-            if (string.IsNullOrWhiteSpace(raw) || string.IsNullOrEmpty(Prefix))
-                return false;
-
-            string s = raw.TrimStart();
-            if (!StartsWithPrefixCommand(s, 0))
-                return false;
-
-            return ExtractPayloadAfterPrefix(s, 0, out payload);
-        }
-
-        private bool TryExtractTtsFromChatLine(string raw, out string payload)
-        {
-            payload = null;
-            if (string.IsNullOrWhiteSpace(raw) || string.IsNullOrEmpty(Prefix))
-                return false;
-
-            int index = FindPrefixCommand(raw);
-            if (index < 0)
-                return false;
-
-            return ExtractPayloadAfterPrefix(raw, index, out payload);
-        }
-
-        private int FindPrefixCommand(string raw)
-        {
-            int start = 0;
-            while (start < raw.Length)
-            {
-                int i = raw.IndexOf(Prefix, start, StringComparison.OrdinalIgnoreCase);
-                if (i < 0)
-                    return -1;
-
-                if (StartsWithPrefixCommand(raw, i))
-                    return i;
-
-                start = i + Prefix.Length;
-            }
-            return -1;
-        }
-
-        private bool StartsWithPrefixCommand(string raw, int index)
-        {
-            if (raw == null || index < 0 || index + Prefix.Length > raw.Length)
-                return false;
-            if (!raw.Substring(index, Prefix.Length).Equals(Prefix, StringComparison.OrdinalIgnoreCase))
-                return false;
-
-            if (!StrictCommandToken)
-                return true;
-
-            char before = index > 0 ? raw[index - 1] : '\0';
-            char after = index + Prefix.Length < raw.Length ? raw[index + Prefix.Length] : '\0';
-
-            // Reject matches inside names/paths/namespaces such as s7o.TTS.Alert.
-            if (index > 0 && (char.IsLetterOrDigit(before) || before == '_' || before == '.' || before == '/' || before == '\\'))
-                return false;
-
-            // Require a clean command terminator after .tts.
-            if (after != '\0' && !char.IsWhiteSpace(after) && after != ':' && after != '-' && after != '>' && after != '–' && after != '—')
-                return false;
-
-            return true;
-        }
-
-        private bool ExtractPayloadAfterPrefix(string raw, int index, out string payload)
-        {
-            payload = null;
-            int start = index + Prefix.Length;
-            if (start > raw.Length)
-                return false;
-
-            string text = raw.Substring(start).Trim();
-            while (text.Length > 0 && (text[0] == ':' || text[0] == '-' || text[0] == '>' || text[0] == '–' || text[0] == '—'))
-                text = text.Substring(1).TrimStart();
-
-            text = NormalizeTtsPayloadForSpeech(text);
-
-            if (string.IsNullOrWhiteSpace(text))
-                return false;
-
-            payload = text;
-            return true;
-        }
-
-        private static string NormalizeTtsPayloadForSpeech(string text)
-        {
-            if (string.IsNullOrWhiteSpace(text))
-                return string.Empty;
-
-            text = text.Replace('\u00A0', ' ');
-            text = text.Replace('\r', ' ').Replace('\n', ' ');
-
-            // Remove duplicate-line salt and normal accidental edge spaces.
-            text = text.Trim();
-
-            return text;
-        }
-
         private bool CanSpeakByGlobalTts()
         {
             try
@@ -441,7 +252,7 @@ namespace Turbo.Plugins.s7o
 
                 Thread thread = new Thread(delegate() { SpeakSapiBlocking(text); });
                 thread.IsBackground = true;
-                thread.Name = "s7o .tts voice";
+                thread.Name = "s7o speech";
                 try { thread.SetApartmentState(ApartmentState.STA); } catch { }
                 thread.Start();
                 return true;
@@ -478,7 +289,7 @@ namespace Turbo.Plugins.s7o
                 t.InvokeMember("Rate", BindingFlags.SetProperty, null, voice, new object[] { Clamp(Rate, -10, 10) });
 
                 // 1 = async. This lets the worker poll for Global TTS OFF and purge speech.
-                t.InvokeMember("Speak", BindingFlags.InvokeMethod, null, voice, new object[] { text, 1 });
+                t.InvokeMember("Speak", BindingFlags.InvokeMethod, null, voice, new object[] { text, 17 });
 
                 while (true)
                 {
@@ -530,71 +341,6 @@ namespace Turbo.Plugins.s7o
                 }
                 catch { }
             }
-        }
-
-        private bool LooksLikeOwnEcho(string rawLine, string payload)
-        {
-            if (string.IsNullOrEmpty(rawLine) || string.IsNullOrEmpty(payload))
-                return false;
-            if (string.IsNullOrEmpty(_lastLocalPayload))
-                return false;
-            if (!string.Equals(payload, _lastLocalPayload, StringComparison.Ordinal))
-                return false;
-            if (_lastLocalSpeakTick == int.MinValue || NowTick() - _lastLocalSpeakTick > LocalEchoWindowMs)
-                return false;
-
-            try
-            {
-                var me = Hud.Game.Me;
-                if (me == null)
-                    return false;
-
-                string hero = me.HeroName;
-                string tag = me.BattleTagAbovePortrait;
-
-                if (!string.IsNullOrEmpty(hero) && rawLine.IndexOf(hero, StringComparison.OrdinalIgnoreCase) >= 0)
-                    return true;
-                if (!string.IsNullOrEmpty(tag) && rawLine.IndexOf(tag, StringComparison.OrdinalIgnoreCase) >= 0)
-                    return true;
-            }
-            catch { }
-
-            return false;
-        }
-
-        private bool IsFreshCachedInput()
-        {
-            return !string.IsNullOrWhiteSpace(_cachedInputText)
-                && _cachedInputTick != int.MinValue
-                && NowTick() - _cachedInputTick <= CachedInputMaxAgeMs;
-        }
-
-        private bool IsChatInputVisible()
-        {
-            try { return _chatInput != null && _chatInput.Visible; }
-            catch { return false; }
-        }
-
-        private string ReadChatInput()
-        {
-            try
-            {
-                if (_chatInput == null || !_chatInput.Visible)
-                    return null;
-                return _chatInput.ReadText(Encoding.UTF8, true);
-            }
-            catch { return null; }
-        }
-
-        private static bool IsEnter(Key key)
-        {
-            string s = key.ToString();
-            return key == Key.Return || s == "NumberPadEnter" || s == "NumpadEnter";
-        }
-
-        private static int NowTick()
-        {
-            return Environment.TickCount;
         }
 
         private static int Clamp(int value, int min, int max)
