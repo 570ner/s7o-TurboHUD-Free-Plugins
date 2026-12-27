@@ -157,7 +157,7 @@ namespace Turbo.Plugins.s7o
             { "macro.necro_simulacrum_eliteordensity", new HelpText("Simulacrum","Casts Simulacrum near elites or dense packs.") },
             { "macro.necro_landofthedead_eliteordensity", new HelpText("Land of the Dead","Casts LotD on elites or dense packs (disabled by default).") },
             { "macro.necro_devour_corpseorlotd", new HelpText("Devour","Help maintain Devour's resource and buff benefits, with faster casting during Land of the Dead.") },
-            { "macro.necro_commandskeletons_elite", new HelpText("Command Skeletons","Prioritizes elites and Guardians. With Zodiac, commands can repeat while running or using Blood Rush.") },
+            { "macro.necro_commandskeletons_elite", new HelpText("Command Skeletons","With Pestilence and Zodiac, keyboard commands can repeat every 100 ms without a target, even during Blood Rush. Requires Essence. Mouse buttons require a target. Excludes Kill Command.") },
             { "macro.necro_nayrsblackdeath", new HelpText("Nayr's Black Death","After you begin attacking with Siphon Blood, help maintain the poison-skill stacks used by Nayr's Black Death.") },
             { "macro.necro_skeletalmage_essencehigh", new HelpText("Skeletal Mage","Casts Skeletal Mage when essence is high (disabled by default).") },
             { "macro.wd_spiritwalk_defensive", new HelpText("Spirit Walk","Defensive Spirit Walk when health is critical or elites are close.") },
@@ -194,7 +194,7 @@ namespace Turbo.Plugins.s7o
             { "visual.pandemonium_reposition", new HelpText("Allow repositioning","Allow the overlay to be moved with its assigned hotkey.") },
             { "visual.pandemonium_movekey", new HelpText("Reposition hotkey","Click to assign a key. Hold it to move the overlay, or double tap to reset. Escape cancels assignment; None disables the key.") },
             { "visual.pandemonium_language", new HelpText("Overlay language","Auto follows the HUD language. Cycle to override the language of seasonal effect names.") },
-            { "macro.pestilence_rgk_seasonal_approach", new HelpText("Seasonal approach","During Auto Assist, approach nearby elites or the densest trash group before applicable seasonal effects. Existing health and hazard safeguards take priority. Turn off to restore normal positioning.") },
+            { "macro.pestilence_rgk_seasonal_approach", new HelpText("Seasonal approach","Hold the Assist hotkey to move close to elites and hit them with the next seasonal effect.") },
             { "macro.pestilence_rgk_autosnap", new HelpText("AutoSnap","Aim Corpse Lance at elites and other priority targets. Turning this off also disables combat with the assist key.") },
             { "macro.pestilence_rgk_autosiphon", new HelpText("AutoSiphon","During Corpse Lance or Auto Assist, channel Siphon Blood when corpses run out and refresh Power Shift before it expires. Weaving has its own switch.") },
             { "macro.pestilence_rgk_normal_stacks", new HelpText("Normal stacks","Choose the Power Shift stack target used outside a Power pylon buff. Higher targets require more Siphon Blood time.") },
@@ -208,8 +208,8 @@ namespace Turbo.Plugins.s7o
             { "macro.pestilence_rgk_trash_fallback", new HelpText("Trash fallback","Allow suitable trash targets after elite leaders are gone, rather than stopping target assistance immediately.") },
             { "macro.pestilence_rgk_target_range", new HelpText("Target range","Choose how far away this helper may search for targets. This changes selection distance, not Corpse Lance damage range.") },
             { "macro.pestilence_rgk_cursor_restore", new HelpText("Cursor restore","Return the pointer after brief target-assist actions so you can resume your intended aim or movement.") },
-            { "macro.pestilence_rgk_jugger_lock", new HelpText("Juggernaut / Elite cycling","Use the assigned key to lock or cycle elite targets, starting with lower-health targets. The target marker shows the current selection.") },
-            { "macro.pestilence_rgk_jugger_hotkey", new HelpText("Elite cycle hotkey","Choose the key for locking or cycling elite targets. Press Escape to cancel changing it.") },
+            { "macro.pestilence_rgk_jugger_lock", new HelpText("Trash / Elite cycling","CTRL by default. Press once for weak trash, then Juggernaut if present, then other elites by lowest HP%, then auto.") },
+            { "macro.pestilence_rgk_jugger_hotkey", new HelpText("Trash / Elite hotkey","Click to rebind. Esc cancels. CTRL by default. Press once for weak trash, then Juggernaut if present, then other elites by lowest HP%, then auto.") },
             { "macro.pestilence_rgk_oculus_hotkey", new HelpText("Auto Assist hotkey","Press a new key or Esc to cancel. Use a different key from Corpse Lance, Siphon Blood, Blood Rush and Force Stand Still.") },
             { "macro.pestilence_rgk_rg_assist", new HelpText("RG AutoSnap/Siphon","Allow these helpers during Rift Guardian fights. AutoSnap and AutoSiphon still follow their separate switches.") },
             { "macro.pestilence_rgk_target_line", new HelpText("Target line / reticle","Show which monster the helper is currently targeting, making unexpected target changes easier to see.") },
@@ -373,18 +373,13 @@ namespace Turbo.Plugins.s7o
             { "adjust.toggle", new HelpText("Enable option","Allow {0}. {1}") },
             { "tts.pylons", new HelpText("Pylon Alerts","Hear spoken notifications about supported pylons, their activation and their expiration.") },
             { "tts.banner", new HelpText("Banner Sound","Hear the configured announcement when a banner drops, instead of relying only on seeing it.") },
-            { "tts.broadcast", new HelpText("TTS Broadcast","Speak text entered with the .tts chat command. You can also save messages and assign keys to play them quickly.") },
-            { "tts.add", new HelpText("Add message","Create another saved spoken message, then choose its text and optional hotkey.") },
-            { "tts.edit", new HelpText("Edit message","Change what this saved message says using the menu's text editor.") },
-            { "tts.delete", new HelpText("Delete message","Remove this saved message and its assigned hotkey.") },
-            { "tts.hotkey", new HelpText("Message hotkey","Choose a key that plays this saved message during normal gameplay. It does not type the message into chat.") },
-            { "tts.reset", new HelpText("Reset message hotkey","Clear this message's assigned hotkey while keeping its text.") },
-            { "tts.key", new HelpText("Type character","Insert {0} into the message being edited.") },
-            { "tts.caps", new HelpText("Caps Lock","Switch between upper-case and lower-case letters in this message editor.") },
-            { "tts.shift", new HelpText("Shift","Use an upper-case letter for the next character entered with the on-screen keyboard.") },
-            { "tts.backspace", new HelpText("Backspace","Delete the character immediately before the message cursor.") },
-            { "tts.clear", new HelpText("Clear message","Erase the text of the message currently being edited.") },
-            { "tts.done", new HelpText("Done","Finish editing this message and keep its current text.") },
+            { "macro.pestilence_rgk_boss", new HelpText("Boss approach","Moves close to the Rift Guardian when nearby enemies can trigger the next seasonal effect.") },
+            { "macro.pestilence_rgk_damage_hp", new HelpText("Avoidance: Normal Damage","Fire Chains, Frozen Pulse and health loss from Electrified or unknown sources. Burst protection stays on above the threshold unless set to 0%. Set both to 0% to disable dodging.") },
+            { "macro.pestilence_rgk_hazard_hp", new HelpText("Avoidance: High Damage","Molten and Grotesque explosions, Arcane Sentry cores and large Orbiter cores. Click to add 5%. After 100% comes 0% (off).") },
+            { "tts.season", new HelpText("Seasonal Effect TTS","Announces the next effect at your chosen stack count of its kill goal. Adjust by 5 kills. Press + past the maximum to turn an effect off. Press − to restore it.") },
+            { "tts.season_stacks", new HelpText("Alert stacks","Adjust by 5 kills. Press + past the maximum to turn an effect off. Press − to restore it.") },
+            { "tts.party", new HelpText("GR Party Chat TTS","Reads other players’ party chat only during Greater Rifts. A single letter, uppercase or lowercase, means (M)ove, (S)kip, (T)ake or (J)uggernaut.") },
+            { "macro.pestilence_rgk_approach_percent", new HelpText("Seasonal approach %","Set the percentage of the next kill goal at which you move in. Lower means earlier.") },
             { "plugin.armorybugfix", new HelpText("Armory Bug Fix","Help complete failed or partial Armory equipment swaps by checking the result and retrying Equip when needed.") },
             { "plugin.autogem", new HelpText("Auto Gem Upgrade","Use Urshi's upgrade attempts with the selected gem mode and coordinate the return-to-town timing.") },
             { "plugin.autoloot", new HelpText("Auto Loot Pickup","Collect the enabled item types automatically, with separate ordinary and reward-pile pickup settings.") },
@@ -418,7 +413,7 @@ namespace Turbo.Plugins.s7o
             { "plugin.riftinfo", new HelpText("Rift Info","Show Greater Rift timing, progress and fight information to help judge the run.") },
             { "plugin.simulacrum", new HelpText("Simulacrum Health Bars","Watch your own and party Simulacrum health to spot when they need protection or healing.") },
             { "plugin.tipshelper", new HelpText("Visual Helpers","Highlight important loot, globes and party members, with optional Blood is Power progress tracking.") },
-            { "plugin.ttsbroadcast", new HelpText("TTS Broadcast","Speak .tts chat messages and saved hotkey messages through the configured voice settings.") },
+            { "plugin.ttsbroadcast", new HelpText("GR Party Chat TTS","Reads other players’ party chat only during Greater Rifts. A single letter, uppercase or lowercase, means (M)ove, (S)kip, (T)ake or (J)uggernaut.") },
             { "plugin.ttsconfig", new HelpText("TTS Settings Helper","Apply the shared speech settings used by supported spoken alerts.") },
             { "plugin.zbarb", new HelpText("Z-Barb AutoSnap","Assist Ancient Spear pulls while keeping them within the configured cone around your aim.") },
             { "plugin.zdh", new HelpText("ZDH Helper","Track support effects on elites and optionally assist Entangling Shot, Multishot, Valley of Death and Guardian Sentry.") },
@@ -528,6 +523,17 @@ namespace Turbo.Plugins.s7o
         {
             args=new object[0];if(string.IsNullOrEmpty(action))return null;
             string pk=ParentKey(parent),a=action.ToLowerInvariant();
+            if(a=="pestilence:option:10")return "macro.pestilence_rgk_jugger_lock";
+            if(a=="pestilence:option:11")return "macro.pestilence_rgk_jugger_hotkey";
+            if(a=="pestilence:option:25")return "macro.pestilence_rgk_seasonal_approach";
+            if(a=="pestilence:option:26")return "macro.pestilence_rgk_boss";
+            if(a=="pestilence:option:27")return "macro.pestilence_rgk_damage_hp";
+            if(a=="pestilence:option:29")return "macro.pestilence_rgk_approach_percent";
+            if(a=="pestilence:option:28")return "macro.pestilence_rgk_hazard_hp";
+            if(a!=null && a.StartsWith("toggles:season:timing") || parent!=null && parent.StartsWith("toggles:season:timing")) return "tts.season_stacks";
+            if(a=="toggles:season:expand" || parent=="toggles:season:expand") return "tts.season";
+            if(a=="toggles:season:voice" || parent=="toggles:season:voice") return "tts.season";
+            if(a=="toggles:plugin:ttsbroadcast" || parent=="toggles:plugin:ttsbroadcast") return "tts.party";
             if(a.StartsWith("cat:"))return a.Substring(4);
             if(a=="row")
             {
@@ -571,18 +577,6 @@ namespace Turbo.Plugins.s7o
                 if(a=="hotkeys:reset")return "hotkey.reset";
                 if(a.StartsWith("hotkeys:key:"))
                 {int n;if(int.TryParse(a.Substring(12),out n) && n>=0 && n<9)return "hotkey."+new[]{"exit","hide_hud","reload_pickit","capture","capture_with_overlay","stat_tracker","debug_overlay","save_debug_data","reset_session"}[n];}
-            }
-            if(a.StartsWith("tts:"))
-            {
-                string id=a.Substring(4).Split(':')[0];
-                if(id=="add" || id=="edit" || id=="delete" || id=="hotkey" || id=="reset")return "tts."+id;
-                if(id=="key")
-                {
-                    string key=a.Substring(8);
-                    var special=new Dictionary<string,string>{{"caps","caps"},{"shift","shift"},{"backspace","backspace"},{"bksp","backspace"},{"clear","clear"},{"clr","clear"},{"done","done"}};
-                    string mapped;if(special.TryGetValue(key,out mapped))return "tts."+mapped;
-                    args=new object[]{key.ToUpperInvariant()};return "tts.key";
-                }
             }
             if(a.StartsWith("visual:"))
             {
@@ -727,7 +721,7 @@ namespace Turbo.Plugins.s7o
             { "Skill_NecArmyoftheDead", "Skipped with {p:FuneraryPick}. Use the skill near a qualifying elite/goblin by the cursor, a sufficiently valuable dense pack in the elemental window, or supported Grim Scythe/{p:Necromancer_SiphonBlood} attack animations. Rathma 2-piece also considers an incomplete {p:Necromancer_Revive} army near a pack. Cursor ranges vary by rule and rune. This is a conditional damage rule, not an activation whenever the cooldown ends." },
             { "Skill_NecBloodRush", "A narrow boss helper: requires {p:Necromancer_BoneSpear}, {p:Necromancer_Devour} with {r:Necromancer_Devour:Voracious}, a boss within 50 yards and the cursor’s world position within 50 yards. Refresh the detected {p:Necromancer_Devour} buff below 1 second by aiming {p:Necromancer_BloodRush} at your own position. This is not an automatic travel or emergency-escape controller." },
             { "Necro_BoneArmor_NearEnemies", "Use the skill near enemies within 30 yards to build or refresh {p:Necromancer_BoneArmor} stacks; {p:WisdomOfKalan} changes the stack target and required nearby count. The normal rule excludes {r:Limited Immunity}; {r:Thy Flesh Sustained} is suppressed below 50% {res:Life}. {r:Dislocation} with {p:KrysbinsSentence} and {p:ConventionOfElements} has separate timing rules. Inarius, mage gear and high cooldown reduction add build-specific rules." },
-            { "Necro_CommandSkeletons_Elite", "Requires {res:Essence}. Excludes {r:Kill Command}. With {p:ObsidianRingOfTheZodiac}, commands repeat when you have enough Essence. A keyboard binding allows attempts without hovering if a nearby enemy is visible. Mouse buttons require a target. Jesseth and {p:BloodsongMail} retain their special rules." },
+            { "Necro_CommandSkeletons_Elite", "With Pestilence and Zodiac, keyboard commands can repeat every 100 ms without a target, even during Blood Rush. Requires Essence. Mouse buttons require a target. Excludes Kill Command." },
             { "Skill_NecDecrepify", "Curse an eligible elite, boss, goblin or keywarden without {p:Necromancer_Decrepify} within 19 yards of the cursor, accounting for its hitbox. Exclude Juggernauts except with {r:Dizzying Curse}. Requires enough {res:Essence}. The macro checks the detected curse debuff; it does not blindly recast on every enemy in view." },
             { "Necro_Devour_CorpseOrLotD", "Not for {r:Devouring Aura}. Needs combat context or an enemy within 60 yards. During {p:Necromancer_LandOfTheDead}, activate without requiring a visible corpse; otherwise require a corpse within 60 yards and {res:Essence} below maximum. {r:Cannibalize} adds health-based corpse use. Pestilence 4-piece also consumes corpses to maintain its defensive stacks or refresh them below 2 seconds. Other skill owners keep their input priority." },
             { "Skill_NecFrailty", "Not for {r:Aura of Frailty}. Curse a qualifying elite, boss, goblin or keywarden within 18 yards of the cursor when below 15% {res:Life}. {r:Early Grave} raises that threshold to 18% but requires your {res:Life} at least 30%. Requires enough {res:Essence}. This is an execution-focused activate rather than continuous curse maintenance at full enemy health." },
