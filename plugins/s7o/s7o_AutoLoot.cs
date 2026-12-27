@@ -277,12 +277,6 @@ namespace Turbo.Plugins.s7o
         private bool _autoUrshiTalkDone;
         private bool _autoUrshiHandoffCommitted;
         private bool _autoUrshiMobilityHandoffLocked;
-#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
-        private long _nextAutoUrshiDeferredLootTraceMs;
-        private bool _autoUrshiDeferredLootTraced;
-        private bool _autoUrshiLootReopened;
-        private int? _lastAutoUrshiHandoffPickupSeed;
-#endif
         private bool _autoUrshiGemHandoffActive;
         private bool _autoUrshiHandoffPortalObserved;
         private bool _autoUrshiHandoffTransformObserved;
@@ -297,10 +291,24 @@ namespace Turbo.Plugins.s7o
         private int _autoUrshiObservedLegendaryRewardCount;
         private bool _autoUrshiBloodShardRewardObserved;
         public bool WaitForBloodShards { get; set; }
-        private long _rewardLastVisibleMs, _nativeShardSinceMs;
+        
+        private int _pouchTick = -1;
+        private bool _pouchFull;
+        private bool PouchFull()
+        {
+            int tick=Hud.Game.CurrentGameTick;
+            if(tick!=_pouchTick || tick<0)
+            {
+                long balance,cap;
+                _pouchFull=ReadShardPouch(out balance,out cap) && balance>=cap;
+                _pouchTick=tick;
+                
+            }
+            return _pouchFull;
+        }
         private bool CompleteRewardMode
         {
-            get { return WaitForBloodShards && _talkToUrshiAfterLoot && !_autoUrshiTalkDone && _postRiftCleanupStartedMs != 0; }
+            get { return WaitForBloodShards && _talkToUrshiAfterLoot && !_autoUrshiTalkDone && _postRiftCleanupStartedMs != 0 && !PouchFull(); }
         }
 
         private uint _autoUrshiNavigationWorldId;
@@ -318,6 +326,11 @@ namespace Turbo.Plugins.s7o
         private int _autoUrshiRejectedReturnProbes;
         private bool _autoUrshiReturning;
         private bool _autoUrshiActorPathActive;
+        private long _urshiRetryUntil, _urshiRetryAt;
+        private bool _urshiWalkingCast;
+        private bool _urshiAimReplanned, _urshiRetryUsed, _urshiRetryPending;
+        private int _urshiRushCharges = -1;
+        private IWorldCoordinate _urshiProbeOrigin;
         private bool _autoUrshiMapHoverBlocked;
         private bool _autoUrshiApproachAborted;
         private long _autoUrshiApproachSampleMs;
@@ -590,7 +603,7 @@ namespace Turbo.Plugins.s7o
             _pendingStuckResyncSeed = 0;
             _pendingStuckResyncSelectionRetry = false;
             _pendingStuckResyncUiBlocked = false;
-            _lastStackedLootClickMs = 0;
+            _lastStackedLootClickMs = 0; _pileAttempts=0;
             _lastStackedLootClickX = 0;
             _lastStackedLootClickY = 0;
             if (!keepDroppedSuppress)
@@ -668,13 +681,16 @@ namespace Turbo.Plugins.s7o
             ResetAutoUrshiReturnState();
         }
 
+        private long _rewardPickedAt;
         public void OnItemPicked(IItem item)
         {
             if (item == null) return;
+            if (CompleteRewardMode && _autoUrshiRewardGateStartedMs!=0 && !IsBloodShard(item))
+                _rewardPickedAt=Hud.Game.CurrentRealTimeMilliseconds;
             if (CompleteRewardMode && IsBloodShard(item))
             {
                 _autoUrshiBloodShardRewardObserved = true;
-                _rewardLastVisibleMs = Hud.Game.CurrentRealTimeMilliseconds;
+                
                 TraceAutoUrshiHandoff("shards-picked");
             }
             // Evaluate before the ordinary pickup callback clears player-dropped
@@ -1042,24 +1058,49 @@ namespace Turbo.Plugins.s7o
             if (_materialLiftFallbackSeed != 0 && !candidates.Any(c => c.Item != null && c.Item.Seed == _materialLiftFallbackSeed))
                 ClearMaterialFallback(_materialLiftFallbackSeed);
 
-            // Collect selected rewards throughout the drop sequence. Let in-radius shards
-            // disappear natively first, then fall back to normal pickup if still present.
-            if (postRiftCleanup && CompleteRewardMode && !_autoUrshiHandoffCommitted)
+            // Currency uses native proximity collection. Never feed shards to item click recovery.
+            var shard=candidates.FirstOrDefault(c=>IsBloodShard(c.Item));
+            if(shard==null && !_shardBypass) _shardOnlyAt=-1;
+            if(shard!=null)
             {
-                if (candidates.Count > 0) _rewardLastVisibleMs = now;
-                float radius = Hud.Game.Me.Stats.PickupRange;
-                if (!candidates.Any(c => IsBloodShard(c.Item) && c.Item.CentralXyDistanceToMe <= radius))
-                    _nativeShardSinceMs = 0;
-                else
+                candidates.RemoveAll(c=>IsBloodShard(c.Item));
+                // Close stacks get first use of the cursor. Finish any already-started ground probe.
+                bool pileFirst=postRiftCleanup && CompleteRewardMode && candidates.Count>=2 &&
+                    _currencyPoint==null && !PileStalled(now) &&
+                    candidates.Any(c=>c.Item.CentralXyDistanceToMe<=_normalPickupRangeYards && IsStackedWithAnother(c,candidates));
+                if(postRiftCleanup && CompleteRewardMode && !_autoUrshiHandoffCommitted)
+                    CheckShardProgress(now,candidates.Count==0);
+                if(!SkipShardPickup() && (!postRiftCleanup || (CompleteRewardMode && !_autoUrshiHandoffCommitted)) &&
+                    (!pileFirst || EarlyPileStep(shard.Item,now)) &&
+                    TryCurrencyStep(shard.Item,now,candidates.Count>0)) return;
+            }
+            else if(_currencyAcd!=0 && _shardPile==null && postRiftCleanup &&
+                candidates.Any(c=>c.Item.AcdId==_currencyAcd))
+            {
+                // Let the same ground probe finish before rotating the item underneath it.
+                if(_currencyPoint!=null && candidates.Count==1)
                 {
-                    if (_nativeShardSinceMs == 0) _nativeShardSinceMs = now;
-                    if (now - _nativeShardSinceMs < PickupAcknowledgeMs)
-                        candidates.RemoveAll(c => IsBloodShard(c.Item) && c.Item.CentralXyDistanceToMe <= radius);
+                    // Cancel only the optional pile probe. The remaining item still needs pickup.
+                    _currencyPoint=null; _lootNavProbeTick=0; _pileOpposite=false;
+                    
+                }
+                else if(_currencyPoint!=null && now>=_currencyStart && now-_currencyStart<=3200)
+                {
+                    var pendingPile=candidates.First(c=>c.Item.AcdId==_currencyAcd);
+                    if(TryCurrencyStep(pendingPile.Item,now,true)) return;
+                    _currencyPoint=null; _lootNavProbeTick=0;
                 }
             }
-
-            // Once the established gem/legendary pile is clear, commit before
-            // ordinary late drops can hold the Urshi handoff open.
+            else if(_currencyAcd!=0)
+            {
+                _currencyAcd=0;
+                if(postRiftCleanup && WaitForBloodShards && _lootNavKind==null)
+                {
+                    _currencyPoint=null; _lootNavProbeTick=0; _lootNavNextClick=0;
+                    if (_autoUrshiBloodShardRewardObserved && candidates.Count==0) TraceAutoUrshiHandoff("currency-cleared");
+                }
+            }
+            
             if (postRiftCleanup && (!CompleteRewardMode || _autoUrshiHandoffCommitted) && TryCommitAutoUrshiHandoff(now) && candidates.Count > 0)
                 candidates = candidates.Where(c => IsAutoUrshiHandoffLoot(c.Item)).ToList();
 
@@ -1109,6 +1150,7 @@ namespace Turbo.Plugins.s7o
                     // that command with a map waypoint if on-screen state flickers.
                     if (_autoUrshiActorPathActive)
                     {
+                        if (TryResumeUrshiMobility(now,urshi)) return;
                         if (!playerMoving && IsAutoUrshiTalkActorClickable(urshi))
                             TryTalkToUrshiAfterLoot(now, urshi);
                         return;
@@ -1236,6 +1278,15 @@ namespace Turbo.Plugins.s7o
                 target=routeAlternate;
                 if (postRiftCleanup) TraceAutoUrshiHandoffPickup(target.Item);
             }
+            if(IsBloodShard(target.Item)) return;
+            if(shard==null && postRiftCleanup && stackedLoot && !target.UrshiRisk && PileStalled(now) &&
+                target.Item.CentralXyDistanceToMe<=10 && target.Item.CentralXyDistanceToMe>=3 &&
+                IsStackedWithAnother(target,candidates) && TryCurrencyStep(target.Item,now,true)) return;
+            // Gold is incidental. Never let it take the cursor from the last reward.
+            if(shard==null && (!postRiftCleanup || (stackedLoot && candidates.Count>1 &&
+                IsStackedWithAnother(target,candidates))) && target.Item.CentralXyDistanceToMe<=10 && GoldReady(target.Item,now,postRiftCleanup) &&
+                (!postRiftCleanup || _currencyPoint!=null || EarlyPileStep(target.Item,now)) &&
+                TryCurrencyStep(target.Item,now,postRiftCleanup && stackedLoot)) return;
             bool targetStacked = stackedLoot && IsStackedWithAnother(target, candidates);
             if (wideCleanup && (!targetStacked || target.Item.CentralXyDistanceToMe > _normalPickupRangeYards))
                 _wideCleanupCommittedSeed = target.Item.Seed;
@@ -1253,6 +1304,7 @@ namespace Turbo.Plugins.s7o
 
         private void MarkLootPickupProgress()
         {
+            _pileAttempts=0;
             _lootProgressSerial = _lootProgressSerial == int.MaxValue ? 1 : _lootProgressSerial + 1;
             ResetMaterialSelectionMisses();
             try { _lastLootProgressMs = Hud.Game.CurrentRealTimeMilliseconds; }
@@ -1284,17 +1336,14 @@ namespace Turbo.Plugins.s7o
         private void ResetAutoUrshiRewardBatch()
         {
             _autoUrshiMobilityHandoffLocked = false;
-#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
-            _nextAutoUrshiDeferredLootTraceMs = 0;
-            _autoUrshiDeferredLootTraced = false;
-            _autoUrshiLootReopened = false;
-            _lastAutoUrshiHandoffPickupSeed = null;
-#endif
-            _autoUrshiRewardGateStartedMs = 0;
+            _autoUrshiRewardGateStartedMs = 0; _rewardPickedAt=0;
             _autoUrshiObservedLegendarySeeds.Clear();
             _autoUrshiObservedLegendaryRewardCount = 0;
             _autoUrshiBloodShardRewardObserved = false;
-            _rewardLastVisibleMs = _nativeShardSinceMs = 0;
+            _goldCenter=null; _goldSampleTick=-1; _goldCount=0;
+            _earlyPile=null; _pileResumeAt=0; _goldRetryAt=0;
+            _pouchTick=-1; _shardBypass=false; _shardOnlyAt=-1; _shardBalance=-1;
+            _currencyAcd=0;
         }
 
         private uint _guardianRewardWorld,_guardianRewardAcd,_guardianRewardAnn;
@@ -1427,7 +1476,7 @@ namespace Turbo.Plugins.s7o
                     if (CompleteRewardMode)
                     {
                         if (item.WorldId != Hud.Game.Me.WorldId) continue;
-                        _rewardLastVisibleMs = Hud.Game.CurrentRealTimeMilliseconds;
+                        
                         TraceAutoUrshiHandoff("shards-seen");
                     }
                     _autoUrshiBloodShardRewardObserved = true;
@@ -1491,6 +1540,8 @@ namespace Turbo.Plugins.s7o
             if(_lootNavKind=="urshi")ClearLootNavigation();
 
             _autoUrshiNavigationWorldId = 0;
+            _urshiRetryUntil=_urshiRetryAt=0;
+            _urshiRetryUsed=false;
             _autoUrshiMobilityBlockedUntil = 0;
             _autoUrshiReturnProbeTick = 0;
             _autoUrshiReturnProbeMs = 0;
@@ -2130,18 +2181,38 @@ private void TrackAutoUrshiNavigationWorld()
                 .ThenBy(c => c.Priority)
                 .FirstOrDefault();
 
-            if (best == null || _lastStackedLootClickMs == 0 || now - _lastStackedLootClickMs > StackedLootRotationMemoryMs)
+            if (best == null) return null;
+            bool lowRows=wideCleanup && respectStackedSkip && !farUrshiLootRisk &&
+                best.Item.CentralXyDistanceToMe<=_normalPickupRangeYards && best.Item.ScreenCoordinate!=null;
+            if (!lowRows && (_lastStackedLootClickMs == 0 || now - _lastStackedLootClickMs > StackedLootRotationMemoryMs))
                 return best;
 
             List<LootCandidate> cluster = eligible
                 .Where(c => c != null && c.Item != null
                     && c.UrshiRisk == best.UrshiRisk
+                    && c.Item.ScreenCoordinate!=null && best.Item.ScreenCoordinate!=null
+                    && (!lowRows || c.Item.CentralXyDistanceToMe<=_normalPickupRangeYards)
                     && IsStackedLootPair(c.Item, best.Item))
                 .ToList();
 
             if (cluster.Count < 2)
                 return best;
 
+            // Use the existing click-base projection; never click an unverified screen row.
+            if(lowRows)
+            {
+                LootCandidate lowest=null;
+                int bottom=int.MinValue;
+                foreach(var row in cluster)
+                {
+                    if(row.Item.Seed==_lastClickSeed) continue;
+                    int x,y;
+                    GetItemClickBase(row.Item,IsNoSpaceMaterialPickup(row.Item),out x,out y);
+                    if(y>bottom || (y==bottom && lowest!=null && row.Item.Seed==best.Item.Seed))
+                    { bottom=y; lowest=row; }
+                }
+                if(lowest!=null) return lowest;
+            }
             // A collapsing floor-label stack is faster and more reliable when the next
             // click jumps away from the previous label position instead of chasing the
             // newly adjacent row. This changes only candidate order; Urshi-risk items
@@ -3304,6 +3375,9 @@ private void TrackAutoUrshiNavigationWorld()
             _lastClickSeed = item.Seed;
             if (stackedLoot)
             {
+                if(_pileAttempts==0 || now-_lastStackedLootClickMs>StackedLootRotationMemoryMs || now<_lastStackedLootClickMs)
+                { _pileAttempts=0; _pileFirstClick=now; }
+                _pileAttempts++;
                 RememberStackedLootClick(item, now);
                 _stackedLootSkipUntilMs[item.Seed] = now + StackedLootSkipMs;
             }
@@ -3759,7 +3833,9 @@ private void TrackAutoUrshiNavigationWorld()
             ActorSnoEnum actor = item.SnoActor != null ? item.SnoActor.Sno : 0;
             uint itemSno = item.SnoItem != null ? item.SnoItem.Sno : 0;
 
-            if (actor == ActorSnoEnum._horadricrelic) return IsBloodShardCapped() ? -1 : 0;
+            // Ignore Reusable Parts only during the automatic Guardian-to-Urshi cleanup.
+            if (actor == ActorSnoEnum._crafting_assortedparts_05 && _talkToUrshiAfterLoot && _postRiftCleanupStartedMs!=0) return -1;
+            if (actor == ActorSnoEnum._horadricrelic) return SkipShardPickup() ? -1 : 0;
             if (IsGreaterRiftKey(actor)) return 1;
             if (IsAngelicCrucible(item)) return _screams ? 4 : -1;
             if (IsPlan(item) || IsWhisper(item)) return 2;
@@ -4074,12 +4150,44 @@ private void TrackAutoUrshiNavigationWorld()
             return !string.IsNullOrEmpty(name) && name.IndexOf("Whisper of Atonement", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        private bool IsBloodShardCapped()
+        private long _shardOnlyAt=-1, _shardBalance=-1;
+        private bool _shardBypass;
+        private bool ReadShardPouch(out long balance,out long cap)
         {
-            try { return Hud.Game.Me.Materials.BloodShard >= 500 + Hud.Game.Me.HighestSoloRiftLevel * 10; }
+            balance=cap=-1;
+            try
+            {
+                var me=Hud.Game.Me;
+                balance=me.Materials.BloodShard;
+                int level=me.HighestSoloRiftLevel;
+                if(level<0 || level>150 || balance<0) return false;
+                cap=500L+10L*level;
+                return true;
+            }
             catch { return false; }
         }
-
+        private bool SkipShardPickup()
+        {
+            return PouchFull() || (_shardBypass && CompleteRewardMode);
+        }
+        // One budget across changing shard actors. Only actual gains extend it.
+        private void CheckShardProgress(long now,bool onlyShards)
+        {
+            if(!onlyShards) { _shardOnlyAt=-1; _shardBalance=-1; return; }
+            long balance,cap;
+            bool known=ReadShardPouch(out balance,out cap);
+            if(known && balance>=cap) return;
+            if(_shardOnlyAt<0 || now<_shardOnlyAt || (balance>=0 && _shardBalance>=0 && balance>_shardBalance))
+            {
+                _shardOnlyAt=now;
+                
+            }
+            if(balance>=0) _shardBalance=balance;
+            if(now-_shardOnlyAt<2500) return;
+            _shardBypass=true;
+            if(_shardPile!=null) { _currencyPoint=null; _lootNavProbeTick=0; _currencyAcd=0; }
+            
+        }
         private bool IsLocalGhosted()
         {
             try
@@ -4468,16 +4576,18 @@ private void TrackAutoUrshiNavigationWorld()
         {
             _lootNavKind=null;_lootNavGoal=_lootNavWaypoint=_lootNavProgressPoint=null;_lootNavEpoch=null;
             _lootNavWorld=_lootNavAcd=_lootNavDoor=0;_lootNavProbeTick=0;_lootNavCasting=false;
+            _urshiWalkingCast=false; _urshiProbeOrigin=null;
+            _urshiRetryPending=false; _urshiRushCharges=-1; _urshiAimReplanned=false;
             _lootNavProgressAt=_lootNavNextClick=_lootNavNextAlternateCheck=0;_lootNavReplans=0;
             ClearAutoUrshiMobilityAim();
             _autoUrshiMapHoverBlocked = false;
         }
-        private Dictionary<string,object> LootMapStatus()
+        private Dictionary<string,object> LootMapStatus(bool retryUrshi=false)
         {
             try {
                 if(_lootMapPlugin==null||!_lootMapPlugin.Enabled||_lootMapGet==null) {
                     int tick=Hud.Game.CurrentGameTick;
-                    if(_lootMapAttachTick!=int.MinValue&&unchecked(tick-_lootMapAttachTick)<60)return null;
+                    if(_lootMapAttachTick!=int.MinValue&&unchecked((uint)(tick-_lootMapAttachTick))<(retryUrshi?6u:60u))return null;
                     _lootMapAttachTick=tick;_lootMapGet=null;_lootMapPlugin=null;
                     foreach(var plugin in Hud.AllPlugins) {
                         if(plugin==null||!plugin.Enabled)continue;
@@ -4510,6 +4620,32 @@ private void TrackAutoUrshiNavigationWorld()
             if(xyz==null||xyz.Length!=3||xyz.Any(v=>float.IsNaN(v)||float.IsInfinity(v)))return null;
             return Hud.Window.CreateWorldCoordinate(xyz[0],xyz[1],xyz[2]);
         }
+        // A native NPC click keeps walking while the map or skill becomes available.
+        // Never replace this walk with a waypoint, or postpone a nearby interaction.
+        private bool TryResumeUrshiMobility(long now,IActor urshi)
+        {
+            if(now>_urshiRetryUntil || urshi==null || urshi.WorldId!=Hud.Game.Me.WorldId ||
+                urshi.FloorCoordinate==null || Hud.Game.Me.FloorCoordinate==null ||
+                Hud.Game.Me.FloorCoordinate.XYDistanceTo(urshi.FloorCoordinate)<AutoUrshiMobilityMinYards)
+            {
+                if(_lootNavKind=="urshi" && !_lootNavCasting) ClearLootNavigation();
+                return false;
+            }
+            if(now<_autoUrshiMobilityBlockedUntil || (_autoUrshiMobilityAim==null && now<_urshiRetryAt))
+                return false;
+            _urshiRetryAt=now+80;
+            bool handled=TryMapNavigateLootGoal(urshi.FloorCoordinate,0,"urshi",true,now,null,out _);
+            if(_lootNavCasting)
+            {
+                _urshiWalkingCast=true;
+                _autoUrshiActorPathActive=false;
+                _autoUrshiReturning=false;
+                ResetAutoUrshiApproachSample();
+                return true;
+            }
+            return handled && _autoUrshiMobilityAim!=null;
+        }
+
         private bool TryMapNavigateUrshi(long now)
         {
             if(!_autoUrshiHasLastSeenWorld||_autoUrshiTalkDone||_autoUrshiApproachAborted)return false;
@@ -4642,21 +4778,7 @@ private void TrackAutoUrshiNavigationWorld()
         [System.Diagnostics.Conditional("S7O_AUTOLOOT_URSHI_DIAGNOSTICS")]
         private void TraceBlockedCleanupRoute(string reason,uint item,uint next,long now)
         {
-#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
-            if(_lastBlockedLootTraceItem==item && _lastBlockedLootTraceNext==next
-                && now-_lastBlockedLootTraceAt<1000)return;
-            _lastBlockedLootTraceAt=now;_lastBlockedLootTraceItem=item;_lastBlockedLootTraceNext=next;
-            try {
-                Hud.TextLog.Log("s7o_AutoLoot_Urshi","PICKUP_ROUTE reason="+reason+" item="+item+" next="+next
-                    +" elapsedMs="+(now-_lootNavProgressAt)+" world="+Hud.Game.Me.WorldId
-                    +" tick="+Hud.Game.CurrentGameTick,false,true);
-            } catch { }
-#endif
         }
-#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
-        private long _lastBlockedLootTraceAt;
-        private uint _lastBlockedLootTraceItem,_lastBlockedLootTraceNext;
-#endif
 
         private bool TryMapNavigateLootGoal(IWorldCoordinate goal,uint acd,string kind,bool cleanup,long now,
             List<LootCandidate> alternatives,out LootCandidate alternate)
@@ -4683,7 +4805,7 @@ private void TrackAutoUrshiNavigationWorld()
                 && _lootNavCasting && ObserveLootNavigationCast(from, kind, distance, now))
                 return true;
 
-            var status=LootMapStatus();
+            var status=LootMapStatus(kind=="urshi" && _autoUrshiActorPathActive);
             if(status==null){
                 if(kind=="urshi")TraceAutoUrshiMobility("map-unavailable",distance,null,now);
                 DiagLootRoute(now,null,null,null,null);ClearLootNavigation();return false;
@@ -4744,6 +4866,7 @@ private void TrackAutoUrshiNavigationWorld()
                 } else if(now>=_autoUrshiMobilityBlockedUntil
                     && TryAdvanceAutoUrshiMobility(from,goal,straight,distance,now,out urshiRoute))
                     return true;
+                if(_autoUrshiActorPathActive) return false;
             }
             else if(cleanup&&distance>=22&&now>=_lootNavMobilityBlockedUntil) {
                 float reach;var skill=LootNavigationSkill(out reach);
@@ -4844,6 +4967,13 @@ private void TrackAutoUrshiNavigationWorld()
             }
             return null; // Spirit Walk/Vault/charges never inherit terrain-teleport permission.
         }
+        private static bool UrshiRushReady(IPlayerSkill skill)
+        {
+            // Single-use runes may report zero charges even when ready.
+            return !skill.IsOnCooldown && (skill.Charges>0 ||
+                !string.Equals(skill.RuneNameEnglish,"Metabolism",StringComparison.OrdinalIgnoreCase));
+        }
+
         private bool TryGetAutoUrshiMobility(IPlayerSkill skill,out LootMobilityKind kind,out float reach)
         {
             kind=LootMobilityKind.GroundDash; reach=0;
@@ -4856,7 +4986,7 @@ private void TrackAutoUrshiNavigationWorld()
             }
             if(sno==powers.Necromancer_BloodRush.Sno) {
                 reach=49.5f;
-                return me.Defense!=null && me.Defense.HealthMax>0 && me.Defense.HealthCur/me.Defense.HealthMax>=0.30f;
+                return UrshiRushReady(skill) && me.Defense!=null && me.Defense.HealthMax>0 && me.Defense.HealthCur/me.Defense.HealthMax>=0.30f;
             }
             if(sno==powers.Wizard_Teleport.Sno)reach=49.5f;
             else if(sno==powers.Barbarian_Leap.Sno || sno==powers.Crusader_FallingSword.Sno)reach=34.5f;
@@ -4898,19 +5028,26 @@ private void TrackAutoUrshiNavigationWorld()
         private void ClearAutoUrshiMobilityAim()
         {
             if(_autoUrshiMobilityAim==null)return;
-            _autoUrshiMobilityAim=null; _autoUrshiMobilitySkill=0; _lootNavProbeTick=0;
+            _urshiProbeOrigin=null; _autoUrshiMobilityAim=null; _autoUrshiMobilitySkill=0; _lootNavProbeTick=0;
             _autoUrshiDashRetargeted = false;
         }
 
-        private static bool IsMobilityHoverBlocked(bool urshiDash, ActionKey key, uint world,
+        private static bool IsMobilityHoverBlocked(bool urshi, bool monkDash, ActionKey key, uint world,
             IActor hoveredActor, bool monsterHovered)
         {
             if (monsterHovered) return true;
             if (hoveredActor == null) return false;
-            // LMB can interact with the NPC. Keyboard and right-skill Dash keep
-            // the validated aim and use the normal skill input.
-            return !urshiDash || key == ActionKey.LeftSkill ||
-                hoveredActor.WorldId != world || !IsUrshiActor(hoveredActor);
+            // Urshi's label can overlap a validated landing. Keep left-click interaction protected.
+            if (!urshi || hoveredActor.WorldId != world || !IsUrshiActor(hoveredActor)) return true;
+            switch (key)
+            {
+                case ActionKey.Skill1:
+                case ActionKey.Skill2:
+                case ActionKey.Skill3:
+                case ActionKey.Skill4: return false;
+                case ActionKey.RightSkill: return !monkDash;
+                default: return true;
+            }
         }
 
         private bool TryRetargetUrshiDash(IPlayerSkill skill, IWorldCoordinate blockedPoint, int blockedX, int blockedY, long now)
@@ -4956,19 +5093,40 @@ private void TrackAutoUrshiNavigationWorld()
             if(_autoUrshiMobilityAim!=null) {
                 var skill=skills.FirstOrDefault(k=>k!=null && k.SnoPower!=null && k.SnoPower.Sno==_autoUrshiMobilitySkill);
                 LootMobilityKind kind; float reach;
-                if(now-_autoUrshiMobilityAimAt<250 && TryGetAutoUrshiMobility(skill,out kind,out reach)) {
+                bool ready=TryGetAutoUrshiMobility(skill,out kind,out reach);
+                bool fresh=now-_autoUrshiMobilityAimAt<250;
+                if(fresh && ready) {
+                    // Keep a moving camera from restarting the cursor probe every frame.
+                    // Revalidate the adjusted world point before using the existing input checks.
+                    if(_autoUrshiActorPathActive && _urshiProbeOrigin!=null && _lootNavProbeTick!=0 &&
+                        from.XYDistanceTo(_urshiProbeOrigin)<=1.5f)
+                    {
+                        _autoUrshiMobilityAim=_autoUrshiMobilityAim.Offset(from.X-_urshiProbeOrigin.X,
+                            from.Y-_urshiProbeOrigin.Y,from.Z-_urshiProbeOrigin.Z);
+                        _urshiProbeOrigin=from.Offset(0,0,0);
+                    }
                     var point=CheckAutoUrshiMobilityPoint(from,_autoUrshiMobilityAim,goal,distance,kind,reach);
-                    if(point!=null && point.XYDistanceTo(_autoUrshiMobilityAim)<1
-                        && TryLootNavigationInput(_autoUrshiMobilityAim,skill,null,now,kind==LootMobilityKind.SpeedBoost))
-                        return true;
+                    if(point!=null && point.XYDistanceTo(_autoUrshiMobilityAim)<1)
+                    {
+                        if(TryLootNavigationInput(_autoUrshiMobilityAim,skill,null,now,kind==LootMobilityKind.SpeedBoost))
+                            return true;
+                        // Keep existing input rejection backoffs and cursor ownership.
+                        ClearAutoUrshiMobilityAim();
+                        return false;
+                    }
+                    TraceAutoUrshiMobility(point==null?"aim-geometry-rejected":"aim-landing-changed",distance,skill,now);
                 }
+                else TraceAutoUrshiMobility(ready?"aim-expired":"aim-skill-unavailable",distance,skill,now);
+                bool replan=ready && !_urshiAimReplanned && !_autoUrshiDashRetargeted;
                 ClearAutoUrshiMobilityAim();
-                if(now>=_autoUrshiMobilityBlockedUntil) {
+                if(!replan) {
                     _autoUrshiMobilityBlockedUntil=now+250;
-                    TraceAutoUrshiMobility("aim-unavailable",distance,skill,now);
+                    return false;
                 }
-                return false;
+                // Reuse the normal candidate search once, with the current player position.
+                _urshiAimReplanned=true;
             }
+            else _urshiAimReplanned=false;
 
             for(int mode=0;mode<=2;mode++) {
                 foreach(var skill in skills) {
@@ -5015,23 +5173,191 @@ private void TrackAutoUrshiNavigationWorld()
         private void TraceAutoUrshiMobility(string reason,double distance,IPlayerSkill skill,long now,
             IActor hoveredActor = null,bool monsterHovered = false)
         {
-#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
-            if(reason==_autoUrshiLastMobilityTrace && now-_autoUrshiLastMobilityTraceAt<1000)return;
-            _autoUrshiLastMobilityTrace=reason; _autoUrshiLastMobilityTraceAt=now;
-            try {
-                Hud.TextLog.Log("s7o_AutoLoot_Urshi", "URSHI_MOBILITY reason="+reason+" yards="+distance.ToString("0.0")
-                    +" skill="+(skill==null?"none":skill.SnoPower.Sno.ToString())
-                    +(hoveredActor!=null && hoveredActor.SnoActor!=null ? " hoverActor="+hoveredActor.SnoActor.Sno : "")
-                    +(monsterHovered ? " hoverMonster=true" : "")
-                    +" world="+Hud.Game.Me.WorldId+" tick="+Hud.Game.CurrentGameTick,false,true);
-            } catch { }
-#endif
         }
-#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
-        private string _autoUrshiLastMobilityTrace;
-        private long _autoUrshiLastMobilityTraceAt;
-#endif
 
+        private uint _currencyAcd;
+        private long _pileProbeStarted, _pileResumeAt, _goldRetryAt;
+        private long _goldChangedAt;
+        private int _goldSampleTick=-1, _goldCount;
+        private IWorldCoordinate _goldCenter;
+
+        // Observe only active nearby stacks. Ordinary pickup continues during the settling window.
+        private bool GoldReady(IItem item,long now,bool cleanup)
+        {
+            var center=item.FloorCoordinate;
+            if(center==null) return false;
+            int tick=Hud.Game.CurrentGameTick;
+            bool same=cleanup && _goldCenter!=null && now>=_goldChangedAt &&
+                center.XYDistanceTo(_goldCenter)<3 && Math.Abs(center.Z-_goldCenter.Z)<3;
+            if(!same || tick<_goldSampleTick || tick-_goldSampleTick>=3)
+            {
+                int count=0;
+                foreach(var g in Hud.Game.Items)
+                {
+                    if(g==null || g.Location!=ItemLocation.Floor || g.SnoActor==null ||
+                       g.SnoActor.Kind!=ActorKind.Gold || g.FloorCoordinate==null ||
+                       g.WorldId!=item.WorldId || g.FloorCoordinate.XYDistanceTo(center)>=3) continue;
+                    if(!cleanup) return true;
+                    count++;
+                }
+                if(!cleanup) return false;
+                if(!same || count!=_goldCount) _goldChangedAt=now;
+                _goldCenter=center.Offset(0,0,0); _goldSampleTick=tick; _goldCount=count;
+            }
+            return _goldCount>0 && (CompleteRewardMode || now-_goldChangedAt>=90);
+        }
+        private bool _pileHoverBlocked, _pileOpposite;
+        private static IWorldCoordinate ShortPileStep(IWorldCoordinate from,IWorldCoordinate goal,int attempt,bool opposite)
+        {
+            double side=((attempt&1)==0?1:-1)*(opposite?-1:1);
+            double bearing=Math.Atan2(goal.Y-from.Y,goal.X-from.X);
+            double angle=bearing+side*(from.XYDistanceTo(goal)<1.5f?Math.PI/2:opposite?0.74:0.44);
+            return from.Offset(2.75f*(float)Math.Cos(angle),2.75f*(float)Math.Sin(angle),0);
+        }
+        private IWorldCoordinate _earlyPile;
+        private uint _earlyWorld;
+        private long _earlyAt;
+        private bool EarlyPileStep(IItem item,long now)
+        {
+            if(item==null || item.FloorCoordinate==null || item.CentralXyDistanceToMe>10 ||
+                _currencyPoint!=null || _lootNavProbeTick!=0 || _itemRecoverySeed!=0 ||
+                _urshiRiskHoverSeed!=0 || _materialHoverSeed!=0 || _ultrawideStackedHoverSeed!=0 ||
+                now<_pileResumeAt || Hud.Game.Me.AnimationState==AcdAnimationState.Running) return false;
+            if(_earlyPile!=null && _earlyWorld==item.WorldId && now>=_earlyAt && now-_earlyAt<1500 &&
+                _earlyPile.XYDistanceTo(item.FloorCoordinate)<4) return false;
+            _earlyPile=item.FloorCoordinate.Offset(0,0,0); _earlyWorld=item.WorldId; _earlyAt=now;
+            return true;
+        }
+        private int _pileAttempts;
+        private long _pileFirstClick;
+        private bool PileStalled(long now)
+        {
+            return _pileAttempts>=2 && now-_pileFirstClick>=200 && now>=_lastStackedLootClickMs &&
+                now-_lastStackedLootClickMs<=StackedLootRotationMemoryMs;
+        }
+        private IWorldCoordinate _shardPile;
+        private long _yieldShardUntil;
+        private long _currencyNext,_currencyStart;
+        private int _currencyAttempt;
+        private IWorldCoordinate _currencyPoint;
+        // Aim beyond the labels so the path passes through the pickup radius.
+        private static IWorldCoordinate ShardCrossing(IWorldCoordinate from,IWorldCoordinate goal,int attempt)
+        {
+            float distance=from.XYDistanceTo(goal);
+            double angle=Math.Atan2(goal.Y-from.Y,goal.X-from.X);
+            int variant=(attempt-2)%8;
+            double offset=variant<2?0:(variant%2==0?1:-1)*(variant<4?0.12:variant<6?0.24:0.36);
+            if(distance<1.5f) offset=variant*Math.PI/4;
+            float travel=Math.Min(15f,distance+(variant==0?5f:variant==1?9f:7f));
+            return from.Offset(travel*(float)Math.Cos(angle+offset),travel*(float)Math.Sin(angle+offset),0);
+        }
+
+        private bool TryCurrencyStep(IItem item,long now,bool otherLoot=false)
+        {
+            if(item.FloorCoordinate==null || Hud.Game.IsInTown || IsBlockingLootUiOpen() ||
+                !Hud.Window.IsForeground || s7o_InputReleaseArbiter.HasPendingRelease) return false;
+            var from=Hud.Game.Me.FloorCoordinate;
+            if(otherLoot && _currencyPoint==null && now<_pileResumeAt) return false;
+            bool shardPile=IsBloodShard(item);
+            if(!shardPile && otherLoot && _currencyPoint==null && now<_goldRetryAt) return false;
+            // Adjacent stacks share one retry budget even when their actor order changes.
+            bool samePile=shardPile && _currencyAcd!=0 && _shardPile!=null &&
+                _shardPile.XYDistanceTo(item.FloorCoordinate)<=2f && Math.Abs(_shardPile.Z-item.FloorCoordinate.Z)<2;
+            if((_currencyAcd!=item.AcdId && !samePile) || now<_currencyStart)
+            {
+                _shardPile=shardPile?item.FloorCoordinate.Offset(0,0,0):null;
+                _yieldShardUntil=0;
+                _currencyAcd=item.AcdId; _currencyStart=now; _currencyNext=0; _currencyAttempt=0;
+                _currencyPoint=null; ClearLootNavigation();
+            }
+            if(otherLoot && now<_yieldShardUntil && _lootNavProbeTick==0)
+            {
+                
+                return false;
+            }
+            // A visible shard still blocks Urshi. Back off instead of permanently disarming its only movement path.
+            bool shardRecovery=shardPile && CompleteRewardMode && !otherLoot &&
+                (_currencyAttempt>=8 || now-_currencyStart>3200);
+            if(!shardRecovery && (now-_currencyStart>3200 || _currencyAttempt>=8)) return false;
+            if(now<_currencyNext || now<_lootNavNextClick) return true;
+            if(Hud.Game.Me.AnimationState==AcdAnimationState.Running) return true;
+            var status=LootMapStatus();
+            if(status==null) return false;
+            _lootNavEpoch=status["epoch"];
+            if(_currencyPoint==null)
+            {
+                var goal=item.FloorCoordinate;
+                double angle=Math.Atan2(goal.Y-from.Y,goal.X-from.X);
+                int k=_currencyAttempt%5;
+                // Try a wider clear point before repeating a blocked straight projection.
+                if(shardPile && otherLoot && k!=0) k=k==1?3:k==2?4:k-2;
+                angle+=(k%2==1?1:-1)*((k+1)/2)*0.47;
+                float distance=from.XYDistanceTo(goal);
+                // Cross the shard pile rather than stopping at its center.
+                float step=Math.Max(3.25f,Math.Min(10f,distance+(CompleteRewardMode && IsBloodShard(item)?2f:0f)));
+                _pileProbeStarted=now; _pileOpposite=false;
+                if(distance<=10 && (otherLoot || shardPile))
+                {
+                    // Approach beside the pile rather than clicking through its labels.
+                    // When already standing on it, a short lateral step wakes pickup radius.
+                    double side=(_currencyAttempt%2==0 ? 1 : -1);
+                    double across=2.5*side;
+                    double forward=distance+(_currencyAttempt%4>=2 ? 1.5 : 0);
+                    if(distance<1) forward=0;
+                    angle=Math.Atan2(goal.Y-from.Y,goal.X-from.X)+Math.Atan2(across,forward);
+                    step=(float)Math.Sqrt(forward*forward+across*across);
+                }
+                // A short step avoids aiming into labels, while distant shard-only pickup retains its full approach.
+                _currencyPoint=otherLoot && distance<=10 && (_currencyAttempt<2 || !shardPile)
+                    ? ShortPileStep(from,goal,_currencyAttempt,false)
+                    : from.Offset(step*(float)Math.Cos(angle),step*(float)Math.Sin(angle),0);
+                if(shardPile && CompleteRewardMode && distance<=10 && _currencyAttempt>=2)
+                {
+                    _currencyPoint=ShardCrossing(from,goal,_currencyAttempt);
+                    
+                }
+                _lootNavProbeTick=0;
+            }
+            bool clear=LootMapState(LootMapQuery("corridor",_lootNavEpoch,from,_currencyPoint,0.6f))=="ClearCandidate";
+            // A long crossing may run into a wall beyond the pile. Test a short approach independently.
+            if(!clear && shardPile && CompleteRewardMode && _currencyAttempt>=2 && !_pileOpposite &&
+                _lootNavProbeTick==0 && from.XYDistanceTo(item.FloorCoordinate)<=10)
+            {
+                _currencyPoint=ShortPileStep(from,item.FloorCoordinate,_currencyAttempt,false);
+                clear=LootMapState(LootMapQuery("corridor",_lootNavEpoch,from,_currencyPoint,0.6f))=="ClearCandidate";
+                
+            }
+            bool sent=false;
+            if(clear && now-_pileProbeStarted<=150)
+            {
+                _pileHoverBlocked=false;
+                TryLootNavigationInput(_currencyPoint,null,null,now);
+                if(_lootNavProbeTick!=0) return true;
+                sent=_lootNavNextClick>now;
+                // A blocked hover never sent a click. Allow one fresh, independently validated side probe.
+                if(!sent && _pileHoverBlocked && !_pileOpposite && !_playerMoving &&
+                    now-_pileProbeStarted<110 && from.XYDistanceTo(item.FloorCoordinate)<=10)
+                {
+                    _pileOpposite=true;
+                    _currencyPoint=ShortPileStep(from,item.FloorCoordinate,_currencyAttempt,true);
+                    
+                    return true;
+                }
+            }
+            _lootNavProbeTick=0;
+            if(otherLoot && PileStalled(now)) _pileAttempts=0;
+            _currencyPoint=null; _currencyAttempt++;
+            _currencyNext=now+(shardRecovery?400:sent?300:45);
+            if(otherLoot)
+            {
+                // After both sides fail, give item clicks time to collapse the stack.
+                _pileResumeAt=now+(sent?300:120);
+                _yieldShardUntil=_pileResumeAt;
+                if(!shardPile && !sent && _pileOpposite) _goldRetryAt=now+600;
+            }
+            // Failed probes must not consume the next pickup opportunity.
+            return sent || !otherLoot;
+        }
         private bool TryLootNavigationInput(IWorldCoordinate point,IPlayerSkill skill,IActor door,long now,bool speedBoost=false)
         {
             if(now<_lootNavNextClick)return true;
@@ -5058,6 +5384,8 @@ private void TrackAutoUrshiNavigationWorld()
                 // A staged mobility aim now owns the cursor. Discard any
                 // earlier NPC probe left over from a map-unavailable frame.
                 if (skill != null && _lootNavKind == "urshi") ClearAutoUrshiTalkHover();
+                if(skill!=null && _lootNavKind=="urshi" && _autoUrshiActorPathActive)
+                    _urshiProbeOrigin=Hud.Game.Me.FloorCoordinate.Offset(0,0,0);
                 _lootNavProbeX=x;_lootNavProbeY=y;_lootNavProbeTick=Hud.Game.CurrentGameTick;DiagNavigationWait("cursor-staged",point,x,y,now);return true;
             }
             if(Hud.Game.CurrentGameTick==_lootNavProbeTick)return true;
@@ -5077,6 +5405,7 @@ private void TrackAutoUrshiNavigationWorld()
                 if(door!=null?!door.IsSelected:GetSelectedActorSafe()!=null||Hud.Game.SelectedMonster2!=null){
                     if (door == null && _lootNavKind == "urshi")
                         _autoUrshiMapHoverBlocked = true;
+                    if(object.ReferenceEquals(point,_currencyPoint)) _pileHoverBlocked=true;
                     DiagNavigationWait("hover-blocked",point,x,y,now);
                     if(door==null)RejectLootWalkPoint(point,"hover-blocked");
                     return true;
@@ -5090,13 +5419,13 @@ private void TrackAutoUrshiNavigationWorld()
                 bool urshiDash = urshi && skill.SnoPower.Sno == Hud.Sno.SnoPowers.Monk_DashingStrike.Sno;
                 var hoveredActor = GetSelectedActorSafe();
                 bool monsterHovered = Hud.Game.SelectedMonster2 != null;
-                if (IsMobilityHoverBlocked(urshiDash, skill.Key, Hud.Game.Me.WorldId, hoveredActor, monsterHovered))
+                if (IsMobilityHoverBlocked(urshi, urshiDash, skill.Key, Hud.Game.Me.WorldId, hoveredActor, monsterHovered))
                 {
                     if (urshi)
                     {
                         TraceAutoUrshiMobility("landing-hover-blocked", Hud.Game.Me.FloorCoordinate.XYDistanceTo(_lootNavGoal),
                             skill, now, hoveredActor, monsterHovered);
-                        if (urshiDash && TryRetargetUrshiDash(skill, point, x, y, now))
+                        if (TryRetargetUrshiDash(skill, point, x, y, now))
                         {
                             TraceAutoUrshiMobility("landing-retargeted", Hud.Game.Me.FloorCoordinate.XYDistanceTo(_lootNavGoal),
                                 skill, now, hoveredActor, monsterHovered);
@@ -5108,6 +5437,17 @@ private void TrackAutoUrshiNavigationWorld()
                     else _lootNavMobilityBlockedUntil = now + 1500;
                     return false;
                 }
+                bool rush=urshi && skill.SnoPower.Sno==Hud.Sno.SnoPowers.Necromancer_BloodRush.Sno;
+                int beforeRush=rush?skill.Charges:-1;
+                if(rush && (!UrshiRushReady(skill) || (_urshiRetryPending &&
+                    (beforeRush<_urshiRushCharges || HasLootNavigationCastMovement(Hud.Game.Me.FloorCoordinate)))))
+                {
+                    TraceAutoUrshiMobility("rush-state-changed",Hud.Game.Me.FloorCoordinate.XYDistanceTo(_lootNavGoal),skill,now);
+                    ClearAutoUrshiMobilityAim();
+                    _urshiRetryPending=false;
+                    _autoUrshiMobilityBlockedUntil=now+250;
+                    return false;
+                }
                 if(!PulseLootNavigationSkill(skill)) {
                     if(urshi) {
                         ClearAutoUrshiMobilityAim(); _autoUrshiMobilityBlockedUntil=now+1500;
@@ -5117,7 +5457,11 @@ private void TrackAutoUrshiNavigationWorld()
                 }
                 var from=Hud.Game.Me.FloorCoordinate;
                 uint sno=skill.SnoPower.Sno;
-                if(urshi)ClearAutoUrshiMobilityAim();
+                if(urshi) {
+                    _urshiRushCharges=beforeRush;
+                    _urshiRetryPending=false;
+                    ClearAutoUrshiMobilityAim();
+                }
                 _lootNavCasting=!speedBoost;_lootNavCastAt=now;_lootNavCastTick=Hud.Game.CurrentGameTick;
                 _lootNavCastTimeoutMs=!urshi || sno==Hud.Sno.SnoPowers.Barbarian_Leap.Sno
                     || sno==Hud.Sno.SnoPowers.Crusader_FallingSword.Sno?900:AutoUrshiFastCastTimeoutMs;
@@ -5248,6 +5592,8 @@ private void TrackAutoUrshiNavigationWorld()
             if (actorPath && !_autoUrshiActorPathActive)
             {
                 _autoUrshiActorPathActive = true;
+                _urshiRetryUntil=now+1200;
+                _urshiRetryAt=now;
                 _autoUrshiReturning = false;
                 _autoUrshiReturnProbeTick = 0;
                 // A new actor click is not movement: preserve the no-progress budget.
@@ -5447,6 +5793,14 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
             ClearAutoUrshiTalkHover();
         }
 
+        // Only accelerate a missing cue after real pickup activity in this reward batch.
+        private static bool MissingCueReady(long now,long start,long picked,long clicked)
+        {
+            long age=now-start;
+            if(age>=5500) return true;
+            return age>=4400 && picked>=start && now-Math.Max(picked,clicked)>=250;
+        }
+
         private bool IsAutoUrshiRewardBatchReady(long now)
         {
             if(_guardianRewardPending)return false;
@@ -5456,12 +5810,11 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
 
             if (CompleteRewardMode)
             {
-                // Missing shard notifications must never strand the player. A full pouch
-                // skips the pickup, but still waits for the final reward wave.
-                if (!_autoUrshiBloodShardRewardObserved && now - _autoUrshiRewardGateStartedMs < AutoUrshiHandoffFallbackMs)
+                // A full pouch skips walking, but is not evidence that rewards have appeared.
+                if (!_autoUrshiBloodShardRewardObserved &&
+                    !MissingCueReady(now,_autoUrshiRewardGateStartedMs,_rewardPickedAt,Math.Max(_lastLootProgressMs,_lastClickMs)))
                     return false;
-                if (now - Math.Max(_rewardLastVisibleMs, _autoUrshiRewardGateStartedMs) < NephalemRiftRewardEmptyConfirmMs)
-                    return false;
+                // No quiet period. A later wanted drop can reopen collection during the trip.
                 return !HasVisibleEligibleLootBlockingUrshiTalk();
             }
 
@@ -5521,6 +5874,11 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
             return false;
         }
 
+        private static bool CanRetryUrshiRush(bool used,double distance,int before,int current,bool freshTick)
+        {
+            return freshTick && !used && distance>=AutoUrshiMobilityMinYards && before>=0 && current>=before;
+        }
+
         private bool HasLootNavigationCastMovement(IWorldCoordinate from)
         {
             if (from == null || !from.IsValid) return false;
@@ -5537,6 +5895,12 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
                 _lootNavCasting = false;
                 _lootNavProgressAt = now;
                 _lootNavProbeTick = 0;
+                if(kind=="urshi") { _urshiRetryUsed=false; _urshiRetryPending=false; }
+                if(kind=="urshi" && _urshiWalkingCast)
+                {
+                    _urshiWalkingCast=false;
+                    if(distance<AutoUrshiMobilityMinYards) _nextAutoUrshiTalkMs=0;
+                }
                 if (kind == "urshi") TraceAutoUrshiMobility("movement-observed", distance, null, now);
                 return false;
             }
@@ -5551,8 +5915,21 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
             _lootNavProbeTick = 0;
             if (kind == "urshi")
             {
-                _autoUrshiMobilityBlockedUntil = now + 1500;
-                TraceAutoUrshiMobility("cast-unobserved", distance, null, now);
+                _urshiWalkingCast=false;
+                var rush=_urshiRushCharges<0 ? null : Hud.Game.Me.Powers.UsedSkills.FirstOrDefault(
+                    k=>k!=null && k.SnoPower!=null && k.SnoPower.Sno==Hud.Sno.SnoPowers.Necromancer_BloodRush.Sno);
+                TraceAutoUrshiMobility("cast-unobserved",distance,rush,now);
+                LootMobilityKind retryKind; float retryReach;
+                _urshiRetryPending=CanRetryUrshiRush(_urshiRetryUsed,distance,_urshiRushCharges,
+                    rush==null?-1:rush.Charges,freshTick) &&
+                    TryGetAutoUrshiMobility(rush,out retryKind,out retryReach);
+                if(_urshiRetryPending)
+                {
+                    _urshiRetryUsed=true;
+                    _autoUrshiMobilityBlockedUntil=now;
+                    TraceAutoUrshiMobility("rush-retry-eligible",distance,rush,now);
+                }
+                else _autoUrshiMobilityBlockedUntil=now+1500;
             }
             else _lootNavMobilityBlockedUntil = now + 1500;
 
@@ -5589,9 +5966,6 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
             if (CompleteRewardMode ? !HasVisibleEligibleLootBlockingUrshiTalk() : !HasLiveAutoUrshiPrimaryReward(ignoredByHandoffOnly: true))
                 return;
 
-#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
-            _autoUrshiLootReopened = true;
-#endif
             TraceAutoUrshiHandoff("cleanup-reopened-for-late-reward");
             _autoUrshiHandoffCommitted = false;
             if (_lootNavKind == "urshi")
@@ -5602,63 +5976,16 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
         [System.Diagnostics.Conditional("S7O_AUTOLOOT_URSHI_DIAGNOSTICS")]
         private void TraceAutoUrshiDeferredLoot(long now)
         {
-#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
-            if (!_autoUrshiMobilityHandoffLocked || _autoUrshiDeferredLootTraced || now < _nextAutoUrshiDeferredLootTraceMs)
-                return;
-
-            _nextAutoUrshiDeferredLootTraceMs = now + 100;
-            if (!HasLiveAutoUrshiPrimaryReward(ignoredByHandoffOnly: true))
-                return;
-
-            _autoUrshiDeferredLootTraced = true;
-            try
-            {
-                Hud.TextLog.Log("s7o_AutoLoot_Urshi", "URSHI_HANDOFF deferred=ordinary-legendary"
-                    + " world=" + Hud.Game.Me.WorldId + " tick=" + Hud.Game.CurrentGameTick, false, true);
-            }
-            catch { }
-#endif
         }
 
         [System.Diagnostics.Conditional("S7O_AUTOLOOT_URSHI_DIAGNOSTICS")]
         private void TraceAutoUrshiHandoff(string reason, string details = null)
         {
-#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
-            try
-            {
-                Hud.TextLog.Log("s7o_AutoLoot_Urshi", "URSHI_HANDOFF reason=" + reason
-                    + " locked=" + _autoUrshiMobilityHandoffLocked + " route=" + (_lootNavKind ?? "native")
-                    + " world=" + Hud.Game.Me.WorldId + " tick=" + Hud.Game.CurrentGameTick + details, false, true);
-            }
-            catch { }
-#endif
         }
 
         [System.Diagnostics.Conditional("S7O_AUTOLOOT_URSHI_DIAGNOSTICS")]
         private void TraceAutoUrshiHandoffPickup(IItem item)
         {
-#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
-            if (item == null || (!_autoUrshiHandoffCommitted && !_autoUrshiLootReopened))
-                return;
-
-            try
-            {
-                int seed = item.Seed;
-                if (_lastAutoUrshiHandoffPickupSeed == seed) return;
-                _lastAutoUrshiHandoffPickupSeed = seed;
-                string category;
-                if (IsUnownedLegendaryGem(item)) category = "unowned-legendary-gem";
-                else if (IsGem(item)) category = "gem";
-                else if (IsProtectedAutoUrshiLoot(item))
-                    category = item.AncientRank >= 2 ? "primal" : item.AncientRank == 1 ? "ancient" : "protected-special";
-                else category = IsLegendaryLike(item) ? "ordinary-legendary" : "other";
-
-                TraceAutoUrshiHandoff("pickup-selected", " category=" + category + " item=" + item.AcdId
-                    + " yards=" + item.CentralXyDistanceToMe.ToString("0.0")
-                    + " reopened=" + _autoUrshiLootReopened + " talkDone=" + _autoUrshiTalkDone);
-            }
-            catch { }
-#endif
         }
 
         private int PostRiftLootRangeYards()
@@ -5675,10 +6002,6 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
                 return false;
 
             _autoUrshiHandoffCommitted = true;
-#if S7O_AUTOLOOT_URSHI_DIAGNOSTICS
-            _autoUrshiLootReopened = false;
-            _lastAutoUrshiHandoffPickupSeed = null;
-#endif
             TraceAutoUrshiHandoff("committed", " complete="+CompleteRewardMode+" shardCue="+_autoUrshiBloodShardRewardObserved+" elapsed="+(now-_autoUrshiRewardGateStartedMs));
             StopDhStrafeForUrshiHandoff();
             return true;
@@ -6572,7 +6895,7 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
                 if (state == AcdAnimationState.CastingPortal)
                     _autoUrshiHandoffPortalObserved = true;
 
-                if (_autoUrshiHandoffTransformObserved)
+                if (_autoUrshiHandoffTransformObserved && !CompleteRewardMode)
                     return false;
 
                 return HasVisibleEligibleLootBlockingUrshiTalk()
@@ -6588,6 +6911,13 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
 
         private bool BeginUnsafeAutoUrshiHandoffRecovery(long now)
         {
+            if (CompleteRewardMode && _autoUrshiHandoffCommitted)
+            {
+                TraceAutoUrshiHandoff("late-loot-recovery");
+                _autoUrshiHandoffCommitted=false;
+                _autoUrshiMobilityHandoffLocked=false;
+                if (_lootNavKind=="urshi") ClearLootNavigation();
+            }
             bool hadClickPoint = _accidentalUrshiHasClickPoint;
             int clickX = _accidentalUrshiClickX;
             int clickY = _accidentalUrshiClickY;
@@ -7184,6 +7514,7 @@ private bool TryGetAutoUrshiReturnPoint(out int x,out int y)
 
         private bool TryEmitPickupClick(IItem item, NativePoint point, string purpose = "pickup")
         {
+            if(IsBloodShard(item)) return false;
             if (item == null || Hud == null || Hud.Game == null || Hud.Game.Me == null || Hud.Window == null
                 || !Hud.Window.IsForeground || Hud.Game.IsLoading || Hud.Game.IsPaused || IsBlockingLootUiOpen()
                 || !IsSafeSyntheticWorldClick(point.X, point.Y) || item.Location != ItemLocation.Floor
