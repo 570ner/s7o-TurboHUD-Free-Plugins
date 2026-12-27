@@ -27,14 +27,63 @@ namespace Turbo.Plugins.s7o
         private bool tapped,coeGesture,approach=true;
         private Func<bool> coeOwns;
         private Func<float,float,float,float,float,float> stackY;
-        private int lastCount,rateCount,rateTick,until,lastTick,connectedAt;
+        private int lastCount,until,lastTick,connectedAt;
         private uint lastWorld;
-        private double rate;
-        private bool close;
-        private bool RequestClose(int tick)
+        private int lastProgressTick=-1000;
+        private int approachPercent=95;
+        private readonly System.Collections.Generic.Queue<int> recentKills=new System.Collections.Generic.Queue<int>();
+        private System.Collections.Generic.Dictionary<uint,double> previousHp=new System.Collections.Generic.Dictionary<uint,double>();
+        private System.Collections.Generic.Dictionary<uint,double> sampledHp=new System.Collections.Generic.Dictionary<uint,double>();
+        private int hpTick, predictionTick, bossUntil, previewUntil;
+        private void ResetForecast()
         {
-            return Enabled && approach && close && tick>=lastTick && tick-lastTick<=3 &&
-                Hud.Game.Me!=null && Hud.Game.Me.WorldId==lastWorld;
+            lastProgressTick=-1000; recentKills.Clear(); previousHp.Clear(); sampledHp.Clear();
+            hpTick=predictionTick=bossUntil=previewUntil=armedStep=armedUntil=0;
+        }
+        private int holdUntil,armedStep,armedUntil;
+        private bool close;
+        private bool bossApproach;
+        private int remaining,weak;
+        // Return a movement reference only. Trash remains the attack target.
+        private uint trashElite;
+        private bool themeSeen;
+        private IMonster TrashFocus(int tick,System.Collections.Generic.List<IMonster> elites)
+        {
+            var me=Hud.Game.Me;
+            if(!Enabled || !approach || !themeSeen || me==null || me.WorldId!=lastWorld ||
+                tick<lastTick || tick-lastTick>3 || lastCount>=500 || elites==null) return null;
+            IMonster best=null;
+            float bestScore=float.MaxValue;
+            foreach(var m in elites)
+            {
+                if(m==null || m.WorldId!=lastWorld || !m.IsAlive || m.FloorCoordinate==null ||
+                    m.Illusion || m.Invulnerable || m.Hidden || m.Untargetable ||
+                    (m.Rarity!=ActorRarity.Champion && m.Rarity!=ActorRarity.Rare && m.Rarity!=ActorRarity.Unique)) continue;
+                float distance=me.FloorCoordinate.XYDistanceTo(m.FloorCoordinate);
+                if(distance>120) continue;
+                // Keep the same elite through minor motion, but prefer one already in reach.
+                float score=distance+(distance>50?15:0)-(m.AcdId==trashElite?10:0);
+                if(score<bestScore) { best=m; bestScore=score; }
+            }
+            trashElite=best==null?0:best.AcdId;
+            return best;
+        }
+
+        private int RequestPhase(int tick,bool boss)
+        {
+            if(!Enabled || !approach || tick<lastTick || tick-lastTick>3 ||
+                Hud.Game.Me==null || Hud.Game.Me.WorldId!=lastWorld || (boss && !bossApproach)) return 0;
+            // Negative phase protects the route without authorizing an approach.
+            if(!close) return !boss && tick<previewUntil ? -1 : 0;
+            // Active chest/meteor pursuit can transfer to a newly attackable Guardian.
+            // Keep the original deadline even if assist was released at the milestone.
+            if(tick<until) return 2;
+            if(boss && tick<holdUntil && tick>=bossUntil) return 0;
+            if(tick<holdUntil) return 3;
+            if(!boss) return armedStep==15 ? 5 : armedStep==50 ? 4 : 1;
+            if(remaining<1 || remaining>2 || weak<remaining) return 0;
+            bossUntil=tick+60;
+            return armedStep==15 ? 5 : 1;
         }
         // Optional module contract: 0 reads, 1 cycles/toggles, -1 cycles back.
         // MoveKey accepts 1000 + a WinForms virtual key (1000 clears it).
@@ -42,10 +91,27 @@ namespace Turbo.Plugins.s7o
         private bool waitMoveRelease, menuKeyCapture;
         private string MenuOption(string id,int action)
         {
+            if(id=="resetvoice" && action==1)
+            {
+                Array.Copy(VoiceDefaults,voiceStacks,voiceStacks.Length);
+                SavePosition();
+                return "OK";
+            }
+            if(id!=null && id.Length==6 && id.StartsWith("voice",StringComparison.Ordinal))
+            {
+                int index=id[5]-'0';
+                if(index<0 || index>=voiceStacks.Length) return null;
+                int next=AdjustVoice(index,voiceStacks[index],action);
+                if(next!=voiceStacks[index]) { voiceStacks[index]=next; SavePosition(); }
+                return next==0?"OFF":next.ToString(Inv)+"/"+Steps[index].ToString(Inv);
+            }
             bool changed=false;
             switch(id)
             {
+                case "voice": if(action!=0) {effectVoice=!effectVoice;changed=true;} break;
                 case "overlay": if(action!=0) {showHelper=!showHelper; ResetMove(); changed=true;} break;
+                case "percent": if(action!=0){approachPercent=approachPercent>=100?95:approachPercent+1;changed=true;} break;
+                case "boss": if(action!=0){bossApproach=!bossApproach;changed=true;} break;
                 case "approach": if(action!=0) {approach=!approach; close=false; changed=true;} break;
                 case "count": if(action!=0) {showCount=!showCount; changed=true;} break;
                 case "effect": if(action!=0) {showEffect=!showEffect; changed=true;} break;
@@ -76,7 +142,11 @@ namespace Turbo.Plugins.s7o
             if(changed) SavePosition();
             switch(id)
             {
+                
+                case "voice": return effectVoice?"ON":"OFF";
                 case "overlay": return showHelper?"ON":"OFF";
+                case "percent": return approachPercent.ToString(Inv)+"%";
+                case "boss": return bossApproach?"ON":"OFF";
                 case "approach": return approach?"ON":"OFF";
                 case "count": return showCount?"ON":"OFF";
                 case "effect": return showEffect?"ON":"OFF";
@@ -104,9 +174,14 @@ namespace Turbo.Plugins.s7o
                 var type=plugin.GetType();
                 if(type.Name=="s7o_Pestilence_RGK")
                 {
-                    var field=type.GetField("CloseRangeRequested");
-                    if(field!=null && field.FieldType==typeof(Func<int,bool>))
-                        field.SetValue(plugin,new Func<int,bool>(RequestClose));
+                    var focus=type.GetField("SeasonalTrashFocus");
+                    if(focus!=null && focus.FieldType==typeof(Func<int,System.Collections.Generic.List<IMonster>,IMonster>))
+                        focus.SetValue(plugin,new Func<int,System.Collections.Generic.List<IMonster>,IMonster>(TrashFocus));
+                    var wave=type.GetField("SeasonalGeyser");
+                    if(wave!=null && wave.FieldType==typeof(Func<IActor,bool>))
+                        wave.SetValue(plugin,new Func<IActor,bool>(IsSeasonalGeyser));
+                    var field=type.GetField("SeasonalPhase");
+                    if(field!=null && field.FieldType==typeof(Func<int,bool,int>)) field.SetValue(plugin,new Func<int,bool,int>(RequestPhase));
                 }
                 if(type.Name=="s7o_PartyInspector")
                 {
@@ -116,42 +191,161 @@ namespace Turbo.Plugins.s7o
                 }
             }
         }
+        private bool effectVoice=true;
+        private static readonly int[] VoiceMin={5,20,35,75,130,175,275,370};
+        private static readonly string[] VoiceKeys={"TTSChickens","TTSFrostNova","TTSCorpseRain","TTSTwisters",
+            "TTSGeysers","TTSChests","TTSFireRing","TTSMeteors"};
+        private static readonly int[] VoiceDefaults={10,25,40,80,135,185,285,385};
+        private readonly int[] voiceStacks=(int[])VoiceDefaults.Clone();
+        private int voiceCount=-1,voiceTick;
+        private static int AdjustVoice(int index,int current,int action)
+        {
+            if(action==0) return current;
+            if(current==0) return action<0?Steps[index]:0;
+            if(action<0) return Math.Max(VoiceMin[index],current-5);
+            return current>=Steps[index]?0:current+5;
+        }
+        private int UpcomingVoice(int previous,int count)
+        {
+            if(previous<0 || count<=previous) return -1;
+            for(int i=0;i<voiceStacks.Length;i++)
+            {
+                int alert=voiceStacks[i];
+                if(alert>0 && previous<alert && count>=alert &&
+                    (count<=Steps[i] || alert==Steps[i])) return i;
+            }
+            return -1;
+        }
+        private void AnnounceEffect(int tick,int count)
+        {
+            int previous=voiceCount;
+            voiceCount=count;
+            bool fresh=previous>=0 && tick>=voiceTick && tick-voiceTick<=90;
+            voiceTick=tick;
+            if(!fresh || !effectVoice || Hud.Game.IsInTown || Hud.Game.Me.IsDead) return;
+            int index=UpcomingVoice(previous,count);
+            if(index<0) return;
+            try
+            {
+                if(!Hud.Sound.IsSpeakEnabled) return;
+                SyncLanguage();
+                Hud.Sound.Speak(Effects[language][index]);
+                
+            }
+            catch {  }
+        }
         public void AfterCollect()
         {
             var g=Hud.Game;
-            if(!g.IsInGame || g.IsLoading || g.Me==null || !g.Me.HasValidActor) {close=false;lastCount=until=0;return;}
+            if(!g.IsInGame || g.IsLoading || g.Me==null || !g.Me.HasValidActor) {close=false;lastCount=until=holdUntil=0;ResetForecast();return;}
             int t=g.CurrentGameTick;
             if(connectedAt==0 || t<connectedAt) { Connect();connectedAt=Math.Max(1,t); }
-            if(!approach || g.IsInTown || g.Me.IsDead || g.Me.HeroClassDefinition.HeroClass!=HeroClass.Necromancer)
-            {close=false;lastCount=until=0;rate=0;return;}
             var buff=g.Me.Powers.GetBuff(Power);
             int n=buff!=null && buff.Active && buff.IconCounts!=null && buff.IconCounts.Length>1?buff.IconCounts[1]:0;
-            if(n<=0 || lastCount==0 || lastWorld!=g.Me.WorldId || t<lastTick || t-lastTick>60 || n<lastCount)
-            { rateCount=n;rateTick=t;rate=0;until=0;lastCount=n;lastWorld=g.Me.WorldId; }
+            WatchSeason(t,n);
+            AnnounceEffect(t,n);
+            
+            if(!approach || g.IsInTown || g.Me.IsDead || g.Me.HeroClassDefinition.HeroClass!=HeroClass.Necromancer)
+            {close=false;lastCount=until=holdUntil=0;ResetForecast();return;}
+            bool reset=lastWorld!=g.Me.WorldId || t<lastTick || t-lastTick>60;
+            if(reset || n<=0 || lastCount==0 || n<lastCount)
+            { if(reset) until=holdUntil=0;
+                if(reset || n<lastCount || lastCount==0 && n>0) ResetForecast();
+                lastCount=n;lastWorld=g.Me.WorldId; }
             lastTick=t;
-            if(n<=0) {close=false;return;}
-            if(t-rateTick>=30)
+            if(n<=0) {close=t<until || t<holdUntil;return;}
+            // Keep the position through the first frames after a static effect is awarded.
+            foreach(int step in Steps)
             {
-                rate=0.5*rate+0.5*(n-rateCount)*60.0/(t-rateTick);
-                rateTick=t;rateCount=n;
+                if(step>n) break;
+                if(lastCount>=step || step==30 || step>=500) continue;
+                previewUntil=0;
+                int armedStepBefore=armedStep;
+                armedStep=armedUntil=0;
+                if(step==200) until=t+chestTicks;
+                else if(step==400) until=t+meteorTicks+(meteorTicks>0?12:0);
+                else if(armedStepBefore==step && close && approachPercent<100) holdUntil=t+24;
+                if(t<bossUntil) bossUntil=Math.Max(until,holdUntil);
             }
-            // Tracking durations are configurable estimates, independent of streak expiration.
-            if(lastCount<200 && n>=200) until=t+chestTicks;
-            if(lastCount<400 && n>=400) until=t+meteorTicks;
+            while(recentKills.Count>0 && t-recentKills.Peek()>48) recentKills.Dequeue();
+            for(int k=lastCount;k<n && k<lastCount+24;k++) recentKills.Enqueue(t);
+            bool advanced=n>lastCount;
+            if(advanced) lastProgressTick=t;
             lastCount=n;
-            close=t<until;
+            close=t<until || t<holdUntil;
+            if(close) return;
             foreach(int step in Steps)
             {
                 if(step<=n) continue;
                 if(step==30 || step>=500) break;
-                int lead=step==15?5:10;
-                if(rate>12) lead+=Math.Min(5,(int)(rate/6));
-                else if(rate>0 && rate<2) lead-=2;
-                close|=step-n<=lead;
+                remaining=step-n;
+                int lead=approachPercent>=100 ? 0 : step==15 ? (approachPercent==99 ? 1 : 2) :
+                    Math.Max(1,step*(100-approachPercent)/100);
+                // At 48/50 there were only 9-16 ticks left for a 30+ tick move.
+                // Reserve travel time only for Corpse Rain. 100% still disables pre-positioning.
+                if(step==50 && lead>0) lead=102-approachPercent;
+                if(lead<=0 || remaining>lead+4) break;
+                bool sample=t-hpTick>=5 || hpTick==0;
+                if(sample) sampledHp.Clear();
+                bool lotd=g.Me.Powers.BuffIsActive(465839u);
+                weak=0;
+                int likely=0, falling=0, projected=0;
+                foreach(var m in g.AliveMonsters)
+                {
+                    if(m==null || m.WorldId!=lastWorld || !m.IsAlive || !m.Attackable || m.Invulnerable || m.Untargetable ||
+                        m.Hidden || m.Illusion || m.Rarity==ActorRarity.Boss || m.Rarity==ActorRarity.Champion || m.Rarity==ActorRarity.Rare ||
+                        m.FloorCoordinate==null || m.FloorCoordinate.XYDistanceTo(g.Me.FloorCoordinate)>55 ||
+                        m.MaxHealth<=0 || m.CurHealth<=0) continue;
+                    double fraction=m.CurHealth/(double)m.MaxHealth;
+                    double before;
+                    if(sample) sampledHp[m.AcdId]=fraction;
+                    bool dropping=t-hpTick<=18 && previousHp.TryGetValue(m.AcdId,out before) && before-fraction>=0.02;
+                    if(dropping && fraction<=0.55) falling++;
+                    if(fraction<=0.35 || (dropping && fraction<=0.55)) projected++;
+                    if(fraction<=0.15) weak++;
+                    if(fraction<=0.35) likely++;
+                }
+                if(sample)
+                {
+                    var temp=previousHp;previousHp=sampledHp;sampledHp=temp;hpTick=t;
+                }
+                if(remaining>lead)
+                {
+                    if((step==50 && remaining<=lead+3) ||
+                        (remaining<=lead+2 && (recentKills.Count>=2 || falling>0 || likely>=remaining)))
+                        previewUntil=t+36;
+                    break;
+                }
+                bool fast=recentKills.Count>=Math.Max(2,remaining-1);
+                // Reserve travel time for a fast burst even if the next victims are still above Frailty.
+                bool accelerating=advanced && recentKills.Count>=3 && remaining<=Math.Min(7,recentKills.Count*2);
+                bool rainSoon=step==50 && (remaining<=4 || (remaining<=7 &&
+                    (recentKills.Count>=2 || falling>0 || likely>=3)));
+                // Reserve the last hop during a live burst, including the first kill after a lull.
+                bool geyserSoon=step==150 && remaining<=7 &&
+                    ((recentKills.Count>=2 && (likely>0 || falling>0)) ||
+                     (lotd && recentKills.Count>0 && likely>=Math.Max(2,remaining-2)));
+                bool forecast=geyserSoon || rainSoon || accelerating || likely>=remaining || (likely>0 && (fast || remaining<=2 && (advanced || lotd))) ||
+                    (falling>0 && (remaining<=2 || fast || lotd && projected>=remaining)) ||
+                    (advanced && recentKills.Count>=remaining && recentKills.Count>=2);
+                // Weak but stationary health bars do not predict a trigger during downtime.
+                // Already triggered chest/meteor pursuit returns before this pre-positioning gate.
+                // Keep a final weak victim through a short lull; never re-arm indefinitely on static HP.
+                bool finish=remaining==1 && likely>0 && (lotd || falling>0 || t-lastProgressTick<=90);
+                if(!lotd && !finish && t-lastProgressTick>30 && falling==0)
+                {
+                    forecast=false;
+                    armedStep=armedUntil=0;
+                }
+                if(!forecast && (step==50 || (remaining<=7 &&
+                    (recentKills.Count>0 || falling>0 || (lotd && likely>0 && t-lastProgressTick<=30))))) previewUntil=t+36;
+                if(forecast) {previewUntil=0;armedStep=step;armedUntil=t+54;}
+                else if(advanced && armedStep==step && t<armedUntil) armedUntil=t+54;
+                close=armedStep==step && t<armedUntil;
                 break;
             }
         }
-        private int chestTicks=180,meteorTicks=300;
+        private int chestTicks=300,meteorTicks=300;
         private static readonly CultureInfo Inv=CultureInfo.InvariantCulture;
 
         private static bool Coordinate(string text,out float value)
@@ -181,7 +375,9 @@ namespace Turbo.Plugins.s7o
                     {
                         switch(name)
                         {
+                            case "EFFECTTTS": effectVoice=flag; break;
                             case "ENABLED": showHelper=flag; break;
+                            case "BOSSAPPROACH": bossApproach=flag; break;
                             case "SEASONALAPPROACH": approach=flag; break;
                             case "SHOWCOUNT": showCount=flag; break;
                             case "SHOWEFFECT": showEffect=flag; break;
@@ -190,7 +386,21 @@ namespace Turbo.Plugins.s7o
                             case "ALLOWREPOSITION": AllowReposition=flag; break;
                         }
                     }
+                    uint id; int ms;
+                    if(name=="GEYSERSNO" && uint.TryParse(value,out id)) geyserId=id;
+                    if(name=="GEYSERMS" && int.TryParse(value,out ms) && ms>=500 && ms<=15000)
+                        geyserMs=ms==5000?3000:ms; // REV03 wrote a provisional five-second default.
                     int percent;
+                    for(int slot=0;slot<VoiceKeys.Length;slot++)
+                    {
+                        if(!string.Equals(name,VoiceKeys[slot],StringComparison.OrdinalIgnoreCase)) continue;
+                        int stack;
+                        if(string.Equals(value,"OFF",StringComparison.OrdinalIgnoreCase)) voiceStacks[slot]=0;
+                        else if(int.TryParse(value,out stack) && stack>=VoiceMin[slot] && stack<=Steps[slot] && stack%5==0)
+                            voiceStacks[slot]=stack;
+                        break;
+                    }
+                    if(name=="APPROACHPERCENT" && int.TryParse(value,out percent)) approachPercent=Math.Max(95,Math.Min(100,percent));
                     Keys key;
                     if(name=="LANGUAGE") { hasLanguage=true; forcedLanguage=LanguageIndex(value); }
                     if(name=="SIZE")
@@ -210,7 +420,12 @@ namespace Turbo.Plugins.s7o
                     if(name=="OFFSETX" && Coordinate(value,out x)) savedX=x;
                     if(name=="OFFSETY" && Coordinate(value,out y)) savedY=y;
                 }
-                if(!hasLanguage || !Array.Exists(lines,l=>l.TrimStart().StartsWith("SeasonalApproach=",StringComparison.OrdinalIgnoreCase))) SavePosition();
+                bool upgrade=!Array.Exists(lines,l=>l.TrimStart().StartsWith("FollowDefaultsVersion=",StringComparison.OrdinalIgnoreCase));
+                if(upgrade && chestTicks==180) chestTicks=300;
+                bool newTiming=!Array.Exists(lines,l=>l.TrimStart().StartsWith("TimingDefaultsVersion=",StringComparison.OrdinalIgnoreCase));
+                bool timing8=!Array.Exists(lines,l=>l.Trim().Equals("TimingDefaultsVersion=2",StringComparison.OrdinalIgnoreCase));
+                if(timing8 && (approachPercent==97 || newTiming && approachPercent==98)) approachPercent=95;
+                if(timing8 || upgrade || !hasLanguage || Array.Exists(VoiceKeys,keyName=>!Array.Exists(lines,l=>l.TrimStart().StartsWith(keyName+"=",StringComparison.OrdinalIgnoreCase))) || Array.Exists(lines,l=>l.TrimStart().StartsWith("EffectTTSPercent=",StringComparison.OrdinalIgnoreCase)) || !Array.Exists(lines,l=>l.TrimStart().StartsWith("ApproachPercent=",StringComparison.OrdinalIgnoreCase))) SavePosition();
             }
             catch(Exception ex) { Hud.TextLog.Log("s7o_PandemoniumHelper","Settings read failed "+ex.Message); }
         }
@@ -230,7 +445,17 @@ namespace Turbo.Plugins.s7o
                         "MoveKey=F2"});
                 else lines.AddRange(File.ReadAllLines(PositionFile));
                 SetSetting(lines,"Enabled",showHelper.ToString());
+                SetSetting(lines,"EffectTTS",effectVoice.ToString());
+                lines.RemoveAll(l=>l.TrimStart().StartsWith("EffectTTSPercent=",StringComparison.OrdinalIgnoreCase));
+                for(int slot=0;slot<VoiceKeys.Length;slot++)
+                    SetSetting(lines,VoiceKeys[slot],voiceStacks[slot]==0?"OFF":voiceStacks[slot].ToString(Inv));
+                SetSetting(lines,"TimingDefaultsVersion","2");
+                SetSetting(lines,"ApproachPercent",approachPercent.ToString(Inv));
+                SetSetting(lines,"BossApproach",bossApproach.ToString());
+                SetSetting(lines,"GeyserSno",geyserId.ToString());
+                SetSetting(lines,"GeyserMs",geyserMs.ToString());
                 SetSetting(lines,"SeasonalApproach",approach.ToString());
+                SetSetting(lines,"FollowDefaultsVersion","2");
                 SetSetting(lines,"ChestSeconds",(chestTicks/60).ToString(Inv));
                 SetSetting(lines,"MeteorSeconds",(meteorTicks/60).ToString(Inv));
                 SetSetting(lines,"ShowCount",showCount.ToString());
@@ -491,8 +716,82 @@ namespace Turbo.Plugins.s7o
             return y+metrics.Height;
         }
 
+        private int seasonalStart=-10000, seasonalCount,seasonalTick;
+        private uint seasonalWorld;
+        private void WatchSeason(int tick,int count)
+        {
+            uint world=Hud.Game.Me.WorldId;
+            if(world!=seasonalWorld || tick<seasonalTick || tick-seasonalTick>90 || Hud.Game.IsInTown)
+            { seasonalStart=-10000;seasonalCount=0;seasonalWorld=world;themeSeen=false;trashElite=0; }
+            if(count>0) themeSeen=true;
+            if(count>=150 && seasonalCount<150 && (seasonalCount>0 || count==150)) seasonalStart=tick;
+            seasonalCount=count;seasonalTick=tick;
+        }
+        private uint geyserId;
+        private int geyserMs=3000;
+        private readonly IBrush[] rings=new IBrush[31];
+        private static readonly string[] GeyserDigits={"0","1","2","3","4","5","6","7","8","9","10","11","12","13","14","15"};
+        // The two Adria SNOs also occur outside Pandemonium. Match the wave, not just the type.
+        private bool IsSeasonalGeyser(IActor actor)
+        {
+            var game=Hud.Game;
+            if(!Enabled || !game.IsInGame || game.IsLoading || game.IsInTown || game.Me==null ||
+                actor==null || actor.WorldId!=game.Me.WorldId || actor.CreatedAtInGameTick<=0) return false;
+            int now=game.CurrentGameTick;
+            // Pestilence can scan before our AfterCollect on the crossing frame.
+            if(now!=seasonalTick || seasonalWorld!=actor.WorldId)
+            {
+                var buff=game.Me.Powers.GetBuff(Power);
+                int count=buff!=null && buff.Active && buff.IconCounts!=null && buff.IconCounts.Length>1 ? buff.IconCounts[1]:0;
+                WatchSeason(now,count);
+            }
+            if(!themeSeen || seasonalWorld!=actor.WorldId || seasonalStart<0 || now<seasonalStart ||
+                now-seasonalStart>420 || actor.CreatedAtInGameTick<seasonalStart-18 ||
+                actor.CreatedAtInGameTick>seasonalStart+30 || actor.CreatedAtInGameTick>now) return false;
+            foreach(var m in game.AliveMonsters)
+            {
+                if(m==null || m.WorldId!=actor.WorldId) continue;
+                if(actor.SummonerAcdDynamicId!=0 && actor.SummonerAcdDynamicId==m.AcdId && m.IsAlive) return false;
+                if(m.SnoMonster!=null && string.Equals(m.SnoMonster.NameEnglish,"Adria",StringComparison.OrdinalIgnoreCase)) return false;
+            }
+            return true;
+        }
+        private void PaintGeysers()
+        {
+            var game=Hud.Game;
+            if(!showHelper || !game.IsInGame || game.Me==null || game.IsInTown || game.IsLoading ||
+                game.Me.WorldId!=seasonalWorld || seasonalStart<0 || game.CurrentGameTick<seasonalStart ||
+                game.CurrentGameTick-seasonalStart>geyserMs*60/1000+240) return;
+            foreach(var a in game.Actors)
+            {
+                if(a==null || a.SnoActor==null || a.WorldId!=seasonalWorld || a.FloorCoordinate==null || !a.IsOnScreen) continue;
+                var sno=a.SnoActor.Sno;
+                bool active=sno==ActorSnoEnum._x1_adria_geyser;
+                if(geyserId!=0 ? (uint)sno!=geyserId : !active && sno!=ActorSnoEnum._x1_adria_geyser_pending) continue;
+                int born=a.CreatedAtInGameTick;
+                if(born>0 && born<seasonalStart-18) continue;
+                // Both Adria actors belong to the same wave. The second actor starts about nine ticks in.
+                int start=geyserId==0 || born<=0 ? seasonalStart : born;
+                double ms=(game.CurrentGameTick-start)*1000.0/60;
+                if(ms<0 || ms>geyserMs+300) continue;
+                double u=Math.Min(1,ms/geyserMs);
+                int k=(int)(30*u);
+                if(rings[k]==null) rings[k]=Hud.Render.CreateBrush(240,Math.Min(255,17*(30-k)),Math.Min(255,17*k),20,4);
+                var c=a.FloorCoordinate;var center=c.ToScreenCoordinate();
+                
+                for(int i=0;i<20;i++)
+                {
+                    double angle=i*Math.PI/10+.45*u+3.2*u*u*u;
+                    var l=c.Offset(10*(float)Math.Cos(angle),10*(float)Math.Sin(angle),0).ToScreenCoordinate();
+                    var r=c.Offset(10*(float)Math.Cos(angle+.16),10*(float)Math.Sin(angle+.16),0).ToScreenCoordinate();
+                    rings[k].DrawLine(l.X,l.Y,r.X,r.Y);
+                }
+                Center(label,GeyserDigits[(int)Math.Ceiling(Math.Max(0,geyserMs-ms)/1000)],center.X,center.Y-8);
+            }
+        }
         public void PaintTopInGame(ClipState clipState)
         {
+            if(clipState==ClipState.BeforeClip) PaintGeysers();
             if(!showHelper || clipState!=ClipState.BeforeClip) return;
             if(renderedSize!=FontSize || renderedOpacity!=opacity) RefreshRenderSettings();
             var game=Hud.Game;
