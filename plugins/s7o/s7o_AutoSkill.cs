@@ -399,6 +399,7 @@ namespace Turbo.Plugins.s7o
             int now = Environment.TickCount;
             ServiceAutoCastPulse(now);
             UpdateNativeCastKeys(now);
+            TryPestilenceCommand(now);
             if (_autoCastPulse.Active)
             {
                 ObserveDiagnosticCastState(now);
@@ -1419,6 +1420,7 @@ namespace Turbo.Plugins.s7o
                 if (slot == null || slot.Skill == null || slot.Skill.SnoPower == null)
                     continue;
 
+                if(IsCommandSkeletonsProfile(profile) && PestilenceCommand(slot.Skill)) continue;
                 if (profile.RecheckMs > 0)
                 {
                     int lastProfileCast;
@@ -2588,6 +2590,40 @@ namespace Turbo.Plugins.s7o
             catch { return 0; }
         }
 
+        private bool PestilenceCommand(IPlayerSkill skill)
+        {
+            return skill!=null && skill.Key!=ActionKey.LeftSkill && skill.Key!=ActionKey.RightSkill &&
+                ZodiacCommandWindow(skill) && Hud.Game.Me.GetSetItemCount(740282u)>=6;
+        }
+
+        private void TryPestilenceCommand(int now)
+        {
+            if(!EnableConditionalAutoCastProfiles || _commandPulse.Active ||
+                (_lastCommandSkeletonsRequestTick!=0 && unchecked((uint)(now-_lastCommandSkeletonsRequestTick))<100u) ||
+                Hud.Game==null || !Hud.Game.IsInGame || Hud.Game.IsLoading || Hud.Game.IsInTown ||
+                Hud.Game.Me==null || Hud.Game.Me.HeroClassDefinition.HeroClass!=HeroClass.Necromancer) return;
+            var profile=_conditionalProfiles.FirstOrDefault(x=>x.Code==CommandSkeletonsProfileCode);
+            if(profile==null || !profile.Enabled) return;
+            string reason;
+            if(!IsValidAutomationContext(false,out reason) &&
+                !(StringEquals(reason,"player busy") && Hud.Game.Me.AnimationState==AcdAnimationState.Transform &&
+                  Hud.Game.Me.Animation.ToString().IndexOf("bloodrush",StringComparison.OrdinalIgnoreCase)>=0 &&
+                  !IsHardBusyOrTeleportMovementForLotdDevour() && !IsOwnBuffActive(Hud.Sno.SnoPowers.Generic_ActorGhostedBuff.Sno))) return;
+            RefreshSkillCacheIfNeeded(now);
+            var slot=FindEquippedSkillBySno(profile.Sno);
+            if(slot==null || slot.Skill==null || slot.Skill.SnoPower==null || !PestilenceCommand(slot.Skill) ||
+                Hud.Inventory.HoveredItem!=null || slot.Skill.IsOnCooldown || !IsActionCursorSafe(slot.ActionKey) ||
+                (_autoCastPulse.Active && (_autoCastPulseAction==ActionKey.Unknown ||
+                  GetCastVirtualKey(slot.ActionKey)==GetCastVirtualKey(_autoCastPulseAction))) ||
+                !HasEnoughPrimaryResource(slot.Skill,0,0) ||
+                !HasEnoughPrimaryResource(slot.Skill,profile.ReservePrimaryResource,profile.BasePrimaryResourceRequirement) ||
+                !HasEnoughSecondaryResource(profile.ReserveSecondaryResource,profile.BaseSecondaryResourceRequirement) ||
+                !StartCommandPulse(slot.ActionKey,now)) return;
+            _lastCommandSkeletonsRequestTick=now;
+            _lastCastTickByPower[profile.Sno]=now;
+            _lastConditionalProfileCastTickByCode[profile.Code]=now;
+        }
+
         private bool ZodiacCommandWindow(IPlayerSkill skill)
         {
             return skill.Rune != 3 && IsOwnBuffActive(Hud.Sno.SnoPowers.ObsidianRingOfTheZodiac.Sno);
@@ -2903,6 +2939,26 @@ namespace Turbo.Plugins.s7o
 
         #region Cast Rules
 
+        private bool WaitingForGuardian()
+        {
+            var g=Hud.Game;
+            if(g.Me==null || (g.SpecialArea!=SpecialArea.GreaterRift && g.SpecialArea!=SpecialArea.Rift) || g.RiftPercentage<100) return false;
+            foreach(var actor in g.Actors) if(actor!=null && actor.WorldId==g.Me.WorldId && actor.SnoActor!=null && actor.SnoActor.Sno==ActorSnoEnum._p1_lr_tieredrift_nephalem) return false;
+            foreach(var boss in g.AliveMonsters)
+            {
+                if(boss==null || boss.WorldId!=g.Me.WorldId || boss.Rarity!=ActorRarity.Boss || boss.Illusion ||
+                    boss.SnoActor==null || boss.SnoActor.Sno==ActorSnoEnum._x1_lr_boss_terrordemon_a_breathminion) continue;
+                if(GuardianCombatReady(boss)) return false;
+            }
+            return true;
+        }
+                private static bool GuardianCombatReady(IMonster boss)
+                {
+                    return boss!=null && boss.IsAlive && boss.Attackable && !boss.Invulnerable &&
+                        !boss.Untargetable && !boss.Hidden && !boss.Invisible && !boss.Stealthed &&
+                        boss.AnimationState!=AcdAnimationState.Dead && boss.AnimationState!=AcdAnimationState.Spawn &&
+                        boss.AnimationState!=AcdAnimationState.Transform && boss.AnimationState!=AcdAnimationState.Cutscene;
+                }
         private bool CanCastSkill(IPlayerSkill skill, ActionKey actionKey, int now, int minDelayMs, out string reason, int globalDelayOverrideMs = -1, bool allowChannelingSkill = false)
         {
             reason = null;
@@ -2913,6 +2969,8 @@ namespace Turbo.Plugins.s7o
                 return false;
             }
 
+            if(skill.SnoPower.Sno==NecromancerLandOfTheDeadPowerSno && WaitingForGuardian())
+            { reason="Guardian not attackable"; return false; }
             if (_autoCastPulse.Active)
             {
                 reason = "input pulse in flight";
