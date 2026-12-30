@@ -120,6 +120,13 @@ namespace Turbo.Plugins.s7o
                 case "reposition": if(action!=0) {AllowReposition=!AllowReposition; ResetMove(); changed=true;} break;
                 case "size":
                     if(action!=0) { FontSize=FontSize<=10?13:FontSize<=13?17:10; changed=true; } break;
+                case "geyserfill":
+                    if(action!=0){
+                        int next=StepFill(geyserFillOpacity,action);
+                        changed=next!=geyserFillOpacity;
+                        geyserFillOpacity=next;
+                    }
+                    break;
                 case "opacity":
                     if(action>0) {int next=Math.Min(100,opacity+10); changed=next!=opacity; opacity=next;}
                     else if(action<0) {int next=Math.Max(0,opacity-10); changed=next!=opacity; opacity=next;} break;
@@ -154,6 +161,7 @@ namespace Turbo.Plugins.s7o
                 case "expiration": return ShowExpirationBar?"ON":"OFF";
                 case "reposition": return AllowReposition?"ON":"OFF";
                 case "size": return SizeName();
+                case "geyserfill": return geyserFillOpacity.ToString(Inv)+"%";
                 case "opacity": return opacity.ToString(Inv)+"%";
                 case "language": return forcedLanguage<0?"Auto":Languages[forcedLanguage];
                 case "movekey": return MoveKey==Keys.None?"None":MoveKey.ToString();
@@ -172,7 +180,7 @@ namespace Turbo.Plugins.s7o
             {
                 if(plugin==null) continue;
                 var type=plugin.GetType();
-                if(type.Name=="s7o_Pestilence_RGK")
+                if(type.Name=="s7o_Pestilence_RGK" || type.Name=="s7o_Rathma")
                 {
                     var focus=type.GetField("SeasonalTrashFocus");
                     if(focus!=null && focus.FieldType==typeof(Func<int,System.Collections.Generic.List<IMonster>,IMonster>))
@@ -262,8 +270,8 @@ namespace Turbo.Plugins.s7o
                 previewUntil=0;
                 int armedStepBefore=armedStep;
                 armedStep=armedUntil=0;
-                if(step==200) until=t+chestTicks;
-                else if(step==400) until=t+meteorTicks+(meteorTicks>0?12:0);
+                if(step==200) until=t+FollowTicks(chestTicks);
+                else if(step==400) until=t+FollowTicks(meteorTicks);
                 else if(armedStepBefore==step && close && approachPercent<100) holdUntil=t+24;
                 if(t<bossUntil) bossUntil=Math.Max(until,holdUntil);
             }
@@ -345,6 +353,7 @@ namespace Turbo.Plugins.s7o
                 break;
             }
         }
+        private static int FollowTicks(int ticks){return ticks>0?ticks+12:0;}
         private int chestTicks=300,meteorTicks=300;
         private static readonly CultureInfo Inv=CultureInfo.InvariantCulture;
 
@@ -406,7 +415,9 @@ namespace Turbo.Plugins.s7o
                     if(name=="SIZE")
                         FontSize=value.Equals("Small",StringComparison.OrdinalIgnoreCase)?10:
                             value.Equals("Big",StringComparison.OrdinalIgnoreCase)?17:13;
-                    if(name=="OPACITY" && int.TryParse(value.TrimEnd('%'),out percent))
+                    if(name=="GEYSERFILLOPACITY" && int.TryParse(value.TrimEnd('%'),out percent))
+                    geyserFillOpacity=Math.Max(0,Math.Min(100,percent));
+                if(name=="OPACITY" && int.TryParse(value.TrimEnd('%'),out percent))
                         opacity=Math.Max(0,Math.Min(100,percent));
                     if(name=="MOVEKEY" && value.IndexOf(',')<0 && Enum.TryParse(value,true,out key)
                         && Enum.IsDefined(typeof(Keys),key) && (key==Keys.None || ((int)key>=8 && (int)key<255)))
@@ -425,7 +436,7 @@ namespace Turbo.Plugins.s7o
                 bool newTiming=!Array.Exists(lines,l=>l.TrimStart().StartsWith("TimingDefaultsVersion=",StringComparison.OrdinalIgnoreCase));
                 bool timing8=!Array.Exists(lines,l=>l.Trim().Equals("TimingDefaultsVersion=2",StringComparison.OrdinalIgnoreCase));
                 if(timing8 && (approachPercent==97 || newTiming && approachPercent==98)) approachPercent=95;
-                if(timing8 || upgrade || !hasLanguage || Array.Exists(VoiceKeys,keyName=>!Array.Exists(lines,l=>l.TrimStart().StartsWith(keyName+"=",StringComparison.OrdinalIgnoreCase))) || Array.Exists(lines,l=>l.TrimStart().StartsWith("EffectTTSPercent=",StringComparison.OrdinalIgnoreCase)) || !Array.Exists(lines,l=>l.TrimStart().StartsWith("ApproachPercent=",StringComparison.OrdinalIgnoreCase))) SavePosition();
+                if(!Array.Exists(lines,l=>l.TrimStart().StartsWith("GeyserFillOpacity=",StringComparison.OrdinalIgnoreCase)) || timing8 || upgrade || !hasLanguage || Array.Exists(VoiceKeys,keyName=>!Array.Exists(lines,l=>l.TrimStart().StartsWith(keyName+"=",StringComparison.OrdinalIgnoreCase))) || Array.Exists(lines,l=>l.TrimStart().StartsWith("EffectTTSPercent=",StringComparison.OrdinalIgnoreCase)) || !Array.Exists(lines,l=>l.TrimStart().StartsWith("ApproachPercent=",StringComparison.OrdinalIgnoreCase))) SavePosition();
             }
             catch(Exception ex) { Hud.TextLog.Log("s7o_PandemoniumHelper","Settings read failed "+ex.Message); }
         }
@@ -453,7 +464,8 @@ namespace Turbo.Plugins.s7o
                 SetSetting(lines,"ApproachPercent",approachPercent.ToString(Inv));
                 SetSetting(lines,"BossApproach",bossApproach.ToString());
                 SetSetting(lines,"GeyserSno",geyserId.ToString());
-                SetSetting(lines,"GeyserMs",geyserMs.ToString());
+                SetSetting(lines,"GeyserFillOpacity",geyserFillOpacity.ToString(Inv));
+            SetSetting(lines,"GeyserMs",geyserMs.ToString());
                 SetSetting(lines,"SeasonalApproach",approach.ToString());
                 SetSetting(lines,"FollowDefaultsVersion","2");
                 SetSetting(lines,"ChestSeconds",(chestTicks/60).ToString(Inv));
@@ -729,6 +741,16 @@ namespace Turbo.Plugins.s7o
         }
         private uint geyserId;
         private int geyserMs=3000;
+        private int geyserFillOpacity=10;
+        private static int StepFill(int value,int action)
+        {
+            if(action>0)return value<5?value+1:Math.Min(100,(value/5+1)*5);
+            return value<=5?Math.Max(0,value-1):((value-1)/5)*5;
+        }
+        private struct GeyserMark { public int Color,Digit; public float X,Y; }
+        private readonly System.Collections.Generic.List<GeyserMark> marks=new System.Collections.Generic.List<GeyserMark>(24);
+        private readonly System.Collections.Generic.List<SharpDX.Vector2> edges=new System.Collections.Generic.List<SharpDX.Vector2>(960);
+        private readonly IBrush[] geyserFill=new IBrush[31];
         private readonly IBrush[] rings=new IBrush[31];
         private static readonly string[] GeyserDigits={"0","1","2","3","4","5","6","7","8","9","10","11","12","13","14","15"};
         // The two Adria SNOs also occur outside Pandemonium. Match the wave, not just the type.
@@ -762,6 +784,8 @@ namespace Turbo.Plugins.s7o
             if(!showHelper || !game.IsInGame || game.Me==null || game.IsInTown || game.IsLoading ||
                 game.Me.WorldId!=seasonalWorld || seasonalStart<0 || game.CurrentGameTick<seasonalStart ||
                 game.CurrentGameTick-seasonalStart>geyserMs*60/1000+240) return;
+            marks.Clear(); edges.Clear();
+            int fillColor=0;
             foreach(var a in game.Actors)
             {
                 if(a==null || a.SnoActor==null || a.WorldId!=seasonalWorld || a.FloorCoordinate==null || !a.IsOnScreen) continue;
@@ -778,16 +802,45 @@ namespace Turbo.Plugins.s7o
                 int k=(int)(30*u);
                 if(rings[k]==null) rings[k]=Hud.Render.CreateBrush(240,Math.Min(255,17*(30-k)),Math.Min(255,17*k),20,4);
                 var c=a.FloorCoordinate;var center=c.ToScreenCoordinate();
-                
+                marks.Add(new GeyserMark{Color=k,Digit=(int)Math.Ceiling(Math.Max(0,geyserMs-ms)/1000),X=center.X,Y=center.Y});
+                fillColor=Math.Max(fillColor,k);
                 for(int i=0;i<20;i++)
                 {
                     double angle=i*Math.PI/10+.45*u+3.2*u*u*u;
                     var l=c.Offset(10*(float)Math.Cos(angle),10*(float)Math.Sin(angle),0).ToScreenCoordinate();
                     var r=c.Offset(10*(float)Math.Cos(angle+.16),10*(float)Math.Sin(angle+.16),0).ToScreenCoordinate();
-                    rings[k].DrawLine(l.X,l.Y,r.X,r.Y);
+                    edges.Add(new SharpDX.Vector2(l.X,l.Y));
+                    edges.Add(new SharpDX.Vector2(r.X,r.Y));
                 }
-                Center(label,GeyserDigits[(int)Math.Ceiling(Math.Max(0,geyserMs-ms)/1000)],center.X,center.Y-8);
             }
+            if(marks.Count==0)return;
+            // One winding fill for the wave. Each closed contour follows the same direction.
+            // Reuse the projected dash endpoints so fill and outline match at every zoom.
+            if(geyserFillOpacity>0){
+                if(geyserFill[fillColor]==null)geyserFill[fillColor]=Hud.Render.CreateBrush(255,Math.Min(255,17*(30-fillColor)),Math.Min(255,17*fillColor),20,0);
+                var brush=geyserFill[fillColor];
+                brush.Opacity=geyserFillOpacity/100f;
+                using(var path=Hud.Render.CreateGeometry()){
+                    using(var sink=path.Open()){
+                        sink.SetFillMode(SharpDX.Direct2D1.FillMode.Winding);
+                        for(int n=0;n<edges.Count;n+=40){
+                            sink.BeginFigure(edges[n],SharpDX.Direct2D1.FigureBegin.Filled);
+                            for(int j=1;j<40;j++)sink.AddLine(edges[n+j]);
+                            sink.EndFigure(SharpDX.Direct2D1.FigureEnd.Closed);
+                        }
+                        sink.Close();
+                    }
+                    brush.DrawGeometry(path);
+                }
+            }
+            for(int n=0;n<marks.Count;n++){
+                var ring=rings[marks[n].Color];
+                for(int j=n*40;j<n*40+40;j+=2){
+                    var l=edges[j];var r=edges[j+1];
+                    ring.DrawLine(l.X,l.Y,r.X,r.Y);
+                }
+            }
+            foreach(var mark in marks)Center(label,GeyserDigits[mark.Digit],mark.X,mark.Y-8);
         }
         public void PaintTopInGame(ClipState clipState)
         {
