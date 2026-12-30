@@ -23,7 +23,7 @@ namespace Turbo.Plugins.s7o
     public class s7o_HUD_MENU : BasePlugin, IKeyEventHandler, IAfterCollectHandler, IInGameWorldPainter, IInGameTopPainter, IMouseClickHandler, IMouseClickBlocker, INewAreaHandler
     {
         // Update this to the new GitHub release version when packaging the plugin pack.
-        private const string DefaultS7oVersion = "1.6.9";
+        private const string DefaultS7oVersion = "1.7.0";
 
         public bool MouseWheelScrollingEnabled = true;
         // Consume vertical wheel input over the HUD window. Set false to use the DirectInput-only reader.
@@ -768,7 +768,7 @@ namespace Turbo.Plugins.s7o
                 || _playerCoeHotkeyCapture || _playerCoeElementHotkeyCapture || _minimapHotkeyCapture
                 || _partyInspectorHotkeyCapture || _tipsPlayerMarkerHotkeyCapture
                 || _autoLootPauseHotkeyCapture || _pestilenceRgkJuggerHotkeyCapture
-                || _pestilenceRgkOculusHotkeyCapture || _inariusRgkJuggerHotkeyCapture
+                || _pestilenceRgkOculusHotkeyCapture || _inariusRgkJuggerHotkeyCapture || _rathmaCapture!=0
                 || _autoSkillKeybindCaptureSlot>=0
                 || _asHotkeyCaptureActive.Any(x=>x) || _capturingHudHotkeyIdx>=0; }
         }
@@ -812,7 +812,11 @@ namespace Turbo.Plugins.s7o
         private float _dragOffsetY;
         private float _scrollDragOffsetY;
 
-        private RectangleF _windowRect = new RectangleF(430f, 100f, 980f, 770f);
+        // WINDOW is the user's preferred rectangle. Only fit the displayed copy to the current viewport.
+        private static readonly RectangleF DefaultMenuRect = new RectangleF(430f, 100f, 980f, 770f);
+        private RectangleF _preferredMenuRect = DefaultMenuRect;
+        private RectangleF _windowRect = DefaultMenuRect;
+        private SizeF _menuViewport, _dragViewport;
         private RectangleF _dotRect = new RectangleF(DefaultDotBaseX, DefaultDotBaseY, 60f, 60f);
         private bool _dotAuto = true;
         private IUiElement _menuResourceOrb;
@@ -1249,6 +1253,13 @@ namespace Turbo.Plugins.s7o
         private int _pestilenceRgkZeiColorIdx = 5;
         private int _pestilenceRgkZeiTone = 2;
         private float _pestilenceRgkZeiThickness = 2.4f;
+        private int _rathmaNormalHp=35, _rathmaHighHp=100;
+        private bool _rathmaCircles=true, _rathmaPosition=true;
+        private int _rathmaAssistKey=32, _rathmaCycleKey=17, _rathmaCapture;
+        private bool _rathmaExpanded;
+        private bool _rathmaWaitForCoE;
+        private bool _rathmaManualUpkeep = true;
+        private bool _rathmaSeasonal = true;
         private bool _inariusRgkExpanded = false;
         private int _inariusRgkNormalStacks = 8;
         private int _inariusRgkPowerStacks = 6;
@@ -1494,6 +1505,7 @@ namespace Turbo.Plugins.s7o
         private uint _asLockedAcdId = 0u;
         private int _asLastMoveTick = 0;
         private bool _asLeftStandStillOwned = false;
+        private byte _snapStandKey;
 
         private bool _asRestoreTrackActive = false;
         private bool _asRestoreWasMoved = false;
@@ -1965,10 +1977,7 @@ namespace Turbo.Plugins.s7o
             {
                 try
                 {
-                    _windowRect.X = Hud.Window.CursorX - _dragOffsetX;
-                    _windowRect.Y = Hud.Window.CursorY - _dragOffsetY;
-                    ClampWindowOnly();
-                    MarkLayoutDirty();
+                    MoveMenuWindow(Hud.Window.CursorX, Hud.Window.CursorY);
                 }
                 catch { }
             }
@@ -2364,6 +2373,27 @@ namespace Turbo.Plugins.s7o
                 return;
             }
 
+            if (_rathmaCapture!=0)
+            {
+                int slot=_rathmaCapture;
+                _rathmaCapture=0;
+                if(IsCaptureCancelKey(keyEvent.Key))return;
+                ushort vk;
+                if(!TryGetVirtualKeyFromDirectInputKey(keyEvent.Key,out vk)||vk<=6||vk>254)return;
+                if(vk==162||vk==163)vk=17;
+                if(vk==160||vk==161)vk=16;
+                if(vk==164||vk==165)vk=18;
+                if(slot==1){
+                    if(vk==_rathmaCycleKey)_rathmaCycleKey=_rathmaAssistKey;
+                    _rathmaAssistKey=vk;
+                }else{
+                    if(vk==_rathmaAssistKey)_rathmaAssistKey=_rathmaCycleKey;
+                    _rathmaCycleKey=vk;
+                }
+                ApplyRathmaSettings();
+                SaveSettings();
+                return;
+            }
             if (_inariusRgkJuggerHotkeyCapture)
             {
                 if (IsCaptureCancelKey(keyEvent.Key))
@@ -2729,6 +2759,7 @@ namespace Turbo.Plugins.s7o
                 && !Contains(layout.CloseHudButton, x, y))
             {
                 _draggingWindow = true;
+                _dragViewport = _menuViewport;
                 _dragOffsetX = x - _windowRect.X;
                 _dragOffsetY = y - _windowRect.Y;
                 return ConsumeLeftMouseDown();
@@ -3532,6 +3563,12 @@ namespace Turbo.Plugins.s7o
                 return ok;
             }
 
+            if (action == "toggles:plugin:rathma")
+            {
+                bool changed = TogglePluginByTypeName("Rathma", "s7o_Rathma");
+                ApplyRathmaSettings();
+                return changed;
+            }
             if (action == "toggles:plugin:inariusrgk")
             {
                 bool ok = TogglePluginByTypeName("INARIUS RGK", "s7o_Inarius_RGK");
@@ -4229,6 +4266,27 @@ namespace Turbo.Plugins.s7o
                 return;
             }
 
+            if (action.StartsWith("rathma:", StringComparison.OrdinalIgnoreCase))
+            {
+                switch (action.ToLowerInvariant())
+                {
+                    case "rathma:expand": _rathmaExpanded = !_rathmaExpanded; _rathmaCapture=0; break;
+                    case "rathma:normal": _rathmaNormalHp=(_rathmaNormalHp+5)%105; break;
+                    case "rathma:high": _rathmaHighHp=(_rathmaHighHp+5)%105; break;
+                    case "rathma:circle": _rathmaCircles=!_rathmaCircles; break;
+                    case "rathma:position": _rathmaPosition=!_rathmaPosition; break;
+                    case "rathma:assist": _rathmaCapture=1; return;
+                    case "rathma:cycle": _rathmaCapture=2; return;
+                    case "rathma:coe": _rathmaWaitForCoE = !_rathmaWaitForCoE; break;
+                    case "rathma:manual": _rathmaManualUpkeep = !_rathmaManualUpkeep; break;
+                    case "rathma:season": _rathmaSeasonal = !_rathmaSeasonal; break;
+                    default: return;
+                }
+                ApplyRathmaSettings();
+                _macroToggleFlashTicks["rathma_plugin"] = Environment.TickCount;
+                SaveSettings();
+                return;
+            }
             if (action.Equals("inarius:expand", StringComparison.OrdinalIgnoreCase)
                 || action.StartsWith("inarius:option:", StringComparison.OrdinalIgnoreCase))
             {
@@ -5951,8 +6009,26 @@ namespace Turbo.Plugins.s7o
             ApplyInventoryDropSettingsToPlugin();
             ApplyPestilenceRgkSettingsToPlugin();
             ApplyInariusRgkSettingsToPlugin();
+            ApplyRathmaSettings();
         }
 
+        // The menu remains loadable when the optional build plugin has been removed.
+        private void ApplyRathmaSettings()
+        {
+            var plugin = FindPluginByTypeName("s7o_Rathma");
+            if (plugin == null) return;
+            var type = plugin.GetType();
+            if(_rathmaCycleKey==_rathmaAssistKey)_rathmaCycleKey=_rathmaAssistKey==17?32:17;
+            type.GetField("WaitForCoE")?.SetValue(plugin, _rathmaWaitForCoE);
+            type.GetField("ManualUpkeep")?.SetValue(plugin, _rathmaManualUpkeep);
+            type.GetField("UseSeason")?.SetValue(plugin, _rathmaSeasonal);
+            type.GetField("NormalDamageHp")?.SetValue(plugin,_rathmaNormalHp);
+            type.GetField("HighDamageHp")?.SetValue(plugin,_rathmaHighHp);
+            type.GetField("UseCircles")?.SetValue(plugin,_rathmaCircles);
+            type.GetField("AutoPosition")?.SetValue(plugin,_rathmaPosition);
+            type.GetField("AssistKey")?.SetValue(plugin,_rathmaAssistKey);
+            type.GetField("CycleKey")?.SetValue(plugin,_rathmaCycleKey);
+        }
 
         private void TryCloseTurboHud()
         {
@@ -5974,6 +6050,7 @@ namespace Turbo.Plugins.s7o
 
         private MenuLayout GetLayout()
         {
+            if (MenuViewportChanged()) MarkLayoutDirty();
             if (_layoutDirty)
                 return BuildLayout();
 
@@ -6861,8 +6938,8 @@ namespace Turbo.Plugins.s7o
         private Func<string,int,string> _seasonOptions;
         private int _nextSeasonCheck;
         private bool _pandemoniumExpanded, _pandemoniumKeyCapture;
-        private static readonly string[] PandemoniumRows={"overlay","count","effect","progress","expiration","size","opacity","reposition","movekey","language"};
-        private static readonly string[] PandemoniumTitles={"Pandemonium Helper","Killstreak counter","Upcoming effect","Progress bar","Expiration bar","Overlay size","Opacity","Allow repositioning","Reposition hotkey","Overlay language"};
+        private static readonly string[] PandemoniumRows={"overlay","count","effect","progress","expiration","size","opacity","geyserfill","reposition","movekey","language"};
+        private static readonly string[] PandemoniumTitles={"Pandemonium Helper","Killstreak counter","Upcoming effect","Progress bar","Expiration bar","Overlay size","Opacity","Geyser highlight opacity","Allow repositioning","Reposition hotkey","Overlay language"};
         private void FindSeasonModule()
         {
             int now=Environment.TickCount;
@@ -6919,6 +6996,8 @@ namespace Turbo.Plugins.s7o
                 return;
             }
             if(id=="clear_key") {SeasonOption("movekey",1000);return;}
+            if(id=="geyserfill_minus") {SeasonOption("geyserfill",-1);return;}
+            if(id=="geyserfill_plus") {SeasonOption("geyserfill",1);return;}
             if(id=="opacity_minus") {SeasonOption("opacity",-1);return;}
             if(id=="opacity_plus") {SeasonOption("opacity",1);return;}
             if(Array.IndexOf(PandemoniumRows,id)>=0) SeasonOption(id,1);
@@ -6930,6 +7009,12 @@ namespace Turbo.Plugins.s7o
                 return T("pandemonium.value."+value.ToLowerInvariant(),value);
             return DisplayText(value);
         }
+        private static readonly string[] PandemoniumSummaries={"Track seasonal kills and effects on screen.","Show kills and the next kill goal.","Name the effect you’ll trigger next.","Show progress toward the next effect.","Show time left before the streak ends.","Resize the kill counter and effect label.","Adjust how transparent the tracker looks.","Adjust the fill. At 0%, only the outline and timer remain.","Allow dragging with the reposition key.","Hold to drag. Double-tap to reset the position.","Choose a language or use Auto to match HUD Menu."};
+        private readonly string[] _pandemoniumSummaryText=new string[PandemoniumRows.Length];
+        private readonly string[][] _pandemoniumSummaryLines=new string[PandemoniumRows.Length][];
+        private float _pandemoniumSummaryWidth;
+        private IFont _pandemoniumSummaryFont;
+
         private void DrawPandemoniumRow(RectangleF row,int rowIndex,int part)
         {
             string id=PandemoniumRows[part], key="visual.pandemonium"+(part==0?"":"_"+id);
@@ -6950,12 +7035,12 @@ namespace Turbo.Plugins.s7o
                 DrawGlossButton(clear,T("pandemonium.value.none","None"),value=="None",false,true);
                 RegisterToggleHit(prefix+"clear_key",clear);
             }
-            if(id=="opacity")
+            if(id=="opacity"||id=="geyserfill")
             {
                 var minus=new RectangleF(state.Left,state.Top,30f,state.Height);
                 var plus=new RectangleF(state.Right-30f,state.Top,30f,state.Height);
                 DrawGlossButton(minus,"-",false,false,true); DrawGlossButton(plus,"+",false,false,true);
-                RegisterToggleHit(prefix+"opacity_minus",minus); RegisterToggleHit(prefix+"opacity_plus",plus);
+                RegisterToggleHit(prefix+id+"_minus",minus); RegisterToggleHit(prefix+id+"_plus",plus);
                 var center=new RectangleF(minus.Right+3f,state.Top,state.Width-66f,state.Height);
                 DrawGlossButton(center,value,false,false,false);
             }
@@ -6966,7 +7051,22 @@ namespace Turbo.Plugins.s7o
                 RegisterToggleHit(prefix+id,state);
             }
             DrawOutlinedFittedText(part==0?_fRowTitle:_fRowText,part==0?_fRowTitleShadow:_fRowTextShadow,
-                _fSmall,_fSmallShadow,title,textX,row.Top+10f,Math.Max(40f,textRight-textX-8f));
+                _fSmall,_fSmallShadow,title,textX,row.Top+7f,Math.Max(40f,textRight-textX-8f));
+            float width=Math.Max(40f,textRight-textX-8f);
+            string summary=T("hud.pandemonium."+id+".summary",PandemoniumSummaries[part]);
+            // The parent has a wider text area than the indented settings.
+            if(_pandemoniumSummaryWidth!=row.Width || _pandemoniumSummaryFont!=_fSmall){
+                Array.Clear(_pandemoniumSummaryLines,0,_pandemoniumSummaryLines.Length);
+                _pandemoniumSummaryWidth=row.Width;
+                _pandemoniumSummaryFont=_fSmall;
+            }
+            if(_pandemoniumSummaryLines[part]==null || _pandemoniumSummaryText[part]!=summary){
+                _pandemoniumSummaryText[part]=summary;
+                _pandemoniumSummaryLines[part]=WrapMeasuredDescription(_fSmall,summary,width,2);
+            }
+            var summaryLines=_pandemoniumSummaryLines[part];
+            for(int i=0;i<summaryLines.Length;i++)
+                DrawOutlinedFittedText(_fSmall,_fSmallShadow,_fSmall,_fSmallShadow,summaryLines[i],textX,row.Top+30f+i*17f,width);
             if(part==0)
             {
                 var expand=new RectangleF(row.Right-38f,row.Top+6f,30f,row.Height-12f);
@@ -14183,6 +14283,8 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             public int    PestilenceOptionKind;
             public bool   IsPestilenceStackTarget;
             public int    PestilenceStackKind;
+            public bool   IsRathmaSelector;
+            public string RathmaAction;
             public bool   IsInariusSelector;
             public bool   IsInariusChild;
             public int    InariusOptionKind;
@@ -14291,7 +14393,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
         private static float MacroTextWidth(float width,MacroEntry entry)
         {
             float extra=0;
-            bool expand=entry.IsPestilenceSelector||entry.IsInariusSelector||entry.IsAutoLootSelector||entry.IsInventoryDropSelector
+            bool expand=entry.IsPestilenceSelector||entry.IsRathmaSelector||entry.IsInariusSelector||entry.IsAutoLootSelector||entry.IsInventoryDropSelector
                 ||entry.IsZBarbSelector||entry.IsZdhHelperSelector||entry.IsGenMonkSelector||entry.IsImpaleSelector||entry.IsMonkDashSelector;
             if(expand)extra+=42;
             if(entry.HasHotkeyButton)extra+=expand?96:94;
@@ -14375,7 +14477,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 return PestilenceChildSlotH;
 
             if (item.Entry.IsPestilenceChild && PestilenceHasDescription(item.Entry.PestilenceOptionKind)) return 48f;
-            if (item.Entry.IsPestilenceChild || item.Entry.IsInariusChild)
+            if (item.Entry.IsPestilenceChild || item.Entry.IsInariusChild || item.Entry.RathmaAction != null)
                 return PestilenceChildSlotH;
 
             if (item.Entry.IsZBarbChild)
@@ -14475,6 +14577,12 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 return;
             }
 
+            if (entry.RathmaAction != null)
+            {
+                DrawRathmaOption(slot, entry, rowIdx);
+                return;
+            }
+
             if (entry.IsInariusChild)
             {
                 DrawInariusChildRow(slot, entry, rowIdx);
@@ -14556,7 +14664,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
 
             RectangleF stateR = new RectangleF(rr.Right - stateW - 8f, rr.Top + 6f, stateW, rr.Height - 12f);
             RectangleF expandR = RectangleF.Empty;
-            if (entry.IsPestilenceSelector || entry.IsInariusSelector || entry.IsAutoLootSelector || entry.IsInventoryDropSelector || entry.IsZBarbSelector || entry.IsZdhHelperSelector || entry.IsGenMonkSelector || entry.IsImpaleSelector || entry.IsMonkDashSelector)
+            if (entry.IsPestilenceSelector || entry.IsRathmaSelector || entry.IsInariusSelector || entry.IsAutoLootSelector || entry.IsInventoryDropSelector || entry.IsZBarbSelector || entry.IsZdhHelperSelector || entry.IsGenMonkSelector || entry.IsImpaleSelector || entry.IsMonkDashSelector)
             {
                 expandR = new RectangleF(stateR.Left - 34f - buttonGap, rr.Top + 6f, 34f, rr.Height - 12f);
             }
@@ -14564,14 +14672,14 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             RectangleF hotkeyR = RectangleF.Empty;
             if (entry.HasHotkeyButton)
             {
-                float hotkeyLeft = ((entry.IsPestilenceSelector || entry.IsInariusSelector || entry.IsAutoLootSelector || entry.IsInventoryDropSelector || entry.IsZBarbSelector || entry.IsZdhHelperSelector || entry.IsGenMonkSelector || entry.IsImpaleSelector || entry.IsMonkDashSelector) && expandR != RectangleF.Empty)
+                float hotkeyLeft = ((entry.IsPestilenceSelector || entry.IsRathmaSelector || entry.IsInariusSelector || entry.IsAutoLootSelector || entry.IsInventoryDropSelector || entry.IsZBarbSelector || entry.IsZdhHelperSelector || entry.IsGenMonkSelector || entry.IsImpaleSelector || entry.IsMonkDashSelector) && expandR != RectangleF.Empty)
                     ? (expandR.Left - hotkeyW - hotkeyExpandGap)
                     : (stateR.Left - hotkeyW - buttonGap);
                 hotkeyR = new RectangleF(hotkeyLeft, rr.Top + 6f, hotkeyW, rr.Height - 12f);
             }
 
             float textX = starR.Right + 10f;
-            float textRight = entry.HasHotkeyButton ? hotkeyR.Left - 10f : ((entry.IsPestilenceSelector || entry.IsInariusSelector || entry.IsAutoLootSelector || entry.IsInventoryDropSelector || entry.IsZdhHelperSelector || entry.IsGenMonkSelector || entry.IsImpaleSelector || entry.IsMonkDashSelector) ? expandR.Left - 10f : stateR.Left - 10f);
+            float textRight = entry.HasHotkeyButton ? hotkeyR.Left - 10f : ((entry.IsPestilenceSelector || entry.IsRathmaSelector || entry.IsInariusSelector || entry.IsAutoLootSelector || entry.IsInventoryDropSelector || entry.IsZdhHelperSelector || entry.IsGenMonkSelector || entry.IsImpaleSelector || entry.IsMonkDashSelector) ? expandR.Left - 10f : stateR.Left - 10f);
             float textW = Math.Max(40f, textRight - textX);
 
             float textY=rr.Top+7f;
@@ -14671,6 +14779,11 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 RegisterToggleHit("pestilence:expand", expandR);
             }
 
+            if (entry.IsRathmaSelector)
+            {
+                DrawGlossButton(expandR, _rathmaExpanded ? "-" : "+", _rathmaExpanded, false, false);
+                RegisterToggleHit("rathma:expand", expandR);
+            }
             if (entry.IsInariusSelector)
             {
                 DrawGlossButton(expandR, _inariusRgkExpanded ? "-" : "+", _inariusRgkExpanded, false, false);
@@ -14725,6 +14838,8 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 return native;
             }
 
+            if (entry.RathmaAction != null)
+                return T("help.macro." + entry.Code + ".title", entry.Title);
             string english = entry.Title ?? string.Empty;
             string translated = DisplayText(english);
 
@@ -14901,6 +15016,8 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                     {
                         AddInariusChildItems(items, true);
                     }
+                    if (entry.IsRathmaSelector && _rathmaExpanded)
+                        AddRathmaOptions(items, true);
                 }
             }
 
@@ -14972,6 +15089,8 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                     {
                         AddInariusChildItems(items, false);
                     }
+                    if (entry.IsRathmaSelector && _rathmaExpanded)
+                        AddRathmaOptions(items, false);
                 }
             }
 
@@ -15385,6 +15504,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             _playerCoeHotkeyCapture=_playerCoeElementHotkeyCapture=_playerBuffsHotkeyCapture=false;
             _partyInspectorHotkeyCapture=_tipsPlayerMarkerHotkeyCapture=_minimapHotkeyCapture=false;
             _pestilenceRgkJuggerHotkeyCapture=_pestilenceRgkOculusHotkeyCapture=_inariusRgkJuggerHotkeyCapture=false;
+            _rathmaCapture=0;
             ClearAnySnapHotkeyCapture();
         }
 
@@ -16002,6 +16122,64 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 RegisterToggleHit("inventorydrop:option:" + entry.InventoryDropOptionKind.ToString(CultureInfo.InvariantCulture), stateR);
         }
 
+        private void AddRathmaOptions(List<MacroListItem> items, bool favoriteDisplay)
+        {
+            AddRathmaOption(items, favoriteDisplay, "normal", "Avoidance: Normal Damage");
+            AddRathmaOption(items, favoriteDisplay, "high", "Avoidance: High Damage");
+            AddRathmaOption(items, favoriteDisplay, "circle", "Oculus / Triune");
+            AddRathmaOption(items, favoriteDisplay, "position", "Auto positioning");
+            AddRathmaOption(items, favoriteDisplay, "assist", "Assist hotkey");
+            AddRathmaOption(items, favoriteDisplay, "cycle", "Trash / Elite cycling");
+            AddRathmaOption(items, favoriteDisplay, "coe", "Wait for CoE");
+            AddRathmaOption(items, favoriteDisplay, "manual", "Manual upkeep");
+            AddRathmaOption(items, favoriteDisplay, "season", "Seasonal approach");
+            if(SeasonOption("percent")!=null) AddPestilenceChildItem(items,favoriteDisplay,T("help.macro.pestilence_rgk_approach_percent.title","Seasonal approach %"),T("help.macro.pestilence_rgk_approach_percent.description","Set the percentage of the next kill goal at which you move in. Lower means earlier."),"pestilence_rgk_approach_percent",29);
+        }
+
+        private void AddRathmaOption(List<MacroListItem> items, bool favoriteDisplay, string name, string label)
+        {
+            string code = "rathma_" + name;
+            items.Add(new MacroListItem {
+                Kind = MacroListItemKind.Entry,
+                Entry = new MacroEntry {
+                    Title = label, Code = code, RathmaAction = "rathma:" + name,
+                    Description = T("help.macro." + code + ".description", "")
+                },
+                IsFavoriteDisplay = favoriteDisplay
+            });
+        }
+
+        private void DrawRathmaOption(RectangleF row, MacroEntry entry, int rowIdx)
+        {
+            bool installed = FindPluginByTypeName("s7o_Rathma") != null;
+            bool on=false,hotkey=false;
+            string state=null;
+            switch(entry.RathmaAction)
+            {
+                case "rathma:normal": on=_rathmaNormalHp>0;state=on?_rathmaNormalHp+"%":"OFF";break;
+                case "rathma:high": on=_rathmaHighHp>0;state=on?_rathmaHighHp+"%":"OFF";break;
+                case "rathma:circle": on=_rathmaCircles;break;
+                case "rathma:position": on=_rathmaPosition;break;
+                case "rathma:assist":
+                case "rathma:cycle":
+                    hotkey=true;
+                    bool assist=entry.RathmaAction=="rathma:assist";
+                    on=_rathmaCapture==(assist?1:2);
+                    state=on?"PRESS":AutoSkillVirtualKeyLabel((ushort)(assist?_rathmaAssistKey:_rathmaCycleKey));
+                    break;
+                case "rathma:coe": on=_rathmaWaitForCoE; break;
+                case "rathma:manual": on=_rathmaManualUpkeep; break;
+                case "rathma:season": on=_rathmaSeasonal; break;
+            }
+            if(state==null)state=on?"ON":"OFF";
+            (rowIdx % 2 == 0 ? _bRowAlt : _bRow).DrawRectangle(row.Left, row.Top, row.Width, row.Height);
+            var button = new RectangleF(row.Right-128f, row.Top+5f, 120f, row.Height-10f);
+            DrawOutlinedFittedText(_fRowText, _fRowTextShadow, _fSmall, _fSmallShadow,
+                "› " + GetMacroTitleDisplay(entry), row.Left+44f, row.Top+10f, Math.Max(40f,button.Left-row.Left-54f));
+            DrawGlossButton(button, installed ? state : "NOT INSTALLED", installed && on, false, hotkey);
+            if (installed) RegisterToggleHit(entry.RathmaAction, button);
+        }
+
         private void AddInariusChildItems(List<MacroListItem> items, bool favoriteDisplay)
         {
             AddInariusChildItem(items, favoriteDisplay, "AutoSnap", "Move cursor to the selected in-range target, or red guide target when no ring target exists.", "inarius_rgk_autosnap", 15);
@@ -16313,6 +16491,11 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                     Code="inarius_rgk_plugin", IsPlugin=true, IsInariusSelector=true,
                     PluginTypeNames=new[]{"s7o_Inarius_RGK"},
                     PluginAction="toggles:plugin:inariusrgk" });
+                allEntries.Add(new MacroEntry {
+                    Title="Rathma", Description=T("macro.entry.rathma_plugin.description","Hold the assist key for Army of the Dead. Expand for options."),
+                    Code="rathma_plugin", IsPlugin=true, IsRathmaSelector=true,
+                    PluginTypeNames=new[]{"s7o_Rathma"}, PluginAction="toggles:plugin:rathma"
+                });
             AddAutoSkillEntries(allEntries,"Necromancer");
             int witchDoctorStart = allEntries.Count;
             AddAutoSkillEntries(allEntries,"WitchDoctor");
@@ -17993,17 +18176,23 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
         {
             try
             {
-                const byte VK_SHIFT = 0x10;
+                
                 if (shouldHold)
                 {
                     if (_asLeftStandStillOwned) return;
-                    keybd_event(VK_SHIFT, 0, 0, UIntPtr.Zero);
+                    var source=GetAutoSkillPlugin();
+                    if(source==null)return;
+                    ushort vk=source.GetForceStandstillVirtualKey();
+                    if(vk<=6||vk>255||(GetAsyncKeyState(vk)&0x8000)!=0)return;
+                    _snapStandKey=(byte)vk;
+                    keybd_event(_snapStandKey, 0, 0, UIntPtr.Zero);
                     _asLeftStandStillOwned = true;
                 }
                 else
                 {
                     if (!_asLeftStandStillOwned) return;
-                    keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP_SIMPLE, UIntPtr.Zero);
+                    keybd_event(_snapStandKey, 0, KEYEVENTF_KEYUP_SIMPLE, UIntPtr.Zero);
+                    _snapStandKey=0;
                     _asLeftStandStillOwned = false;
                 }
             }
@@ -19891,7 +20080,7 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 lines.Add("DEBUG_LOGGING=" + _debugLogging);
                 lines.Add("PAGE=" + _activePage);
                 lines.Add("TAB=" + _activeTab);
-                lines.Add("WINDOW=" + RectToString(_windowRect));
+                lines.Add("WINDOW=" + RectToString(_preferredMenuRect));
                 lines.Add("DOT=" + RectToString(_dotRect));
                 lines.Add("DOT_AUTO=" + _dotAuto);
                 lines.Add("VIS_MENU_BUTTON=" +
@@ -20163,7 +20352,17 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                 lines.Add("PESTILENCE_RGK_ZEI_COLOR=" + _pestilenceRgkZeiColorIdx.ToString(CultureInfo.InvariantCulture));
                 lines.Add("PESTILENCE_RGK_ZEI_TONE=" + _pestilenceRgkZeiTone.ToString(CultureInfo.InvariantCulture));
                 lines.Add("PESTILENCE_RGK_ZEI_THICKNESS=" + _pestilenceRgkZeiThickness.ToString(CultureInfo.InvariantCulture));
-                lines.Add("INARIUS_RGK_EXPANDED=" + _inariusRgkExpanded.ToString(CultureInfo.InvariantCulture));
+                lines.Add("RATHMA_NORMAL_DAMAGE=" + _rathmaNormalHp.ToString(CultureInfo.InvariantCulture));
+            lines.Add("RATHMA_HIGH_DAMAGE=" + _rathmaHighHp.ToString(CultureInfo.InvariantCulture));
+            lines.Add("RATHMA_CIRCLES=" + _rathmaCircles.ToString(CultureInfo.InvariantCulture));
+            lines.Add("RATHMA_AUTO_POSITION=" + _rathmaPosition.ToString(CultureInfo.InvariantCulture));
+            lines.Add("RATHMA_ASSIST_KEY=" + _rathmaAssistKey.ToString(CultureInfo.InvariantCulture));
+            lines.Add("RATHMA_CYCLE_KEY=" + _rathmaCycleKey.ToString(CultureInfo.InvariantCulture));
+            lines.Add("RATHMA_EXPANDED=" + _rathmaExpanded.ToString(CultureInfo.InvariantCulture));
+            lines.Add("RATHMA_WAIT_FOR_COE=" + _rathmaWaitForCoE.ToString(CultureInfo.InvariantCulture));
+            lines.Add("RATHMA_MANUAL_UPKEEP=" + _rathmaManualUpkeep.ToString(CultureInfo.InvariantCulture));
+            lines.Add("RATHMA_SEASONAL_APPROACH=" + _rathmaSeasonal.ToString(CultureInfo.InvariantCulture));
+            lines.Add("INARIUS_RGK_EXPANDED=" + _inariusRgkExpanded.ToString(CultureInfo.InvariantCulture));
                 lines.Add("INARIUS_RGK_NORMAL_STACKS=" + _inariusRgkNormalStacks.ToString(CultureInfo.InvariantCulture));
                 lines.Add("INARIUS_RGK_POWER_STACKS=" + _inariusRgkPowerStacks.ToString(CultureInfo.InvariantCulture));
                 lines.Add("INARIUS_RGK_AUTOSNAP=" + _inariusRgkAutoSnap.ToString(CultureInfo.InvariantCulture));
@@ -20510,10 +20709,10 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                     }
                     else if (key == "WINDOW")
                     {
-                        _windowRect = ParseRect(val, _windowRect);
+                        _preferredMenuRect = ParseRect(val, _preferredMenuRect);
                         // Upgrade window height if saved from older/smaller settings
-                        if (_windowRect.Height < 750f)
-                            _windowRect.Height = 770f;
+                        if (_preferredMenuRect.Height < 750f)
+                            _preferredMenuRect.Height = 770f;
                     }
                     else if (key == "DOT") _dotRect = ParseRect(val, _dotRect);
                     else if (key == "DOT_AUTO" && bool.TryParse(val, out bool dotAuto)) savedDotAuto = dotAuto;
@@ -21142,6 +21341,56 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
                         float tmp;
                         if (float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out tmp)) _pestilenceRgkZeiThickness = ViClampF(tmp, 0.5f, 8.0f);
                     }
+                    else if (string.Equals(key,"RATHMA_NORMAL_DAMAGE",StringComparison.OrdinalIgnoreCase))
+                    {
+                        int tmp;
+                        if(int.TryParse(val,out tmp)&&tmp>=0&&tmp<=100&&tmp%5==0)_rathmaNormalHp=tmp;
+                    }
+                    else if (string.Equals(key,"RATHMA_HIGH_DAMAGE",StringComparison.OrdinalIgnoreCase))
+                    {
+                        int tmp;
+                        if(int.TryParse(val,out tmp)&&tmp>=0&&tmp<=100&&tmp%5==0)_rathmaHighHp=tmp;
+                    }
+                    else if (string.Equals(key,"RATHMA_CIRCLES",StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool tmp;
+                        if(bool.TryParse(val,out tmp))_rathmaCircles=tmp;
+                    }
+                    else if (string.Equals(key,"RATHMA_AUTO_POSITION",StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool tmp;
+                        if(bool.TryParse(val,out tmp))_rathmaPosition=tmp;
+                    }
+                    else if (string.Equals(key,"RATHMA_ASSIST_KEY",StringComparison.OrdinalIgnoreCase))
+                    {
+                        int tmp;
+                        if(int.TryParse(val,out tmp)&&tmp>6&&tmp<=254)_rathmaAssistKey=tmp;
+                    }
+                    else if (string.Equals(key,"RATHMA_CYCLE_KEY",StringComparison.OrdinalIgnoreCase))
+                    {
+                        int tmp;
+                        if(int.TryParse(val,out tmp)&&tmp>6&&tmp<=254)_rathmaCycleKey=tmp;
+                    }
+                    else if (string.Equals(key, "RATHMA_EXPANDED", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool tmp;
+                        if (bool.TryParse(val, out tmp)) _rathmaExpanded = tmp;
+                    }
+                    else if (string.Equals(key, "RATHMA_WAIT_FOR_COE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool tmp;
+                        if (bool.TryParse(val, out tmp)) _rathmaWaitForCoE = tmp;
+                    }
+                    else if (string.Equals(key, "RATHMA_MANUAL_UPKEEP", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool tmp;
+                        if (bool.TryParse(val, out tmp)) _rathmaManualUpkeep = tmp;
+                    }
+                    else if (string.Equals(key, "RATHMA_SEASONAL_APPROACH", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool tmp;
+                        if (bool.TryParse(val, out tmp)) _rathmaSeasonal = tmp;
+                    }
                     else if (string.Equals(key, "INARIUS_RGK_EXPANDED", StringComparison.OrdinalIgnoreCase))
                     {
                         bool tmp;
@@ -21763,19 +22012,45 @@ if ((cmd == "tone" || cmd == "yards" || cmd == "thick" || cmd == "size" || cmd =
             ClampWindowOnly();
         }
 
+        private bool MenuViewportChanged()
+        {
+            var window = Hud?.Window;
+            if (window == null) return false;
+            var size = window.Size;
+            return size.Width > 0 && size.Height > 0 &&
+                (size.Width != _menuViewport.Width || size.Height != _menuViewport.Height);
+        }
+
+        private static RectangleF FitMenuWindow(RectangleF rect, SizeF viewport)
+        {
+            rect.Width = Math.Max(720f, Math.Min(rect.Width, viewport.Width - 20f));
+            rect.Height = Math.Max(580f, Math.Min(rect.Height, viewport.Height - 20f));
+            rect.X = Math.Max(4f, Math.Min(rect.X, viewport.Width - rect.Width - 4f));
+            rect.Y = Math.Max(4f, Math.Min(rect.Y, viewport.Height - rect.Height - 4f));
+            return rect;
+        }
+
         private void ClampWindowOnly()
         {
-            try
-            {
-                float sw = Hud != null && Hud.Window != null ? Hud.Window.Size.Width : DefaultDotBaseW;
-                float sh = Hud != null && Hud.Window != null ? Hud.Window.Size.Height : DefaultDotBaseH;
+            var size = Hud?.Window?.Size ?? SizeF.Empty;
+            if (size.Width <= 0 || size.Height <= 0) return;
+            _menuViewport = size;
+            _windowRect = FitMenuWindow(_preferredMenuRect, size);
+        }
 
-                _windowRect.Width = Math.Max(720f, Math.Min(_windowRect.Width, sw - 20f));
-                _windowRect.Height = Math.Max(580f, Math.Min(_windowRect.Height, sh - 20f));
-                _windowRect.X = Math.Max(4f, Math.Min(_windowRect.X, sw - _windowRect.Width - 4f));
-                _windowRect.Y = Math.Max(4f, Math.Min(_windowRect.Y, sh - _windowRect.Height - 4f));
-            }
-            catch { }
+        private void MoveMenuWindow(float x, float y)
+        {
+            var size = Hud?.Window?.Size ?? SizeF.Empty;
+            // Do not interpret a resize or focus transition as intentional repositioning.
+            if (size.Width <= 0 || size.Height <= 0 || size != _dragViewport) return;
+            var next = _windowRect;
+            next.X = x - _dragOffsetX;
+            next.Y = y - _dragOffsetY;
+            next = FitMenuWindow(next, size);
+            if (next.Location == _windowRect.Location) return;
+            _preferredMenuRect.Location = next.Location;
+            _windowRect = next;
+            MarkLayoutDirty();
         }
 
         private bool IsLegacyDefaultMenuButton()
