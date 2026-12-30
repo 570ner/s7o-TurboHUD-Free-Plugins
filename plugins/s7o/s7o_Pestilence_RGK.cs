@@ -53,7 +53,12 @@ namespace Turbo.Plugins.s7o
         public float MobilityEliteVerticalLimitYards = 50.0f;
         public float MobilityEliteDiagonalLimitYards = 70.0f;
 
-        public ushort ForceStandstillVirtualKey = 0x10; // Shift
+        private s7o_AutoSkill _movementSettings;
+        private ushort? _standOverride;
+        public ushort ForceStandstillVirtualKey {
+            get { return _standOverride ?? (_movementSettings==null?(ushort)0:_movementSettings.GetForceStandstillVirtualKey()); }
+            set { _standOverride=value; }
+        }
         public ushort Skill1VirtualKey = 0x31;          // 1
         public ushort Skill2VirtualKey = 0x32;          // 2
         public ushort Skill3VirtualKey = 0x33;          // 3
@@ -748,6 +753,7 @@ namespace Turbo.Plugins.s7o
 
         public void AfterCollect()
         {
+            if(_movementSettings==null)_movementSettings=Hud.GetPlugin<s7o_AutoSkill>();
             int tick = 0;
             bool spaceAttackTurn = false;
             IMonster lanceTarget = null;
@@ -3775,7 +3781,7 @@ namespace Turbo.Plugins.s7o
             return moved;
         }
         public bool BloodRushPortalAssist = true;
-        public ushort AssistForceMoveVirtualKey = 0; // Optional keyboard binding. Zero uses confirmed empty ground.
+        public ushort AssistForceMoveVirtualKey = 0; // Optional keyboard override. Zero uses AutoSkill, then confirmed empty ground.
         private bool _spaceActive, _travelActive, _spaceAttackStarted;
         private int _spaceStart;
         private int _nextPlan, _nextRush, _nextStep, _lastScan, _lastAssist, _inputUntil;
@@ -7189,6 +7195,9 @@ namespace Turbo.Plugins.s7o
             if ((HealthAtOrBelow(0.50) || _pulses.Count!=0) && !WalkHazardsClear(Hud.Game.Me.FloorCoordinate,_walkPoint))
             { _walkPoint=null; return false; }
             ushort move=AssistForceMoveVirtualKey;
+            if(move==0&&_movementSettings!=null)move=_movementSettings.GetForceMoveVirtualKey();
+            if(move==JuggerHotkeyVirtualKey||move==OculusTeleportVirtualKey||move==ForceStandstillVirtualKey||
+                (move>=160&&move<=165)||move==Skill1VirtualKey||move==Skill2VirtualKey||move==Skill3VirtualKey||move==Skill4VirtualKey)move=0;
             bool force=move>6 && move!=VirtualKeyForAction(_lanceKey) && move!=VirtualKeyForAction(_siphonKey)
                 && move!=VirtualKeyForAction(_bloodRushKey);
             if (!force && _siphonKey==ActionKey.LeftSkill && !StartAllowed(Stopwatch.GetTimestamp(),false))
