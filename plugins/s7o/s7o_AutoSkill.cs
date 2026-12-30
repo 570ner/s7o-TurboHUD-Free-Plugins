@@ -13450,7 +13450,7 @@ internal static class S7oNativeMovement
                     int opt=file.ReadUInt16();file.BaseStream.Position+=2+opt;
                     for(int n=0;n<count;n++){
                         var section=file.ReadBytes(40);
-                        if(Encoding.ASCII.GetString(section,0,8).TrimEnd(' ')==".data"){size=I(section,8);offset=I(section,12);break;}
+                        if(Encoding.ASCII.GetString(section,0,8).TrimEnd('\0')==".data"){size=I(section,8);offset=I(section,12);break;}
                     }
                 }
                 if(offset<=0||size<=0||size>128*1024*1024||(long)offset+size>module.ModuleMemorySize)return 0;
