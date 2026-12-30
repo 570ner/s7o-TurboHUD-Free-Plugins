@@ -13,6 +13,12 @@ using Turbo.Plugins.Default;
 
 namespace Turbo.Plugins.s7o
 {
+    internal interface IS7oRathmaControl
+    {
+        bool Equipped { get; }
+        void ReleaseRathma();
+    }
+
     public class s7o_AutoSkill : BasePlugin, IAfterCollectHandler, IInGameTopPainter, IMouseClickHandler, INewAreaHandler, IMonsterKilledHandler, IS7oAutoLootInputHandoff, IS7oAutoLootPickupGuard
     {
         private const uint JessethArmsDamageBuffSno = 476047u;
@@ -58,7 +64,75 @@ namespace Turbo.Plugins.s7o
         public bool AllowBuffUpkeepInTown = true;
         public bool BlockLeftSkillOnSelectedClickableActor = true;
         public bool CommandSkeletonsMoveCursorToTarget = false;
-        public ushort ForceStandstillVirtualKey = 0x10; // Shift
+                // Read the current client's movement preferences once per entry/options change.
+        // Only the five hotbar labels are read on the HUD thread.
+        private uint _verifiedMovement, _firstMovement;
+        private int _movementDue, _movementSamples, _movementGeneration, _readGeneration;
+        private bool _movementStarted, _movementDone;
+        private System.Threading.Tasks.Task<uint> _movementTask;
+        private ushort _manualMove, _manualStand;
+        private bool _moveOverride, _standOverride;
+        public bool MovementBindingsVerified { get { return _verifiedMovement!=0; } }
+        public ushort MacroForceMoveVirtualKey {
+            get { return GetForceMoveVirtualKey(); }
+            set { _manualMove=value; _moveOverride=true; }
+        }
+        public ushort ForceStandstillVirtualKey {
+            get { return GetForceStandstillVirtualKey(); }
+            set { _manualStand=value; _standOverride=true; }
+        }
+        private bool MovementConflict(ushort vk){
+            return vk<=6||vk>255||vk==Skill1VirtualKey||vk==Skill2VirtualKey||
+                vk==Skill3VirtualKey||vk==Skill4VirtualKey||vk==HealVirtualKey;
+        }
+        public ushort GetForceStandstillVirtualKey(){
+            ushort vk=_standOverride?_manualStand:(ushort)(_verifiedMovement&255);
+            return MovementConflict(vk)?(ushort)0:vk;
+        }
+        public ushort GetForceMoveVirtualKey(){
+            ushort vk=_moveOverride?_manualMove:(ushort)((_verifiedMovement>>8)&255);
+            return MovementConflict(vk)||vk==GetForceStandstillVirtualKey()?(ushort)0:vk;
+        }
+        private void ResetMovementRead(int now){
+            _movementGeneration++; _movementStarted=true; _movementDone=false;
+            _verifiedMovement=_firstMovement=0; _movementSamples=0;
+            _movementDue=unchecked(now+NativeCastOptionsSettleMs);
+        }
+        private void UpdateMovementRead(int now){
+            if(!_movementStarted)ResetMovementRead(now);
+            if(_movementDone||unchecked(now-_movementDue)<0)return;
+            if(_movementTask!=null){
+                if(!_movementTask.IsCompleted)return;
+                uint value=_movementTask.IsFaulted||_movementTask.IsCanceled?0:_movementTask.Result;
+                if(_movementTask.IsFaulted)GC.KeepAlive(_movementTask.Exception);
+                _movementTask=null;
+                if(_readGeneration==_movementGeneration){
+                    if(_firstMovement!=0||value==0){
+                        _movementDone=true;
+                        if(value==_firstMovement)_verifiedMovement=value;
+                        
+                        return;
+                    }
+                    _firstMovement=value;
+                    _movementDue=unchecked(now+350);
+                    return;
+                }
+            }
+            _movementDue=unchecked(now+500);
+            var codes=new int[5];
+            for(int i=0;i<5;i++){
+                var label=_nativeCastLabels[i];
+                int code=-2;
+                try{if(label!=null){label.Refresh();if(label.Visible)code=S7oNativeMovement.Code(label.ReadText(Encoding.UTF8,true)??"");}}catch{}
+                if(code<0){
+                    if(++_movementSamples>=30){_movementDone=true;  }
+                    return;
+                }
+                codes[i]=code;
+            }
+            _readGeneration=_movementGeneration;
+            _movementTask=System.Threading.Tasks.Task.Run(()=>S7oNativeMovement.Scan(codes));
+        }
 
         public ushort Skill1VirtualKey = 0x31; // 1
         public ushort Skill2VirtualKey = 0x32; // 2
@@ -305,7 +379,7 @@ namespace Turbo.Plugins.s7o
             if (PersistUserSettings && !File.Exists(_settingsPath))
                 SaveUserSettings();
 
-            LogDebug("DIAGNOSTIC_START version=REV09 forcedLogging="+_forceDiagnosticLogging
+            LogDebug("DIAGNOSTIC_START version=REV21 forcedLogging="+_forceDiagnosticLogging
                 +", savedDebugLogging="+DebugLogging+", output="+_debugLogPath
                 +", heldMaskIncludesSynthetic=True, castMessagesMean=INPUT_REQUESTS-not-confirmed-game-casts");
             LogDebug("s7o_AutoSkill loaded. BuffProfiles="
@@ -325,8 +399,7 @@ namespace Turbo.Plugins.s7o
             _importedLootPauseTick=int.MinValue; // A pickup grace period cannot cross areas or games.
             _importedUrshiQuiet=false;
             S7oHealingMantraPolicy.OnNewArea(newGame);
-            if (newGame)
-                ScheduleNativeCastRead(Environment.TickCount);
+            if (newGame) { ScheduleNativeCastRead(Environment.TickCount); ResetMovementRead(Environment.TickCount); }
 
             _lastGlobalCastTick = 0;
             _lastCastTickByPower.Clear();
@@ -390,6 +463,32 @@ namespace Turbo.Plugins.s7o
 
         #region AfterCollect Main Loop
 
+        private IS7oRathmaControl rathma;
+        private bool rathmaChecked, rathmaHeld;
+        internal bool RathmaBlocked() { return IsBlockingUiOpen() || IsWindowsKeyDown() || IsUrshiRewardInteractionActive() || IsPlayerBusy() || (Hud.GetPlugin<s7o_AutoLoot>()?.HasPendingPickupInput ?? false); }
+        internal bool RathmaCommandGreen(IPlayerSkill skill)
+        {
+            if(skill==null||!EnableManualSlotAutoCast)return false;
+            int slot=SlotIndexFromActionKey(skill.Key);
+            return slot>=0&&slot<_enabledSlots.Length&&_enabledSlots[slot];
+        }
+        private bool CheckRathma()
+        {
+            if (!rathmaChecked) {
+                rathma=Hud.AllPlugins.OfType<IS7oRathmaControl>().FirstOrDefault();
+                rathmaChecked=true;
+            }
+            bool active=rathma!=null && rathma.Equipped;
+            if (active && !rathmaHeld) {
+                StopMacroInputs();
+                if (_commandPulse.Active) _commandPulse.Cancel();
+                ClearCommandSkeletonsAimTarget();
+            }
+            if (!active && rathmaHeld) rathma.ReleaseRathma();
+            rathmaHeld=active;
+            return active;
+        }
+
         public void AfterCollect()
         {
             // Shared recovery also runs when either companion plugin is disabled.
@@ -399,7 +498,8 @@ namespace Turbo.Plugins.s7o
             int now = Environment.TickCount;
             ServiceAutoCastPulse(now);
             UpdateNativeCastKeys(now);
-            TryPestilenceCommand(now);
+            bool rathmaOwns=CheckRathma();
+            if(!rathmaOwns) TryPestilenceCommand(now);
             if (_autoCastPulse.Active)
             {
                 ObserveDiagnosticCastState(now);
@@ -415,10 +515,10 @@ namespace Turbo.Plugins.s7o
             UpdateRecentMapTicks(now);
             S7oMacroQueries.Begin(this, Hud, now);
             RefreshImportedOverride();
-            UpdateImportedChannel(now);
+            if(!rathmaOwns) UpdateImportedChannel(now);
             RefreshSkillCacheIfNeeded(now);
             ObserveDiagnosticCastState(now);
-            UpdateNayrsSiphonBloodCue(now);
+            if (!rathmaOwns) UpdateNayrsSiphonBloodCue(now);
             UpdateHoverToggle(now);
 
             if (HandleBlockingRiftDialog(now))
@@ -435,6 +535,19 @@ namespace Turbo.Plugins.s7o
                 return;
             }
 
+            if (rathmaOwns)
+            {
+                if(standardContextValid&&EnableManualSlotAutoCast){
+                    foreach(var skill in Hud.Game.Me.Powers.UsedSkills){
+                        if(skill==null||skill.SnoPower==null||skill.SnoPower.Sno!=Hud.Sno.SnoPowers.Necromancer_CommandSkeletons.Sno||!RathmaCommandGreen(skill))continue;
+                        int index=SlotIndexFromActionKey(skill.Key);
+                        var state=FindSlotState(index);
+                        if(state!=null&&state.IsValid&&state.Skill!=null)TryManualCastSlot(index,state,skill,now);
+                        break;
+                    }
+                }
+                return;
+            } // Retain potion, UI and key services, yield combat slots.
             if (EnableAutomaticBuffUpkeep && IsTickReached(now, _nextBuffCheckTick))
             {
                 string buffBlockedReason = standardBlockedReason;
@@ -1399,6 +1512,16 @@ namespace Turbo.Plugins.s7o
             BuildWizardConditionalProfiles();
         }
 
+        // The RGK build owns the Devour profile, never the user's manual slot switch.
+        private bool PestilenceOwnsDevour()
+        {
+            if(!HasSetPieces(740282u,6))return false;
+            var plugin=Hud.GetPlugin<s7o_Pestilence_RGK>();
+            if(plugin==null || !plugin.Enabled)return false;
+            var lance=FindEquippedSkillBySno(Hud.Sno.SnoPowers.Necromancer_CorpseLance.Sno);
+            return lance!=null && lance.Skill!=null;
+        }
+
         private bool TryRunConditionalAutoCastProfiles(int now, bool lotdDevourOnly = false, bool rushOnly = false)
         {
             // Offer the first normal cast opportunity to LotD under Channeling.
@@ -1409,8 +1532,11 @@ namespace Turbo.Plugins.s7o
             {
                 var profile = i < 0 ? first : _conditionalProfiles[i];
                 if (i >= 0 && profile == first) continue;
-                if (profile == null || !profile.Enabled || profile.Sno == 0)
+                if (profile == null || profile.Sno == 0)
                     continue;
+                bool rgkDevour = !rushOnly && profile.Sno == NecromancerDevourPowerSno
+                    && StringEquals(profile.Code, DevourProfileCode) && PestilenceOwnsDevour();
+                if (!profile.Enabled && !rgkDevour) continue;
 
                 if (rushOnly && !IsCommandSkeletonsProfile(profile)) continue;
                 if (lotdDevourOnly && !StringEquals(profile.Code, DevourProfileCode))
@@ -1420,6 +1546,12 @@ namespace Turbo.Plugins.s7o
                 if (slot == null || slot.Skill == null || slot.Skill.SnoPower == null)
                     continue;
 
+                if (rgkDevour)
+                {
+                    bool lotd = IsOwnBuffActive(Hud.Sno.SnoPowers.Necromancer_LandOfTheDead.Sno);
+                    bool manual = EnableManualSlotAutoCast && slot.SlotIndex>=0 && slot.SlotIndex<_enabledSlots.Length && _enabledSlots[slot.SlotIndex];
+                    if (manual || !lotd || slot.Skill.Rune==3) continue;
+                }
                 if(IsCommandSkeletonsProfile(profile) && PestilenceCommand(slot.Skill)) continue;
                 if (profile.RecheckMs > 0)
                 {
@@ -3342,6 +3474,7 @@ namespace Turbo.Plugins.s7o
 
         public ushort GetCastVirtualKey(ActionKey actionKey)
         {
+            if(actionKey==ActionKey.Move)return GetForceMoveVirtualKey();
             int blocked = Enabled || _nativeCastSyncStarted
                 ? (_nativeCastPendingMask | _nativeCastUnavailableMask) & ~_manualCastOverrideMask : 0;
             return (blocked & CastBindingBit(actionKey)) == 0 ? GetConfiguredCastKey(actionKey) : (ushort)0;
@@ -3453,13 +3586,13 @@ namespace Turbo.Plugins.s7o
 
             if (optionsVisible)
             {
-                if (!_bindingOptionsWasVisible)
-                    InvalidateNativeCastKeys(autoMask);
+                if (!_bindingOptionsWasVisible) { InvalidateNativeCastKeys(autoMask); ResetMovementRead(now); }
                 _bindingOptionsWasVisible = true;
                 return;
             }
             if (_bindingOptionsWasVisible)
             {
+                ResetMovementRead(now);
                 _bindingOptionsWasVisible = false;
                 _nativeCastConfirmAfter = unchecked(now + NativeCastOptionsSettleMs);
                 _nativeCastWatchUntil = unchecked(now + NativeCastOptionsWatchMs);
@@ -3467,6 +3600,7 @@ namespace Turbo.Plugins.s7o
                 _nextNativeCastRead = now;
             }
 
+            UpdateMovementRead(now);
             if (_watchNativeCastAfterOptions && unchecked(now - _nativeCastWatchUntil) >= 0)
                 _watchNativeCastAfterOptions = false;
             if (autoMask == 0 || (!_watchNativeCastAfterOptions && (_nativeCastPendingMask & autoMask) == 0)
@@ -3753,7 +3887,7 @@ namespace Turbo.Plugins.s7o
             return SendKey(virtualKey, true);
         }
 
-        private static bool SendKey(ushort virtualKey, bool keyUp)
+        private static bool SendKey(ushort virtualKey, bool keyUp, string owner="AutoSkill")
         {
             if (virtualKey == 0) return false;
 
@@ -3763,11 +3897,11 @@ namespace Turbo.Plugins.s7o
             input[0].U.Keyboard.Flags = keyUp ? KeyUp : 0;
 
             Func<bool> send = () => SendInput(1, input, Marshal.SizeOf(typeof(Input))) == 1;
-            return keyUp ? s7o_InputReleaseArbiter.Up("AutoSkill", virtualKey, send)
-                : s7o_InputReleaseArbiter.Down("AutoSkill", virtualKey, send);
+            return keyUp ? s7o_InputReleaseArbiter.Up(owner, virtualKey, send)
+                : s7o_InputReleaseArbiter.Down(owner, virtualKey, send);
         }
 
-        private static bool SendMouse(uint flags)
+        private static bool SendMouse(uint flags, string owner="AutoSkill")
         {
             var input = new Input[1];
             input[0].Type = InputMouse;
@@ -3776,14 +3910,20 @@ namespace Turbo.Plugins.s7o
             int code = (flags == LeftDown || flags == LeftUp) ? 0x10001 : 0x10002;
             Func<bool> send = () => SendInput(1, input, Marshal.SizeOf(typeof(Input))) == 1;
             return (flags == LeftUp || flags == RightUp)
-                ? s7o_InputReleaseArbiter.Up("AutoSkill", code, send)
-                : s7o_InputReleaseArbiter.Down("AutoSkill", code, send);
+                ? s7o_InputReleaseArbiter.Up(owner, code, send)
+                : s7o_InputReleaseArbiter.Down(owner, code, send);
         }
+        internal static bool RathmaInput(int key, bool up)
+        {
+            if(key==1 || key==2) return SendMouse(key==1 ? (up?LeftUp:LeftDown) : (up?RightUp:RightDown),"Rathma");
+            return key>0 && key<=255 && SendKey((ushort)key,up,"Rathma");
+        }
+
 
         #endregion
 
         #region Class macro policies
-        public ushort MacroForceMoveVirtualKey = 0;
+        
         public int HealingMantraCombatRefreshMs = 100;
         public double HealingMantraSpiritReserve = 0.35;
         private readonly List<ImportedBinding> _importedBindings = new List<ImportedBinding>();
@@ -4356,7 +4496,7 @@ namespace Turbo.Plugins.s7o
 
             string settingsFile = "s7o_AutoSkill.ini";
             string legacySettingsFile = "s7o_AutoSkill.settings.ini";
-            string debugFile = "s7o_AutoSkill_REV09_PRODUCTION_"
+            string debugFile = "s7o_AutoSkill_REV21_PRODUCTION_"
                 +DateTime.Now.ToString("yyyyMMdd_HHmmss_fff",CultureInfo.InvariantCulture)+".txt";
 
             try
@@ -13240,4 +13380,103 @@ namespace Turbo.Plugins.s7o
             try { return release(); } catch { return false; }
         }
     }
+}
+
+namespace Turbo.Plugins.s7o {
+internal static class S7oNativeMovement
+    {
+        // Read-only, only the Diablo III64 main module's .data section, never a saved address.
+        [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,int pid);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll",SetLastError=true)] static extern bool ReadProcessMemory(IntPtr h,IntPtr address,byte[] bytes,IntPtr size,out IntPtr read);
+        static int I(byte[] b,int offset){return BitConverter.ToInt32(b,offset);}
+        internal static int Code(string label){
+            string s=label.Trim().ToUpperInvariant();
+            if(s.Length==1){
+                foreach(var row in new[]{"1234567890","QWERTYUIOP","ASDFGHJKL","ZXCVBNM"}){
+                    int n=row.IndexOf(s,StringComparison.Ordinal);
+                    if(n>=0)return n+(row[0]=='1'?1:row[0]=='Q'?15:row[0]=='A'?29:43);
+                }
+            }
+            int f;
+            if(s.StartsWith("F")&&int.TryParse(s.Substring(1),out f)&&f>=1&&f<=12)return f<=10?57+f:73+f;
+            return s=="SPACE"?56:s=="TAB"?14:-2;
+        }
+        static ushort ConvertKey(byte[] b,int pos){
+            int k=I(b,pos);
+            if(I(b,pos+4)!=0)return 0; // Never send one part of a chord.
+            if(k==41)return 0xa0;
+            if(k==53)return 0xa1;
+            if(k==28)return 0xa2;
+            if(k==106)return 0xa3;
+            if(k==55)return 0xa4;
+            if(k==117)return 0xa5;
+            if(k==56)return 32;
+            if(k==14)return 9;
+            if(k>=58&&k<=67)return (ushort)(112+k-58);
+            if(k==84||k==85)return (ushort)(122+k-84);
+            foreach(char c in "1234567890QWERTYUIOPASDFGHJKLZXCVBNM")if(Code(c.ToString())==k)return c;
+            return 0;
+        }
+        static ushort Choose(byte[] b,int pos){
+            ushort vk=ConvertKey(b,pos);
+            return vk==0?ConvertKey(b,pos+8):vk;
+        }
+        internal static uint Test(byte[] b,int at,int[] keys){
+            if(at<34*16||at+36*16>b.Length)return 0;
+            for(int n=0;n<5;n++)if(I(b,at+n*16)!=keys[n]||I(b,at+n*16+4)!=0)return 0;
+            int start=at-34*16;
+            for(int j=0;j<70*16;j+=8){
+                int k=I(b,start+j),m=I(b,start+j+4);
+                if(k< -1||k>170||m<0||m>7)return 0;
+            }
+            ushort move=Choose(b,start+67*16),stand=Choose(b,start+59*16);
+            if(move==stand&&move!=0)return 0;
+            return 0x10000u|((uint)move<<8)|stand;
+        }
+        internal static uint Scan(int[] keys){
+            if(keys.Length!=5||keys.Any(x=>x<0)||keys.Distinct().Count()!=5)return 0;
+            var games=System.Diagnostics.Process.GetProcessesByName("Diablo III64");
+            try{
+                if(games.Length!=1)return 0;
+                var game=games[0];var module=game.MainModule;
+                var v=module.FileVersionInfo;
+                if(v.FileMajorPart!=2||v.FileMinorPart!=8||v.FileBuildPart!=0||(v.FileVersion??"").Replace(" ","").Replace(",",".")!="2.8.0.99920")return 0;
+                int offset=0,size=0;
+                using(var file=new BinaryReader(new FileStream(module.FileName,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))){
+                    file.BaseStream.Position=60;file.BaseStream.Position=file.ReadInt32();
+                    if(file.ReadInt32()!=0x4550)return 0;
+                    file.ReadUInt16();int count=file.ReadUInt16();file.BaseStream.Position+=12;
+                    int opt=file.ReadUInt16();file.BaseStream.Position+=2+opt;
+                    for(int n=0;n<count;n++){
+                        var section=file.ReadBytes(40);
+                        if(Encoding.ASCII.GetString(section,0,8).TrimEnd(' ')==".data"){size=I(section,8);offset=I(section,12);break;}
+                    }
+                }
+                if(offset<=0||size<=0||size>128*1024*1024||(long)offset+size>module.ModuleMemorySize)return 0;
+                IntPtr h=OpenProcess(0x10,false,game.Id);
+                if(h==IntPtr.Zero)return 0;
+                try{
+                    uint result=0;
+                    const int chunk=262144;int pivot=Array.FindIndex(keys,x=>x>=0);
+                    for(int j=0;j<size;j+=chunk){
+                        int low=Math.Max(0,j-34*16),high=Math.Min(size,j+chunk+36*16);
+                        var bytes=new byte[high-low];IntPtr got;
+                        if(!ReadProcessMemory(h,IntPtr.Add(module.BaseAddress,offset+low),bytes,(IntPtr)bytes.Length,out got)||got.ToInt64()!=bytes.Length){return 0;}
+                        for(int i=j-low;i<Math.Min(j+chunk-low,bytes.Length-36*16+1);i+=4){
+                            if(bytes[i+pivot*16]!=keys[pivot]||I(bytes,i+pivot*16)!=keys[pivot])continue;
+                            bool ok=true;
+                            for(int k=0;k<5;k++)if(keys[k]>=0&&I(bytes,i+16*k)!=keys[k]){ok=false;break;}
+                            if(!ok)continue;
+                            
+                            var value=Test(bytes,i,keys);
+                            if(value!=0){if(result!=0&&result!=value)return 0; result=value;}
+                        }
+                    }
+                    return result;
+                }finally{CloseHandle(h);}
+            }finally{foreach(var g in games)g.Dispose();}
+        }
+    }
+
 }
