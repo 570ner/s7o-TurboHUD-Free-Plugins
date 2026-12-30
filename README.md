@@ -42,7 +42,7 @@ Use the HUD Menu to toggle plugins, change visual options, manage TTS alerts, se
 | **s7o_HoverTips** | Short hover descriptions for HUD Menu options, with support for all 13 menu languages. |
 | **s7o_ArmoryBugFix** | Armory reliability fix for the crafted primal/Armory equip bug. Helps validate and retry failed build swaps. |
 | **s7o_AutoLoot** | Auto pickup helper with item filters, improved material/reward pickup, stacked-loot speedup, inventory-full feedback, and optional Talk to Urshi with return assistance. Greater Rift reward cleanup can continue around leftover monsters and pauses when you take damage at low health. |
-| **s7o_AutoSkill** | General skill automation helper for simple timed/conditional skill use, with selected-world-interaction safeguards. |
+| **s7o_AutoSkill** | Timed and conditional skill automation. Detects supported Skill 1–4 and potion bindings and shares compatible Force Move and Force Stand Still keyboard bindings with Rathma, Pestilence RGK and HUD Menu AutoSnap. |
 | **s7o_Auto_Gem_Upgrade** | Urshi gem upgrade helper with town portal timing. |
 | **s7o_BannerSoundPlugin** | TTS/sound alert for banner drops. |
 | **s7o_Buffs** | Movable shrine, pylon, class skill, item/gem, and class/follower cheat-death icons. Off by default, with size and opacity controls. |
@@ -71,33 +71,38 @@ Use the HUD Menu to toggle plugins, change visual options, manage TTS alerts, se
 | **s7o_PauseRecovery** | Automatically repairs a false paused state in multiplayer that can stop FreeHUD automation, with a recovery notification. |
 | **s7o_Pestilence_RGK** | Necromancer Pestilence/RGK helper with adaptive elite/RG targeting, cached hover recovery, configurable targeting/teleport hotkeys, and optional Zei's 50-yard circle. |
 | **s7o_Pylon_Alerts_TTS** | TTS alerts for pylons/shrines and related GR timing. |
+| **s7o_Rathma** | Army of the Dead assist for Rathma Necromancers. Hold **Space** to target, stun, cast and reposition. Press **Ctrl** to cycle through trash, Juggernauts, other elites and automatic targeting. Configure both keys under **F8 > Toggles > Macros > Necromancer > Rathma**. |
 | **s7o_RiftFishing** | Helps fish GR maps. Bad maps can be skipped/restarted, good maps can be announced and paused based on your map settings. |
 | **s7o_RiftInfo** | Greater Rift info: timer/progress helpers, boss/push info, pylon/party status, and Stricken-related target info. |
 | **s7o_Simulacrum_HP_Bars** | Simulacrum health bars with green/yellow/red HP color cues, own/party Sim toggles, and HUD Menu size controls. |
 | **s7o_TipsHelper** | Visual helper for ancient/primal drops, inventory-full alerts, Trash HP Bars, health globes, progress orbs, player markers, and Blood is Power progress. |
-| **s7o_TTS_Broadcast** | Type `.tts your message here` to speak a custom TTS message. |
+| **s7o_TTS_Broadcast** | GR Party Chat TTS reads party messages aloud during Greater Rifts. A single letter on its own, uppercase or lowercase, expands to **M** (Move), **S** (Skip), **T** (Take) or **J** (Juggernaut). Configure under **F8 > Toggles > TTS Alerts**. |
 | **s7o_TTS_EnablePlugin** | Small TTS helper/cleanup plugin. Leave it installed if using TTS alerts. |
 | **s7o_WaveOfLight** | Monk bell and Cyclone Strike assist. Hold **Space** by default. Rebind or toggle hold-to-assist under **F8 > Toggles > Macros > Monk > Wave of Light Assist**. Manual Wave of Light play remains available with assist off. |
 | **s7o_ZB_AutoSnap** | AutoSnap helper mainly for support/zBarb-style gameplay. |
 | **s7o_ZDH_Helper** | zDH helper for Iceblink, Odyssey and Marked for Death uptime, with optional support-skill automation. |
 | **s7o_ZoomAware** | Keeps overlays aligned at extended zoom. Off by default and requires access to Diablo III memory when enabled. Open **F8 > Toggles > Visual > Zoom Aware** for rebindable **Z**, **8**, and **9** hotkeys, custom presets down to **-10.00**, and a temporary map pulse. You can turn off its zoom controls while keeping overlay alignment active. |
 
-## Pandemonium Helper — Seasonal Theme
+## Movement keybindings
 
-A customizable seasonal overlay that tracks your current Pandemonium kill streak, the upcoming seasonal effect, progress toward its activation, and the remaining time before your streak expires.
+For best results, assign **Force Move** to a keyboard key in Diablo III. You can keep the mouse wheel as a secondary binding. AutoSkill checks the game's movement settings when you enter a game and after you close Options. The movement reader uses read-only access to Diablo III memory and supports client build **2.8.0.99920**. Mouse-only bindings and multi-key combinations are unsupported by this reader.
 
-- Configurable size, opacity, individual display elements, and language selection, including automatic language detection.
-- Press **F2** to reposition the overlay using your mouse. Double-tap **F2** to reset its default position.
-- Overlay preferences and positioning are saved between sessions.
-- Configure or disable the overlay under **F8 > Toggles > Visual > Pandemonium Helper**.
+## Pandemonium Helper – Seasonal Theme
 
-### Optional Pestilence RGK integration
+Track your kill streak, the next seasonal effect, progress toward it and the time remaining before the streak expires.
 
-Pestilence RGK can temporarily approach eligible elites or nearby monster groups before selected seasonal effects activate. Approach timing adapts to the current kill rate, and proximity can be maintained during applicable effects while respecting combat safety requirements.
+- Open **F8 > Toggles > Visual > Pandemonium Helper** to change the size, opacity, language, repositioning hotkey and individual display elements. The overlay can follow the HUD Menu language.
+- Hold **F2** and move the mouse to reposition the overlay. Release to save its position. Double-tap **F2** to reset it.
+- Adjust **Geyser highlight opacity** to change the fill. The default is **30%**. At **0%**, only the outline and countdown remain.
+- Open **F8 > Toggles > TTS Alerts > Seasonal Effect TTS** to set an announcement stack count for each effect or turn individual alerts off.
 
-Configure or disable seasonal combat assistance under **F8 > Toggles > Macros > Necromancer > Pestilence RGK**. The overlay and seasonal combat assistance can be enabled or disabled independently.
+### Optional Pestilence RGK and Rathma integration
 
-Pandemonium Helper is included in the plugin pack; no separate download is required.
+While you hold the assist key, either build can move closer to elites or nearby groups to hit them with seasonal effects. For effects that follow you, such as falling chests and meteors, the assist can keep you close as enemies move.
+
+Configure seasonal positioning separately for each build under **F8 > Toggles > Macros > Necromancer**. Expand **Pestilence RGK** or **Rathma** to change its settings.
+
+The overlay and seasonal positioning have separate switches. You can use the tracker on its own or hide it while keeping seasonal positioning enabled. Pandemonium Helper is included in the pack. Both builds also work without it.
 
 ## Notes
 
