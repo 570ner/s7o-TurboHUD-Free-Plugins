@@ -153,6 +153,16 @@ namespace Turbo.Plugins.s7o
             { "macro.monk_serenity_defensive", new HelpText("Serenity","Use Serenity for protection below 55% health or when an elite or boss is within 30 yards.") },
             { "macro.pestilence_rgk_plugin", new HelpText("Pestilence RGK","Configure targeting, attacks and Blood Rush movement. Requires AutoSnap. Hold the assist key to attack priority targets, dodge hazards and use Oculus or Triune circles. Release to take control. When off, hold Corpse Lance and tap the key to jump to a circle.") },
             { "macro.inarius_rgk_plugin", new HelpText("Inarius RGK","Help aim at targets within the Inarius damage range and maintain Siphon Blood's Power Shift stacks. Expand to adjust aiming and stack upkeep.") },
+            { "macro.rathma_plugin", new HelpText("Rathma","Hold the assist key for Army of the Dead. Expand for options.") },
+            { "macro.rathma_normal", new HelpText("Avoidance: Normal Damage","Retreat at this health or after a sudden loss. Zero disables both.") },
+            { "macro.rathma_high", new HelpText("Avoidance: High Damage","Dodge explosions and dangerous ground effects at or below this health. Zero disables it.") },
+            { "macro.rathma_circle", new HelpText("Oculus / Triune","Prefer safe blue Triune circles, then Oculus.") },
+            { "macro.rathma_position", new HelpText("Auto positioning","Use Blood Rush or walk to attack, dodge and retreat.") },
+            { "macro.rathma_assist", new HelpText("Assist hotkey","Hold to assist. Click to change the key.") },
+            { "macro.rathma_cycle", new HelpText("Trash / Elite cycling","Cycle through trash, Juggernauts, other elites and automatic targeting.") },
+            { "macro.rathma_coe", new HelpText("Wait for CoE","Wait for Physical when enabled. Otherwise cast on cooldown. Channeling skips the wait.") },
+            { "macro.rathma_manual", new HelpText("Manual upkeep","Manual aim stays yours. Bone Armor uses range. Command Skeletons uses your hover. Revive requires assist.") },
+            { "macro.rathma_season", new HelpText("Seasonal approach","Approach elites for seasonal effects during assist. Requires Pandemonium Helper.") },
             { "macro.necro_bonearmor_nearenemies", new HelpText("Bone Armor","Casts Bone Armor near enemies when missing or expiring.") },
             { "macro.necro_simulacrum_eliteordensity", new HelpText("Simulacrum","Casts Simulacrum near elites or dense packs.") },
             { "macro.necro_landofthedead_eliteordensity", new HelpText("Land of the Dead","Casts LotD on elites or dense packs (disabled by default).") },
@@ -190,6 +200,7 @@ namespace Turbo.Plugins.s7o
             { "visual.pandemonium_progress", new HelpText("Progress bar","Show progress toward the next killstreak milestone.") },
             { "visual.pandemonium_expiration", new HelpText("Expiration bar","Show the remaining time before the streak expires.") },
             { "visual.pandemonium_size", new HelpText("Overlay size","Cycle between Small, Normal and Big. Changes apply immediately.") },
+            { "visual.pandemonium_geyserfill", new HelpText("Geyser highlight opacity","Lower the percentage for a more transparent fill. Set it to 0% to show only the outline and countdown.") },
             { "visual.pandemonium_opacity", new HelpText("Opacity","Adjust overlay visibility by 10 percentage points. Zero hides the overlay.") },
             { "visual.pandemonium_reposition", new HelpText("Allow repositioning","Allow the overlay to be moved with its assigned hotkey.") },
             { "visual.pandemonium_movekey", new HelpText("Reposition hotkey","Click to assign a key. Hold it to move the overlay, or double tap to reset. Escape cancels assignment; None disables the key.") },
@@ -523,6 +534,16 @@ namespace Turbo.Plugins.s7o
         {
             args=new object[0];if(string.IsNullOrEmpty(action))return null;
             string pk=ParentKey(parent),a=action.ToLowerInvariant();
+            if(a=="toggles:plugin:rathma" || a=="rathma:expand")return "macro.rathma_plugin";
+            if(a=="rathma:normal")return "macro.rathma_normal";
+            if(a=="rathma:high")return "macro.rathma_high";
+            if(a=="rathma:circle")return "macro.rathma_circle";
+            if(a=="rathma:position")return "macro.rathma_position";
+            if(a=="rathma:assist")return "macro.rathma_assist";
+            if(a=="rathma:cycle")return "macro.rathma_cycle";
+            if(a=="rathma:coe")return "macro.rathma_coe";
+            if(a=="rathma:manual")return "macro.rathma_manual";
+            if(a=="rathma:season")return "macro.rathma_season";
             if(a=="pestilence:option:10")return "macro.pestilence_rgk_jugger_lock";
             if(a=="pestilence:option:11")return "macro.pestilence_rgk_jugger_hotkey";
             if(a=="pestilence:option:25")return "macro.pestilence_rgk_seasonal_approach";
